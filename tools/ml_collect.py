@@ -604,7 +604,7 @@ def _defender_entry(defender_hash):
         built = recommend_eval.DefenderCache(_WORKER["context"], meta["defender"],
                                              scene_name=meta.get("scene"))
     except Exception as exc:                                       # noqa: BLE001 - 装配失败要可读
-        entry = {"error": str(exc), "meta": meta}
+        entry = {"error": str(exc) or exc.__class__.__name__, "meta": meta}
         # 失败条目也进缓存：坏守阵不该被每个任务包反复重试（那会把日志刷爆）
         cache[key] = entry
         cache.move_to_end(key)
@@ -663,9 +663,9 @@ def worker_run(task):
                 "failures": [{"reason": init_error, "init_error": True}],
                 "battles": 0, "seconds": 0.0}
     entry = _defender_entry(task.get("defender_hash"))
-    if entry.get("error"):
+    if entry.get("error") or "cache" not in entry:
         return {"index": task.get("index"), "records": [], "failures": [
-            {"reason": "守阵装配失败：%s" % entry.get("error"),
+            {"reason": "守阵装配失败：%s" % (entry.get("error") or "缺少 cache"),
              "defender_hash": task.get("defender_hash")}],
             "battles": 0, "seconds": 0.0}
     cache = entry["cache"]

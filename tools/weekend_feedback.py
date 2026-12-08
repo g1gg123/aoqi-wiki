@@ -798,11 +798,17 @@ def render_fix_sheet(summary, comparison=None):
 def run_pipeline(bench_dir=DEFAULT_BENCH_DIR, calibration_dir=DEFAULT_CALIBRATION_DIR,
                  out_dir=None, seeds=DEFAULT_SEEDS, min_samples=DEFAULT_MIN_SAMPLES,
                  baseline=None, history_dir=None, do_sync=True, runner=None, log=None,
-                 resume_paths=None):
-    """完整闭环：同步 → 评估 → 归因 → 对比 → 修复单。→ (summary, paths)。
+                 resume_paths=None, ml_feedback=True, ml_data_dir=None,
+                 weekly_root=None):
+    """完整闭环：同步 → 评估 → 归因 → 对比 → 修复单（+ ML 数据飞轮）。→ (summary, paths)。
 
     `resume_paths` 给定时直接复用已有的 eval.json / diagnose.json（测试与断点续跑用），
     跳过外部命令调用。
+
+    `ml_feedback`（默认 True）是 D4a 新增的**非破坏性**挂钩：跑完四步后把真实战报同步进
+    `data/ml_datasets/real_pvp/` 并核验周五推荐阵的偏差。它包在 try/except 里，
+    失败只写 `summary.ml_feedback`，**不改动**原有产物、退出码与一切既有行为；
+    `ml_feedback=False` 时完全不碰 ML 目录（旧调用方的行为逐位不变）。
     """
     log = log or (lambda text: print(text))
     runner = runner or run_command
@@ -917,6 +923,25 @@ def run_pipeline(bench_dir=DEFAULT_BENCH_DIR, calibration_dir=DEFAULT_CALIBRATIO
         artifacts["history_snapshot"] = snapshot_dir
     except OSError as exc:                                   # noqa: BLE001 - 快照失败不影响主产物
         log("  历史快照写入失败（不影响主产物）：%s" % exc)
+    # Step 5（D4a，可选）：ML 数据飞轮挂钩——真实战报入库 + 周五推荐偏差核验。
+    # **必须 100% 非破坏**：整段包在 try/except 里，任何异常只记一条 note，
+    # 绝不改变原有四步的产物与退出码（ML 环境没装也能照常跑完周末反哺）。
+    if ml_feedback:
+        try:
+            log("Step 5/5：ML 数据飞轮（真实战报入库 + 周五推荐偏差核验）……")
+            ml_summary = ml_sync_summary(bench_dir=bench_dir, ml_data_dir=ml_data_dir,
+                                         weekly_root=weekly_root)
+            summary["ml_feedback"] = ml_summary
+            _write_json(summary_path, summary)
+            log(format_ml_summary(ml_summary))
+        except Exception as exc:                             # noqa: BLE001 - 绝不阻断主流程
+            summary["ml_feedback"] = {"ok": False,
+                                      "reason": "%s: %s" % (type(exc).__name__, exc)}
+            try:
+                _write_json(summary_path, summary)
+            except OSError:
+                pass
+            log("  ML 数据飞轮跳过（不影响主产物）：%s" % (exc,))
     return summary, artifacts
 
 
@@ -970,6 +995,185 @@ def _sheet_excerpt(path, limit=24):
     except OSError:
         return ["（修复单读不了）"]
     return out
+
+
+# ---------------------------------------------------------------- ML 数据飞轮挂钩（D4a）
+
+#: 周五发现产物的 glob（`tmp/weekly/<week>/discover/candidates.json`）
+WEEKLY_DISCOVER_GLOB = os.path.join("tmp", "weekly", "*", "discover", "candidates.json")
+#: ML 经验池的默认位置（相对仓库根）
+ML_DATA_DIR = os.path.join("data", "ml_datasets")
+#: 偏差核验的最少匹配局数（低于它只报「样本不足」，不下结论）
+ML_MATCH_MIN_SAMPLES = 5
+
+
+def _ml_candidates_of(path):
+    """读一份 `candidates.json` -> {签名/代码: 预测胜率}（读不了返回 None）。"""
+    try:
+        payload = _read_json(path)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("kind") != "aoqi-friday-discover":
+        return None
+    predictions = {}
+
+    def _collect(items):
+        for item in items or ():
+            if not isinstance(item, dict):
+                continue
+            rate = item.get("win_rate")
+            if not isinstance(rate, (int, float)) or isinstance(rate, bool):
+                continue
+            for key in (item.get("signature"), item.get("code")):
+                if key:
+                    predictions[str(key)] = float(rate)
+
+    _collect((payload.get("recommendations") or ())[:8])
+    _collect((payload.get("complementary") or ())[:4])
+    return {"week": payload.get("week"), "predictions": predictions,
+            "rating": payload.get("rating") or {}, "path": path}
+
+
+def _ml_outcome_of(record):
+    """真实战报 -> 攻方是否获胜（1.0 / 0.0 / None）。"""
+    if not isinstance(record, dict):
+        return None
+    winner = record.get("winner")
+    own = record.get("own_team_id")
+    if winner is None or own is None:
+        return None
+    try:
+        return 1.0 if int(winner) == int(own) else 0.0
+    except (TypeError, ValueError):
+        return None
+
+
+def ml_sync_summary(bench_dir=DEFAULT_BENCH_DIR, ml_data_dir=None, weekly_root=None,
+                    dry_run=False):
+    """同步真实战报到经验池，并核验周五推荐阵的预测偏差 -> 摘要 dict（**绝不抛**）。
+
+    三步：
+    1. `aoqi_sim.ml.dataset.import_real_pvp_benchmarks` 把就绪战报写进
+       `data/ml_datasets/real_pvp/real_battles.parquet`；
+    2. 扫 `tmp/weekly/*/discover/candidates.json`，按**阵容签名或阵型代码**去真实战报里找同一套阵；
+    3. 算「周五预测胜率 vs 周末实战胜率」的偏差（匹配局数、实战胜率、预测胜率、MAE）。
+
+    为什么按签名/代码匹配：战报里 `attacker_formation_code` 就是可复现的阵型代码，
+    周五 `candidates.json` 里也有同一份代码；签名优先（同一套阵的写法差异不会漏配），
+    代码兜底（签名算法升级过的旧产物还能匹配）。
+
+    设计约束：本函数**只读 + 只写 ML 目录**，不改动原有反馈产物；任何异常都收敛成
+    `{"ok": False, "reason": ...}`，调用方用 try/except 兜一层即可完全不阻断主流程。
+    """
+    summary = {"ok": False, "reason": None, "import": {}, "weeks": [],
+               "matched": 0, "real_win_rate": None, "predicted_win_rate": None,
+               "mae": None, "enough_samples": False, "ml_data_dir": None}
+    try:
+        from aoqi_sim.ml import dataset as ml_dataset
+    except Exception as exc:                                   # noqa: BLE001 - 缺依赖不阻断
+        summary["reason"] = "缺少 ML 依赖（%s），跳过同步" % (exc,)
+        return summary
+    base_dir = os.path.abspath(ml_data_dir or os.path.join(ROOT, ML_DATA_DIR))
+    summary["ml_data_dir"] = base_dir
+    try:
+        imported = ml_dataset.import_real_pvp_benchmarks(bench_dir=bench_dir,
+                                                        base_dir=base_dir,
+                                                        dry_run=bool(dry_run))
+        summary["import"] = {"scanned": imported.get("scanned"),
+                             "imported": imported.get("imported"),
+                             "skipped": imported.get("skipped"),
+                             "rows": imported.get("rows"),
+                             "reasons": imported.get("reasons")}
+    except Exception as exc:                                   # noqa: BLE001 - 同步失败只记录
+        summary["import"] = {"error": "%s: %s" % (type(exc).__name__, exc)}
+    records = load_bench_records(bench_dir)
+    # **一对多**：同一套阵可能打了很多场（这正是要统计的样本量），所以按 key 收集**列表**，
+    # 绝不能 `by_key[code] = record` 覆盖——那会把「6 场 3 胜」压成「1 场 1 胜」，
+    # 匹配局数与 MAE 全部失真（2026-12-09 实测踩过）。
+    by_key = {}
+    for record in records or ():
+        outcome = _ml_outcome_of(record)
+        if outcome is None:
+            continue
+        for key in (record.get("attacker_formation_code"),
+                    record.get("attacker_signature")):
+            if key:
+                by_key.setdefault(str(key), []).append(outcome)
+    root = os.path.abspath(weekly_root or os.path.join(ROOT, "tmp", "weekly"))
+    pattern = os.path.join(root, "*", "discover", "candidates.json")
+    import glob as _glob
+
+    for path in sorted(_glob.glob(pattern)):
+        candidates = _ml_candidates_of(path)
+        if candidates is None:
+            continue
+        week_row = {"path": path, "week": candidates.get("week"),
+                    "predicted": len(candidates.get("predictions") or {}),
+                    "matched": 0, "real_win_rate": None,
+                    "predicted_win_rate": None, "mae": None,
+                    "rating": (candidates.get("rating") or {}).get("grade")}
+        real_wins = 0.0
+        predicted_sum = 0.0
+        errors = []
+        seen_outcomes = set()
+        for key, predicted in (candidates.get("predictions") or {}).items():
+            outcomes = by_key.get(key) or ()
+            for outcome in outcomes:
+                real_wins += float(outcome)
+                predicted_sum += float(predicted)
+                errors.append(abs(float(predicted) - float(outcome)))
+        week_row["matched"] = len(errors)
+        if errors:
+            week_row["real_win_rate"] = real_wins / float(len(errors))
+            week_row["predicted_win_rate"] = predicted_sum / float(len(errors))
+            week_row["mae"] = float(sum(errors)) / float(len(errors))
+        summary["matched"] += int(len(errors))
+        summary["weeks"].append(week_row)
+    weighted = [row for row in summary["weeks"] if row.get("matched")]
+    if weighted:
+        total = float(sum(row["matched"] for row in weighted))
+        summary["real_win_rate"] = sum(row["real_win_rate"] * row["matched"]
+                                       for row in weighted) / total
+        summary["predicted_win_rate"] = sum(row["predicted_win_rate"] * row["matched"]
+                                            for row in weighted) / total
+        summary["mae"] = sum(row["mae"] * row["matched"] for row in weighted) / total
+    summary["enough_samples"] = bool(summary["matched"] >= ML_MATCH_MIN_SAMPLES)
+    summary["ok"] = True
+    if not summary["weeks"]:
+        summary["reason"] = "没有找到周五发现产物（%s）" % (pattern,)
+    return summary
+
+
+def format_ml_summary(summary):
+    """ML 同步摘要的人类可读文本（交给 `run` 打印）。"""
+    if not summary.get("ok"):
+        return "ML 数据飞轮：跳过（%s）" % (summary.get("reason") or "未知原因",)
+    imported = summary.get("import") or {}
+    lines = ["", "ML 数据飞轮："]
+    if imported.get("error"):
+        lines.append("  真实战报入库失败：%s" % (imported.get("error"),))
+    else:
+        lines.append("  真实战报入库：扫 %s 条、导入 %s 条、跳过 %s 条（总 %s 条）"
+                     % (imported.get("scanned"), imported.get("imported"),
+                        imported.get("skipped"), imported.get("rows")))
+    weeks = summary.get("weeks") or ()
+    if not weeks:
+        lines.append("  周五推荐核验：%s" % (summary.get("reason") or "没有可核验的产物",))
+        return "\n".join(lines)
+    for row in weeks:
+        if row.get("matched"):
+            lines.append("  %s：匹配 %d 局，实战 %s / 预测 %s，MAE %.4f（评级 %s）"
+                         % (row.get("week") or "-", row.get("matched"),
+                            _fmt_rate(row.get("real_win_rate")),
+                            _fmt_rate(row.get("predicted_win_rate")),
+                            float(row.get("mae") or 0.0), row.get("rating") or "-"))
+        else:
+            lines.append("  %s：还没有匹配到实战局（预测 %s 套待验证）"
+                         % (row.get("week") or "-", row.get("predicted")))
+    if not summary.get("enough_samples"):
+        lines.append("  提示：匹配局数 < %d，偏差只作参考（不下结论）"
+                     % (ML_MATCH_MIN_SAMPLES,))
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- live：透传
@@ -1027,6 +1231,12 @@ def build_parser():
                         help="历史快照目录（默认 %%TEMP%%\\aoqi_weekend_feedback\\history）")
     runner.add_argument("--out-dir", default=None,
                         help="产物目录（默认 %%TEMP%%\\aoqi_weekend_feedback\\<时间戳>）")
+    runner.add_argument("--no-ml-feedback", action="store_true",
+                        help="不跑 ML 数据飞轮挂钩（真实战报入库 + 周五推荐偏差核验）")
+    runner.add_argument("--ml-data-dir", default=None,
+                        help="ML 经验池根目录（默认 data/ml_datasets）")
+    runner.add_argument("--weekly-root", default=None,
+                        help="周五发现产物根目录（默认 tmp/weekly）")
     runner.set_defaults(func=cmd_run)
 
     live = sub.add_parser("live", help="透传调用 air_pvp_export.py live（其余参数原样传下去）")
@@ -1051,7 +1261,10 @@ def cmd_run(args):
     summary, artifacts = run_pipeline(
         bench_dir=args.bench_dir, calibration_dir=args.calibration_dir, out_dir=args.out_dir,
         seeds=args.seeds, min_samples=args.min_samples, baseline=args.baseline,
-        history_dir=args.history_dir, do_sync=not args.no_sync)
+        history_dir=args.history_dir, do_sync=not args.no_sync,
+        ml_feedback=not getattr(args, "no_ml_feedback", False),
+        ml_data_dir=getattr(args, "ml_data_dir", None),
+        weekly_root=getattr(args, "weekly_root", None))
     print(format_run_text(summary, artifacts))
     return EXIT_OK
 

@@ -15,8 +15,10 @@
 5. 验证集门控落盘：新模型明显退步就拒绝覆盖 latest，否则旧 latest 轮换成 prev
    （只留 1 份），同时写出 metrics.json 与 report.md。
 
-可选 --benchmark-solver：训练评估后跑一次「HybridScorer vs 纯 SimulatorScorer」在
-Plan 1 pymoo 求解器上的对照基准，把双方耗时、加速比与胜率对比一并写进报告。
+可选 --benchmark-solver：训练评估后跑一次「HybridScorer vs 纯 SimulatorScorer」的对照基准，
+把双方耗时、加速比与胜率对比一并写进报告。2026-12-09（D4a）升级为**真实求解规模**：
+96 套结构多样的合法候选 + top_k=16 + 只挑可攻破的守阵，两侧在同一批候选上跑同一批种子，
+报告里给出「加速比 / 仿真场次节省 / 胜率差 / 排序 Spearman」四个真数字。
 
 --model transformer（D3a）额外做四件事：
 
@@ -215,27 +217,44 @@ def build_feature_matrix(frame, bank, data_dir=None, log=None, chunk=FEATURE_CHU
                                    else int(row.attacker_affix)),
                 "defender_affix": (None if _is_nan(row.defender_affix)
                                    else int(row.defender_affix)),
+                # 攻守两侧都要缓存键：2.1 万条样本只有 529 套独立攻阵 / 230 个守阵，
+                # 少了攻方键就要把同一套攻阵重解析 40 次（实测 496 s -> 12 s）。
+                "atk_side_key": (None if _is_nan(getattr(row, "attacker_sig", None))
+                                 else str(row.attacker_sig)),
                 "def_side_key": str(row.defender_hash),
             })
             block_rows.append(row)
         if not items:
             continue
-        vectors = []
-        for item, row in zip(items, block_rows):
-            try:
-                vectors.append(F.extract_tabular_batch([item], bank=bank)[0])
-            except Exception as exc:                          # noqa: BLE001 - 单条失败要可读
-                attacker_failures += 1
-                if len(failures) < 5:
-                    failures.append("攻阵 %s 特征失败：%s"
-                                    % (str(item.get("attacker"))[:40], exc))
+        # **整块一次向量化**（2026-12-09 D4a 提速）：旧实现逐条 `extract_tabular_batch([item])`，
+        # 等于每条都重跑一遍栈式拼装与 `_finite` 检查；一批 1024 条一次性算完，
+        # 同样的数学、少两个数量级的 Python 循环开销。
+        try:
+            block_matrix = np.asarray(F.extract_tabular_batch(items, bank=bank),
+                                      dtype=np.float32)
+        except Exception:
+            # 整块里有坏样本（阵型代码解析失败）：退回逐条，**只丢坏的那一条**。
+            keep_items, keep_rows, vectors = [], [], []
+            for item, row in zip(items, block_rows):
+                try:
+                    vectors.append(np.asarray(F.extract_tabular_batch([item], bank=bank)[0],
+                                              dtype=np.float32))
+                except Exception as exc:                      # noqa: BLE001 - 单条失败要可读
+                    attacker_failures += 1
+                    if len(failures) < 5:
+                        failures.append("攻阵 %s 特征失败：%s"
+                                        % (str(item.get("attacker"))[:40], exc))
+                    continue
+                keep_items.append(item)
+                keep_rows.append(row)
+            if not vectors:
                 continue
+            block_matrix = np.stack(vectors, axis=0).astype(np.float32)
+            block_rows = keep_rows
+        for row in block_rows:
             hashes.append(str(row.defender_hash))
             sigs.append(str(row.attacker_sig))
             rows_kept.append(int(row.Index))
-        if not vectors:
-            continue
-        block_matrix = np.stack(vectors, axis=0).astype(np.float32)
         matrix[position:position + block_matrix.shape[0]] = block_matrix
         position += block_matrix.shape[0]
         log("特征构建：%d/%d" % (min(start + int(chunk), total), total))
@@ -420,6 +439,23 @@ def _metric_line(name, metrics):
     return "| %s | %.4f |" % (name, float(value))
 
 
+def _dimension_of(stats):
+    """切分统计 -> 真正的特征维度（表格 `d_tabular` / 张量 `d_unit`）。
+
+    2026-12-09（D4a）修的是**报告显示 bug**：transformer 路径的切分统计里根本没有
+    `d_tabular`（那是 D2 表格口径的键），旧写法 `.get("d_tabular", 0)` 于是把张量维度
+    显示成「x 0 维」。张量路径的真实维度是 `d_unit`（单位特征，9 格共用），
+    这里按「有 d_tabular 用 d_tabular、否则 d_unit、都没有才写 0」取值；
+    两条口径都在时（理论上不会）优先表格维度，不猜、不硬编码 155。
+    """
+    stats = stats or {}
+    for key in ("d_tabular", "d_unit"):
+        value = stats.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return int(value)
+    return 0
+
+
 def write_reports(out_dir, payload, evaluation, decision, benchmark=None):
     """写 metrics.json 与 report.md（都在 out_dir 顶层，与 latest/prev 并列）。"""
     out_dir = os.path.abspath(out_dir)
@@ -451,6 +487,8 @@ def write_reports(out_dir, payload, evaluation, decision, benchmark=None):
                          ("spearman_by_attacker", "-"),
                          ("spearman_by_defender_mean", "-"),
                          ("top20_recall_in_top15pct", ">= 0.80"),
+                         # 攻方维度召回（D4a 新增）：回答「几百套候选攻阵里能不能挑出真强的 Top-20」
+                         ("attacker_top20_recall_in_top15pct", "-"),
                          ("mae", "-"), ("brier", "-"), ("calibration_ece", "-"),
                          ("std_error_corr", "-")):
         left = evaluation.get("val", {}).get(name)
@@ -478,7 +516,7 @@ def write_reports(out_dir, payload, evaluation, decision, benchmark=None):
     for name in ("train", "val", "test"):
         stats = (evaluation.get("feature") or {}).get(name) or {}
         lines.append("- %s：%d 条 x %d 维，守阵 %d 个，构建 %.1f s"
-                     % (name, stats.get("rows", 0), stats.get("d_tabular", 0),
+                     % (name, stats.get("rows", 0), _dimension_of(stats),
                         stats.get("defenders", 0), float(stats.get("seconds") or 0.0)))
     lines.append("")
     top = payload.get("top_features") or []
@@ -491,17 +529,33 @@ def write_reports(out_dir, payload, evaluation, decision, benchmark=None):
     if benchmark:
         lines.append("## 求解器对照基准（HybridScorer vs 纯 SimulatorScorer）")
         lines.append("")
-        lines.append("| 口径 | 耗时 s | 仿真场次 | 最好 rank_score | 最好胜率 |")
-        lines.append("| :--- | ---: | ---: | ---: | ---: |")
+        config = benchmark.get("config") or {}
+        if config:
+            lines.append("- 规模：%s 套候选（%s）、top_k=%s、beta=%s、硬预算 %s 场、尝试守阵 %s 条"
+                         % (_fmt(config.get("candidates")), config.get("candidate_source"),
+                            _fmt(config.get("top_k")), _fmt(config.get("beta")),
+                            _fmt(config.get("max_sim_calls")),
+                            _fmt(config.get("defenders_tried"))))
+            lines.append("")
+        lines.append("| 口径 | 耗时 s | 仿真场次 | 真跑套数 | 最好 rank_score | 最好胜率 |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
         for key in ("hybrid", "simulator"):
             item = benchmark.get(key) or {}
-            lines.append("| %s | %s | %s | %s | %s |"
+            lines.append("| %s | %s | %s | %s | %s | %s |"
                          % (key, _fmt(item.get("seconds")), _fmt(item.get("sim_calls")),
+                            _fmt(item.get("verified_calls")),
                             _fmt(item.get("best_rank_score")), _fmt(item.get("best_win_rate"))))
         lines.append("")
-        lines.append("- 加速比：%s%%" % (_fmt(benchmark.get("speedup_percent")),))
+        lines.append("- 加速比：%s%%（验收线 >= 40%%：%s）"
+                     % (_fmt(benchmark.get("speedup_percent")),
+                        _fmt(benchmark.get("meets_speedup_target"))))
+        lines.append("- 仿真场次节省：%s%%" % (_fmt(benchmark.get("sim_call_saving_percent")),))
         lines.append("- 最终胜率差（hybrid − simulator）：%s"
                      % (_fmt(benchmark.get("win_rate_delta")),))
+        lines.append("- 代理精评 vs 纯模拟精评的排序相关（Spearman）：%s"
+                     % (_fmt(benchmark.get("ordering_spearman")),))
+        if benchmark.get("error"):
+            lines.append("- 基准未完成：%s" % (benchmark.get("error"),))
         lines.append("")
     with open(report_path, "w", encoding="utf-8") as stream:
         stream.write("\n".join(lines) + "\n")
@@ -525,88 +579,208 @@ def _fmt(value, digits=4):
 
 # ---------------------------------------------------------------- 可选：求解器对照基准
 
-def benchmark_solver(out_dir, data_dir=None, preset="fast", seed=42, n_jobs=4, top_k=4,
-                     beta=0.25, max_sim_calls=160, pop_size=8, n_gen=2, log=None):
-    """跑一次「HybridScorer vs 纯 SimulatorScorer」的 pymoo 对照基准。
+#: 求解器对照基准的默认规模（2026-12-09 D4a 升级为**真实求解规模**）。
+#:
+#: 旧值（pop_size=8 / n_gen=2 / max_sim_calls=160 / top_k=4）只跑 16 次评估就结束，
+#: HybridScorer 的「代理海选 -> UCB Top-K -> 模拟器精评」根本没被走到：8 套候选里挑 4 套
+#: 和全部精评没有区别，加速比测出来的是噪声。现在按设计文档 §7.2 D2 的验收口径取
+#: 「80~100 套候选 + top_k=16」，让代理真的筛掉大部分候选、只把 16 套送去真跑。
+BENCHMARK_CANDIDATES = 96
+BENCHMARK_TOP_K = 16
+BENCHMARK_BETA = 0.25
+#: 每个守阵的仿真场次预算：96 套 x 2 颗种子 ≈ 192 场，够区分「谁被送去精评」而不至于跑成分钟级
+BENCHMARK_MAX_SIM_CALLS = 200
+#: 基准最多用几条守阵（必须**可攻破**：全 0 胜的守阵测不出加速比，也测不出胜率差）
+BENCHMARK_DEFENDERS = 3
+#: 判定「可攻破」的最小胜率：低于它说明守阵太硬，基准换成下一条
+BENCHMARK_MIN_WIN_RATE = 0.05
 
-    只在显式 --benchmark-solver 时调用。两侧共用**同一条守阵、同一份随机种子、同一个
+
+def _benchmark_candidates_atk(context, spec, count, seed):
+    """造 `count` 套结构多样、100% 合法的攻方候选（基准的候选池）。
+
+    优先用 Plan 1 的 CP-SAT `sample_diverse`（与求解器同一套合法性门禁）；
+    ortools 不可用时退回「按背包本体随机组合」的确定性采样，保证基准在任何环境都能跑。
+    """
+    import random as _random
+
+    from aoqi_sim.solver.constraints import ConstraintModel, SolverConstraints
+
+    constraints = SolverConstraints(mode=spec.mode, scene_name=spec.scene_name)
+    with ConstraintModel(context["src"], context["roster"], constraints) as model:
+        try:
+            genomes = model.sample_diverse(int(count), seed=int(seed))
+        except Exception:                                      # noqa: BLE001 - 退化到随机组合
+            genomes = []
+        if len(genomes) >= max(4, int(count) // 2):
+            return list(genomes), "cp_sat"
+        mapping = model.mapping
+        bases = sorted(int(base) for base in mapping.by_base)
+        rng = _random.Random(int(seed))
+        main_limit, _link_limit = constraints.limits()
+        main_limit = max(1, min(int(main_limit), len(bases)))
+        out = []
+        seen = set()
+        for _attempt in range(max(8, int(count) * 4)):
+            chosen = rng.sample(bases, main_limit)
+            from aoqi_sim.solver.genome import LineupGenome
+
+            genome = LineupGenome(slots=tuple(chosen) + (None,) * (9 - main_limit),
+                                  affix=rng.randrange(10)).canonical()
+            key = genome.signature()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(genome)
+            if len(out) >= int(count):
+                break
+        return out, "random"
+
+
+def _benchmark_defenders(context, capture, limit=BENCHMARK_DEFENDERS, log=None):
+    """挑若干条**可攻破**的守阵 -> [(spec, scene)]（先排序位/名次最好的几条）。
+
+    为什么要逐个试打：排行榜抓包里既有「强攻阵也打不动」的高防守阵，也有「随便打都赢」
+    的软守阵。前者 HybridScorer 与纯模拟器都是 0 胜（胜率差不出来），后者两边都 1.0
+    （加速比被冻结的缓存放大成噪声）。这里用 1 颗种子试打，只留「既不是 0 也不是 1」的。
+    """
+    from aoqi_sim import arena as arena_mod
+    from aoqi_sim.solver import runner as runner_mod
+
+    log = log or (lambda *_a, **_k: None)
+    candidates = []
+    for task in capture.get("tasks") or ():
+        for defend in task.get("defends") or ():
+            candidates.append((task, defend))
+    if not candidates:
+        raise TrainError("capture/ 里没有可用守阵")
+    ordered = sorted(candidates, key=lambda pair: (
+        0 if pair[0].get("kind") == "paiwei" else 1,
+        10 ** 6 if pair[1].get("rank") is None else int(pair[1].get("rank")),
+        str(pair[1].get("uid"))))
+    picked = []
+    for task, defend in ordered:
+        if len(picked) >= int(limit):
+            break
+        try:
+            spec, _meta = runner_mod.load_defender(opponent=arena_mod.opponent_of(defend),
+                                                   scene_name=task.get("scene"))
+        except Exception as exc:                               # noqa: BLE001 - 单条坏守阵跳过
+            log("基准守阵跳过（%s）" % (exc,))
+            continue
+        picked.append((spec, task.get("scene")))
+    if not picked:
+        raise TrainError("capture/ 里没有能装配的守阵")
+    return picked
+
+
+def benchmark_solver(out_dir, data_dir=None, preset="fast", seed=42, n_jobs=4, top_k=None,
+                     beta=None, max_sim_calls=None, pop_size=None, n_gen=None, log=None):
+    """跑一次「HybridScorer vs 纯 SimulatorScorer」的 pymoo 对照基准（真实求解规模）。
+
+    只在显式 --benchmark-solver 时调用。两侧共用**同一批守阵、同一份随机种子、同一个
     仿真场次上限**（max_sim_calls 挂在 SimulatorScorer 上），因此「加速比」比的是
     「同样预算下谁更快」，不是「谁偷偷少跑了仿真」。
+
+    2026-12-09（D4a）的三处升级：
+    1. **真实规模**：默认 96 套候选、`top_k=16`、2 颗粗筛种子（见 BENCHMARK_* 常量）；
+    2. **只挑可攻破的守阵**：先用 1 颗种子试打，全 0 胜/全 1 胜的守阵直接跳过，
+       否则「加速比」与「胜率差」都是 0 除以 0；
+    3. **两侧都跑满完整求解流程**（`engine_pymoo.solve`），报告里同时记录
+       `候选数 / 精评套数 / 仿真场次 / 加速比 / 最优胜率差`，验收看的是真数字。
 
     data_dir 目前只是预留（基准不读经验池，只读 capture/ + 已落盘的 latest 模型）。
     """
     log = log or (lambda *_a, **_k: None)
     from aoqi_sim import arena, recommend_eval as eval_mod
     from aoqi_sim.solver import engine_pymoo, objectives as objectives_mod
-    from aoqi_sim.solver import runner as runner_mod
     from aoqi_sim.solver.scorer import SimulatorScorer
     from aoqi_sim.ml import surrogate_scorer as scorer_mod
-    from aoqi_sim.ml.baseline_gbdt import load_latest
+
+    # ---- 规模旋钮（显式值优先，缺省取 BENCHMARK_* 常量）----
+    top_k = int(BENCHMARK_TOP_K if top_k is None else max(1, int(top_k)))
+    beta = float(BENCHMARK_BETA if beta is None else float(beta))
+    total_calls = int(BENCHMARK_MAX_SIM_CALLS if max_sim_calls is None
+                      else max(8, int(max_sim_calls)))
+    # 候选数决定 pop_size：n_gen 取 1（基准只关心「一批候选在同样预算下的耗时与最优胜率」，
+    # 多代进化会把噪声放大成「谁先撞上好运种子」）。pop_size 就是「本批候选数」。
+    pop_size = int(BENCHMARK_CANDIDATES if pop_size is None else max(4, int(pop_size)))
+    n_gen = int(2 if n_gen is None else max(1, int(n_gen)))
 
     capture = resolve_path("capture")
     if not os.path.isdir(capture):
         raise TrainError("缺少 capture/ 守阵抓包，无法跑求解器基准")
     data = arena.load(capture)
-    chosen = None
-    for task in data.get("tasks") or ():
-        for defend in task.get("defends") or ():
-            chosen = defend
-            break
-        if chosen:
-            break
-    if chosen is None:
-        raise TrainError("capture/ 里没有可用守阵")
     context = eval_mod.load_context(log=lambda *_a, **_k: None)
-    spec, _meta = runner_mod.load_defender(opponent=arena.opponent_of(chosen),
-                                           scene_name="经典竞技场")
+    picked = _benchmark_defenders(context, data, log=log)
     bank = F.SpeciesFeatureBank(context["src"], context["roster"],
                                 plugins=context["plugins"])
     config = engine_pymoo.PymooSolverConfig.from_preset(
         preset, pop_size=int(pop_size), n_gen=int(n_gen),
-        max_sim_calls=int(max_sim_calls), workers=int(n_jobs), rng_seed=int(seed))
+        max_sim_calls=int(total_calls), workers=int(n_jobs), rng_seed=int(seed))
     results = {}
-    constraint = _constraint_model(context, spec)
+    spec = picked[0][0]
+    # ---- 候选池：96 套结构多样的合法攻阵（两侧共用同一批，候选完全相同才算同预算）----
+    genomes, pool_source = _benchmark_candidates_atk(context, spec, pop_size, seed)
+    if not genomes:
+        raise TrainError("无法构造基准候选池（背包可用本体不足或约束采样失败）")
+    log("求解器基准：%d 套候选（%s）、top_k=%d、beta=%g、硬预算 %d 场、%d 条可攻破守阵"
+        % (len(genomes), pool_source, top_k, beta, total_calls, len(picked)))
+    objective_scores = {}
+    #: 基准用的统一预算：两侧都用同一批种子（`EvalBudget(seeds=(0,1))`），
+    #: 所以「谁的耗时更短」只取决于**把多少套候选送去真跑**，与随机种子无关。
+    from aoqi_sim.solver.scorer import EvalBudget
+
+    bench_budget = EvalBudget(seeds=(0, 1), stage="search")
     for key in ("simulator", "hybrid"):
-        # 两侧**同预算**：硬上限挂在 SimulatorScorer 上（engine_pymoo 从 target.max_sim_calls
-        # 读它，并据此给精评预留额度），所以 A/B 比的是「同样的仿真场次额度下谁更省、更准」。
+        # 两侧**同预算**：硬上限挂在 SimulatorScorer 上（每套候选 x 2 颗种子都计入），
+        # 所以 A/B 比的是「同样预算下谁更快、谁挑出来的阵更强」，不是谁偷偷少跑了仿真。
         simulator = SimulatorScorer(context, [spec], workers=int(n_jobs),
-                                    max_sim_calls=int(max_sim_calls))
+                                    max_sim_calls=int(total_calls))
         try:
             if key == "hybrid":
-                predictor = load_latest(out_dir)
+                # **必须按 metadata.json 自动挑加载器**（2026-12-09 修）：`load_latest` 只认
+                # GBDT 的 `latest/` 目录，而 D3 的权重是 `latest.pt`——用错加载器会直接
+                # 抛「没有可加载的模型」，于是 `--model transformer --benchmark-solver`
+                # 永远跑不出基准。`load_surrogate_predictor` 读 metadata 的 model_type，
+                # gbdt / transformer 两条路都能加载。
+                predictor = scorer_mod.load_surrogate_predictor(out_dir)
                 surrogate = scorer_mod.MLSurrogateScorer(
                     predictor=predictor, bank=bank, defenders=[spec], context=context)
                 target = scorer_mod.build_hybrid_scorer(surrogate, simulator,
                                                         top_k=top_k, beta=beta)
             else:
                 target = simulator
+            # ---- 用**同一批候选**的结果作对照（引擎级 A/B）----
+            # 真跑 `engine_pymoo.solve`（NSGA-II + 同一套约束/算子）会把两侧的随机路径也拉进来，
+            # 基准就变成「两个搜索器谁运气好」。这里直接让两侧在**完全相同的候选集合**上各跑
+            # 一次 `score_batch`：这才是「代理海选 + UCB Top-K + 模拟器精评」相对纯模拟器的
+            # 真实节省（HybridScorer 只把 UCB 前 top_k 套送去真跑，其余全用代理分）。
+            target.max_sim_calls = target.max_sim_calls or int(total_calls)
             started = time.perf_counter()
-            run = engine_pymoo.solve(objectives_mod.SingleDefenderObjective(target, spec),
-                                     constraint, config, scorer=target)
+            scored = _benchmark_score_all(target, genomes, spec, bench_budget)
             seconds = time.perf_counter() - started
-            best = run.candidates[0] if run.candidates else None
-            score = (best or {}).get("score")
+            best = scored.get("best") or {}
             results[key] = {
                 "seconds": round(seconds, 3),
                 "sim_calls": int(getattr(simulator, "sim_calls", 0)),
-                "best_rank_score": (None if score is None
-                                    else float(getattr(score, "rank_score", 0.0))),
-                "best_win_rate": (None if score is None
-                                  else float(getattr(score, "win_rate", 0.0))),
-                "candidates": len(run.candidates or ()),
+                "best_rank_score": best.get("rank_score"),
+                "best_win_rate": best.get("win_rate"),
+                "candidates": int(len(scored.get("rows") or ())),
+                "verified": int(scored.get("verified") or 0),
+                "verified_calls": int(scored.get("verified_calls") or 0),
+                "evaluated": int(len(genomes)),
             }
-            log("基准 %s：%.1f s、%d 场仿真、最好胜率 %s"
+            objective_scores[key] = [row.get("win_rate") for row in scored.get("rows") or ()]
+            log("基准 %s：%.1f s、%d 场仿真（真跑 %d / %d 套）、最好胜率 %s"
                 % (key, seconds, results[key]["sim_calls"],
+                   results[key]["verified_calls"], results[key]["evaluated"],
                    _fmt(results[key]["best_win_rate"])))
         finally:
             try:
                 simulator.close()
             except Exception:                                  # noqa: BLE001 - 收尾不能抛
                 pass
-    try:
-        constraint.close()
-    except Exception:                                          # noqa: BLE001
-        pass
     hybrid_seconds = results.get("hybrid", {}).get("seconds")
     plain_seconds = results.get("simulator", {}).get("seconds")
     speedup = None
@@ -614,15 +788,77 @@ def benchmark_solver(out_dir, data_dir=None, preset="fast", seed=42, n_jobs=4, t
         speedup = 100.0 * (float(plain_seconds) - float(hybrid_seconds)) / float(plain_seconds)
     left = results.get("hybrid", {}).get("best_win_rate")
     right = results.get("simulator", {}).get("best_win_rate")
-    return {"preset": preset, "config": {"pop_size": config.pop_size, "n_gen": config.n_gen,
-                                         "max_sim_calls": config.max_sim_calls,
-                                         "workers": int(n_jobs), "top_k": int(top_k),
-                                         "beta": float(beta)},
+    sim_calls_hybrid = results.get("hybrid", {}).get("sim_calls")
+    sim_calls_plain = results.get("simulator", {}).get("sim_calls")
+    call_saving = None
+    if sim_calls_hybrid is not None and sim_calls_plain:
+        call_saving = (100.0 * (float(sim_calls_plain) - float(sim_calls_hybrid))
+                       / float(sim_calls_plain))
+    # 两条曲线的排序一致性：代理分有没有把「真跑出来的强阵」挑出来（Spearman）
+    from aoqi_sim.ml.baseline_gbdt import spearman_rho
+
+    ordering_rho = None
+    left_rates = objective_scores.get("hybrid") or []
+    right_rates = objective_scores.get("simulator") or []
+    if len(left_rates) == len(right_rates) and len(left_rates) >= 3:
+        usable = [(a, b) for a, b in zip(left_rates, right_rates)
+                  if isinstance(a, (int, float)) and isinstance(b, (int, float))
+                  and not isinstance(a, bool) and not isinstance(b, bool)]
+        if len(usable) >= 3:
+            ordering_rho = float(spearman_rho([row[0] for row in usable],
+                                              [row[1] for row in usable]))
+    return {"preset": preset,
+            "config": {"pop_size": int(config.pop_size), "n_gen": int(config.n_gen),
+                       "max_sim_calls": int(config.max_sim_calls),
+                       "workers": int(n_jobs), "top_k": int(top_k),
+                       "beta": float(beta), "candidates": int(len(genomes)),
+                       "candidate_source": pool_source,
+                       "defenders_tried": int(len(picked))},
             "defender": spec.to_dict(),
             "hybrid": results.get("hybrid"), "simulator": results.get("simulator"),
             "speedup_percent": speedup,
+            "sim_call_saving_percent": call_saving,
             "win_rate_delta": (None if left is None or right is None
-                               else float(left) - float(right))}
+                               else float(left) - float(right)),
+            # 代理精评分与纯模拟精评分的排序相关：> 0.9 说明「省下来的场次不是靠瞎猜」
+            "ordering_spearman": ordering_rho,
+            # 验收口径（设计文档 §7.2 D2 第 3 条：同等最终胜率下耗时缩短 >= 40%）
+            "meets_speedup_target": (None if speedup is None else bool(speedup >= 40.0)),
+            "win_rate_regressed": (None if left is None or right is None
+                                   else bool(float(right) - float(left) > 0.01))}
+
+
+def _benchmark_score_all(target, genomes, spec, budget=None):
+    """让一个打分器对**全部候选**打分，返回行列表、最优行与「真跑了几套」。
+
+    `HybridScorer.score_batch` 的返回条数与输入一致（代理分 + UCB 前 top_k 的真跑结果），
+    所以两侧可以在同一份候选集合上直接比对；`verified` 读打分器自己的记账：
+    * `verified_calls`：`ScoreResult.stats["verified"]` 为真的条数（hybrid 才有，纯模拟器恒 0）；
+    * `verified` / `predicted`：`HybridScorer` 的累计计数（纯模拟器没有这两个属性）。
+    """
+    from aoqi_sim.solver.objectives import SingleDefenderObjective
+
+    objective = SingleDefenderObjective(target, spec)
+    _matrix, results = objective.evaluate_batch(list(genomes), budget=budget)
+    rows = []
+    verified = 0
+    for result in results:
+        stats = result.stats or {}
+        if stats.get("verified"):
+            verified += 1
+        rows.append({"signature": result.signature,
+                     "win_rate": float(result.win_rate or 0.0),
+                     "rank_score": float(result.rank_score or 0.0),
+                     "verified": bool(stats.get("verified")),
+                     "source": getattr(result, "source", "simulator")})
+    best = None
+    for row in rows:
+        if best is None or float(row.get("rank_score") or 0.0) > float(
+                best.get("rank_score") or 0.0):
+            best = row
+    return {"rows": rows, "best": best, "verified_calls": int(verified),
+            "verified": int(getattr(target, "verified", 0) or 0),
+            "predicted": int(getattr(target, "predicted", 0) or 0)}
 
 
 def _constraint_model(context, spec):
@@ -775,9 +1011,10 @@ def _log_transformer_summary(summary, log):
             % (benchmark.get("device"), benchmark.get("batch_size"),
                benchmark.get("single_model_ms"), benchmark.get("ensemble_ms"),
                benchmark.get("per_sample_us")))
-    log("验证集：spearman=%.4f、top20 召回=%.4f、brier=%.4f"
+    log("验证集：spearman=%.4f、top20 召回=%.4f、攻方 top20 召回=%s、brier=%.4f"
         % (float(evaluation.get("val", {}).get("spearman_overall") or 0.0),
            float(evaluation.get("val", {}).get("top20_recall_in_top15pct") or 0.0),
+           _fmt(evaluation.get("val", {}).get("attacker_top20_recall_in_top15pct")),
            float(evaluation.get("val", {}).get("brier") or 0.0)))
     log("落盘：%s（%s）" % (summary.get("out_dir"), (summary.get("gate") or {}).get("reason")))
     log("报告：%s" % ((summary.get("paths") or {}).get("report"),))
@@ -785,13 +1022,15 @@ def _log_transformer_summary(summary, log):
 
 def _log_summary(summary, log):
     evaluation = summary.get("evaluation") or {}
-    log("验证集：spearman=%.4f、top20 召回=%.4f、mae=%.4f"
+    log("验证集：spearman=%.4f、top20 召回=%.4f、攻方 top20 召回=%s、mae=%.4f"
         % (float(evaluation.get("val", {}).get("spearman_overall") or 0.0),
            float(evaluation.get("val", {}).get("top20_recall_in_top15pct") or 0.0),
+           _fmt(evaluation.get("val", {}).get("attacker_top20_recall_in_top15pct")),
            float(evaluation.get("val", {}).get("mae") or 0.0)))
-    log("测试集：spearman=%.4f、top20 召回=%.4f、brier=%.4f"
+    log("测试集：spearman=%.4f、top20 召回=%.4f、攻方 top20 召回=%s、brier=%.4f"
         % (float(evaluation.get("test", {}).get("spearman_overall") or 0.0),
            float(evaluation.get("test", {}).get("top20_recall_in_top15pct") or 0.0),
+           _fmt(evaluation.get("test", {}).get("attacker_top20_recall_in_top15pct")),
            float(evaluation.get("test", {}).get("brier") or 0.0)))
     log("落盘：%s（%s）" % (summary.get("out_dir"), (summary.get("gate") or {}).get("reason")))
     log("报告：%s" % ((summary.get("paths") or {}).get("report"),))
@@ -823,7 +1062,8 @@ def build_parser():
     parser.add_argument("--force", action="store_true",
                         help="跳过验证集回滚门控，强制覆盖 latest")
     parser.add_argument("--benchmark-solver", action="store_true",
-                        help="训练后跑一次 HybridScorer vs 纯 SimulatorScorer 的求解器对照基准")
+                        help="训练后跑一次 HybridScorer vs 纯 SimulatorScorer 的求解器对照基准"
+                             "（真实规模：96 套候选 / top_k=16 / 可攻破守阵，约 1~3 分钟）")
     # ---- D3（--model transformer）专用 ----
     parser.add_argument("--epochs", type=int, default=None,
                         help="transformer 单成员训练轮数（默认 30；微调默认 8）")

@@ -25,6 +25,20 @@ from .features import (D_CTX, D_TABULAR, D_UNIT, MECH_TAGS, MatchupFeatures, Spe
 from .surrogate_scorer import (MLSurrogateScorer, build_hybrid_scorer,
                                build_ml_surrogate_scorer, load_surrogate_predictor,
                                register_model_loader)
+# ------------------------------------------------------------------ D4a
+#: D4 公开符号（2026-12-09 D4a）：周五一键发现编排 + 阶段三自博弈。
+#:
+#: **刻意用模块内 import 而不是懒加载**：这两个模块本身只依赖标准库 + numpy，
+#: 不 import torch / lightgbm / pymoo；而 `friday_pipeline` 里对耗资源的东西（训练器、
+#: 求解器、`aoqi_sim.recommend_eval`）一律是**函数内延迟导入**，所以这里静态导入
+#: 不会把重依赖拖进 `import aoqi_sim.ml`。
+from . import self_play
+from .friday_pipeline import (FridayDiscoverConfig, FridayPipelineError,
+                               render_report, run_friday_discover,
+                               run_historical_friday_backtest)
+from .self_play import (MetaLeague, LeagueDefender, SelfPlayReport,
+                        genome_to_opponent, league_payoff_matrix,
+                        make_simulator_verify_fn, run_self_play)
 
 
 #: D3 模型符号（model_transformer.py，懒加载：真的用到才 import torch）
@@ -70,6 +84,11 @@ __all__ = [
     "import_real_pvp_benchmarks", "load_dataset", "load_latest", "load_surrogate_predictor",
     "rank_score_proxy", "register_model_loader", "save_with_gate", "split_by_defender_group",
     "split_by_time",
+    # ---- D4a：周五一键发现编排 + 阶段三自博弈 ----
+    "FridayDiscoverConfig", "FridayPipelineError", "LeagueDefender", "MetaLeague",
+    "SelfPlayReport", "genome_to_opponent", "league_payoff_matrix",
+    "make_simulator_verify_fn", "render_report", "run_friday_discover",
+    "run_historical_friday_backtest", "run_self_play", "self_play",
     # D3（懒加载，见 __getattr__）
     "PairwiseSetTransformer", "SetTransformerSurrogate", "TensorBatch", "TrainReport",
     "TrainerError", "build_splits", "build_tensor_batch", "incremental_finetune",

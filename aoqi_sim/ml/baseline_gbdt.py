@@ -369,6 +369,65 @@ def _candidate_count_of(defender_hashes, candidates_per_defender=None):
     return counts
 
 
+def _top20_recall_by_attacker(y_true, y_pred, attacker_sigs, top_k=TOP20_SIZE,
+                              ratio=TOP20_RATIO):
+    """**攻方维度**的 Top-20 强阵召回（2026-12-09 D4a 新增）。
+
+    为什么必须单列：`_top20_recall` 是按**守阵**分桶的——它回答「同一条守阵里，模型能不能
+    把能赢它的强攻阵挑出来」。但周五发现流程真正问的是另一个问题：**「在几百套候选攻阵里，
+    模型能不能把整体最强的 Top-20 套排到前 15%」**。同一套攻阵会打在多个守阵上，
+    按守阵分桶会把它的多场结果拆进不同桶，攻方维度的召回因此被稀释/错估。
+
+    口径（与设计文档 §7.2 的「真强阵被模型排进前 15%」同义，只是把「阵」定义为攻阵）：
+    1. 先按 `attacker_sig` 聚合：真实胜率 = 该攻阵在所有守阵上的**平均**真值，
+       预测胜率 = 同组**平均**预测值（多守阵的加权就在这一步自然完成）；
+    2. 攻阵总数 N = 不同 sig 的数量；真实 Top-`top_k`（20）与预测前 `ceil(ratio*N)`（15%）；
+    3. 召回 = |真实 Top-20 ∩ 预测前 15%| / 真实 Top-20 的条数；
+    4. N < ceil(20/0.15)=134 时 15% 装不下 Top-20 自己，门槛提到 `max(20, ceil(0.15N))`
+       （与 `_top20_recall` 完全同一条兜底规则），并把实际用的门槛记进返回值。
+    """
+    groups = {}
+    order = []
+    for index, key in enumerate(attacker_sigs):
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(index)
+    if not order:
+        return {"attacker_top20_recall_in_top15pct": 0.0,
+                "attacker_top20_recall_strict": 0.0,
+                "attacker_top20_in_top20": 0.0,
+                "attacker_top20_recall_cut_used": 0,
+                "attacker_top20_recall_threshold_used": "strict",
+                "attacker_count_for_recall": 0}
+    true_means = np.asarray([float(np.mean(y_true[groups[key]])) for key in order],
+                            dtype=np.float64)
+    pred_means = np.asarray([float(np.mean(y_pred[groups[key]])) for key in order],
+                            dtype=np.float64)
+    total = int(len(order))
+    width = int(math.ceil(float(TOP20_SIZE) / float(ratio)))
+    effective_top = int(min(int(top_k), total))
+    strict_cut = max(1, int(math.ceil(float(ratio) * total)))
+    cut_used = strict_cut if total >= width else max(int(top_k), strict_cut)
+    cut_used = int(min(cut_used, total))
+    true_top = set(int(item) for item in _top_indices(true_means, effective_top))
+    pred_strict = set(int(item) for item in _top_indices(pred_means, strict_cut))
+    pred_used = set(int(item) for item in _top_indices(pred_means, cut_used))
+    pred_top20 = set(int(item) for item in _top_indices(pred_means, int(top_k)))
+    lowered = cut_used != strict_cut
+    return {
+        "attacker_top20_recall_in_top15pct": (float(len(true_top & pred_used))
+                                              / float(effective_top)),
+        "attacker_top20_recall_strict": (float(len(true_top & pred_strict))
+                                        / float(effective_top)),
+        "attacker_top20_in_top20": (float(len(true_top & pred_top20))
+                                    / float(effective_top)),
+        "attacker_top20_recall_cut_used": int(cut_used),
+        "attacker_top20_recall_threshold_used": "at_least_20" if lowered else "strict",
+        "attacker_count_for_recall": int(total),
+    }
+
+
 def _top20_recall(y_true, y_pred, defender_hashes, candidates_per_defender=None,
                   top_k=TOP20_SIZE, ratio=TOP20_RATIO):
     """Top-20 强阵召回率（严格 / 文档口径 / 前 20 名 / 前 30% 四套，全部记录不隐藏边界）。
@@ -450,6 +509,10 @@ def evaluate_surrogate_metrics(y_true, y_pred, defender_hashes, attacker_sigs=No
     * spearman_by_defender_mean：每个守阵内部（攻方之间）秩相关的均值，只统计攻方 >= 3 的守阵；
     * top20_recall_in_top15pct：真实 Top-20 强阵被模型排进前 15% 的比例（§7.2 硬指标）；
       候选池不足 134 条时门槛提到 20 名，另有 top20_recall_strict / top20_in_top20 对照；
+    * attacker_top20_recall_in_top15pct：**攻方维度**的同一条口径——按 attacker_sig 聚合
+      多守阵的平均真值/平均预测，算「真实 Top-20 强攻阵被排进前 15% 攻阵」的比例，
+      另带 attacker_top20_recall_strict / attacker_top20_in_top20 / attacker_count_for_recall；
+      attacker_sigs 缺失时该键为 None（不拿 0 冒充「召回是 0」）；
     * mae / rmse / brier / calibration_ece / std_error_corr。
     """
     y_true = _as_float_array(y_true)
@@ -531,6 +594,12 @@ def evaluate_surrogate_metrics(y_true, y_pred, defender_hashes, attacker_sigs=No
 
     # ---- Top-20 召回（§7.2 硬指标）----
     metrics.update(_top20_recall(y_true, y_pred, defender_hashes, candidates_per_defender))
+    # ---- 攻方维度 Top-20 召回（2026-12-09 D4a 新增，键名固定、只增不改）----
+    # 没有 attacker_sigs 时给 None（不是 0）：拿不到攻方身份就没有这个指标的证据，
+    # 用 0 冒充会让报告与门控误以为「召回是 0」。原有全部键名与取值口径 100% 不变。
+    metrics["attacker_top20_recall_in_top15pct"] = None
+    if sigs is not None:
+        metrics.update(_top20_recall_by_attacker(y_true, y_pred, sigs))
     return metrics
 
 

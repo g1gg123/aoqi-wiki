@@ -550,3 +550,91 @@ def test_cli_rejects_transformer_until_d3(train_mod, tmp_path):
          "--out-dir", str(tmp_path / "m"), "--quiet"])
     with pytest.raises(train_mod.TrainError):
         train_mod.train(args, context={"src": {}, "roster": {}, "plugins": {}})
+
+
+# ---------------------------------------------------------------- 攻方维度 Top-20 召回（D4a 新增）
+
+def test_attacker_top20_recall_is_none_without_sigs():
+    """没有 attacker_sigs 时该键为 None（不拿 0 冒充「召回是 0」）。"""
+    rng = np.random.RandomState(7)
+    y_true = rng.rand(40)
+    metrics = B.evaluate_surrogate_metrics(y_true, y_true.copy(), ["d"] * 40)
+    assert "attacker_top20_recall_in_top15pct" in metrics
+    assert metrics["attacker_top20_recall_in_top15pct"] is None
+    # 没有 sigs 时不产生攻方维度的其它键（只留一个 None 的召回占位）
+    assert "attacker_count_for_recall" not in metrics
+
+
+def test_attacker_top20_recall_perfect_ordering():
+    """攻方维度完美排序 -> 召回 100%%（按 sig 聚合多守阵的平均值）。"""
+    # 30 套攻阵 x 4 条守阵 = 120 条样本；攻方可区分且排序完美
+    rows = 120
+    sigs = ["a%02d" % (index % 30) for index in range(rows)]
+    hashes = ["d%d" % (index // 30) for index in range(rows)]
+    strength = dict(("a%02d" % index, float(index)) for index in range(30))
+    y_true = np.asarray([strength[sig] / 29.0 for sig in sigs])
+    metrics = B.evaluate_surrogate_metrics(y_true, y_true.copy(), hashes,
+                                           attacker_sigs=sigs)
+    # 30 套攻阵 < 134 -> 门槛提到 20 名；真 Top-20 全部命中
+    assert metrics["attacker_count_for_recall"] == 30
+    assert metrics["attacker_top20_recall_in_top15pct"] == pytest.approx(1.0)
+    assert metrics["attacker_top20_in_top20"] == pytest.approx(1.0)
+    assert metrics["attacker_top20_recall_threshold_used"] == "at_least_20"
+
+
+def test_attacker_top20_recall_flipped_ordering_is_zero():
+    """反序预测 -> 召回 0（攻方维度也要能识别「完全排反」）。
+
+    用 200 套攻阵：此时 15% = 30 名是**严格门槛**（N >= 134），真 Top-20 与预测前 30
+    在完全反序下零重叠。若用 30 套攻阵，门槛会放宽到 20 名 = 全体 2/3，反序仍会命中一半——
+    那是门槛放宽的正常代价，不是缺陷。
+    """
+    rows = 200
+    sigs = ["a%03d" % index for index in range(rows)]
+    hashes = ["d1"] * rows
+    y_true = np.asarray([float(index) / float(rows - 1) for index in range(rows)])
+    metrics = B.evaluate_surrogate_metrics(y_true, 1.0 - y_true, hashes,
+                                           attacker_sigs=sigs)
+    assert metrics["attacker_top20_recall_threshold_used"] == "strict"
+    assert metrics["attacker_top20_recall_cut_used"] == int(math.ceil(0.15 * rows))
+    assert metrics["attacker_top20_recall_in_top15pct"] == pytest.approx(0.0)
+    assert metrics["attacker_top20_in_top20"] == pytest.approx(0.0)
+
+
+def test_attacker_top20_recall_aggregates_across_defenders():
+    """同一个攻方在不同守阵上的结果要**先按 sig 聚合**再排序（不是逐条比）。"""
+    # 两套攻阵：A 在两条守阵上都是 0.8；B 一条 1.0、一条 0.0（均值 0.5）
+    sigs = ["A", "A", "B", "B"]
+    hashes = ["d1", "d2", "d1", "d2"]
+    y_true = np.array([0.8, 0.8, 1.0, 0.0])
+    y_pred = np.array([0.8, 0.8, 1.0, 0.0])
+    metrics = B.evaluate_surrogate_metrics(y_true, y_pred, hashes,
+                                           attacker_sigs=sigs)
+    assert metrics["attacker_count_for_recall"] == 2
+    # 两套都进前 20（20 >= 2），召回 100%
+    assert metrics["attacker_top20_recall_in_top15pct"] == pytest.approx(1.0)
+
+
+def test_legacy_metric_keys_unchanged():
+    """原有全部指标键名与口径 100%% 兼容（D4a 只许新增，不许改旧）。"""
+    rng = np.random.RandomState(13)
+    y_true = rng.rand(150)
+    y_pred = np.clip(y_true + rng.randn(150) * 0.05, 0.0, 1.0)
+    hashes = ["d%d" % (index % 10) for index in range(150)]
+    sigs = ["a%d" % (index % 25) for index in range(150)]
+    metrics = B.evaluate_surrogate_metrics(y_true, y_pred, hashes,
+                                           attacker_sigs=sigs,
+                                           candidates_per_defender={"d0": 200})
+    for name in ("n", "defenders", "spearman_overall", "spearman_p_value", "mae",
+                 "rmse", "brier", "calibration_ece", "mean_true", "mean_pred",
+                 "spearman_by_defender_mean", "spearman_by_defender_count",
+                 "spearman_by_attacker", "spearman_by_attacker_p_value",
+                 "attacker_count", "std_error_corr", "std_mean",
+                 "top20_recall_in_top15pct", "top20_recall_strict",
+                 "top20_in_top20", "top20_recall_top30pct",
+                 "top20_recall_per_defender", "top20_recall_threshold_used",
+                 "top20_candidates_per_defender"):
+        assert name in metrics, name
+    # 新增键也在，且不改变旧键的取值
+    assert "attacker_top20_recall_in_top15pct" in metrics
+    assert 0.0 <= metrics["attacker_top20_recall_in_top15pct"] <= 1.0

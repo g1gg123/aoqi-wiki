@@ -72,6 +72,29 @@ def register_model_loader(model_type, loader):
 register_model_loader(GBDTSurrogate.model_type, GBDTSurrogate.load)
 
 
+#: Set-Transformer 的元数据文件名（与 model_transformer.LATEST_META_FILENAME 同值；
+#: 这里写常量而不是 import，是为了避免 `surrogate_scorer` 反向依赖 torch 模块）。
+LATEST_META_FILENAME = "latest.meta.json"
+#: GBDT 的检查点目录名（`latest/` 里放 metadata.json）
+LATEST_DIRNAME = "latest"
+
+
+def _resolve_metadata_path(directory):
+    """模型目录 -> 元数据文件路径（顶层 metadata.json > 顶层 latest.meta.json > latest/metadata.json）。
+
+    三个位置都按真实仓库的落盘约定检查；都不存在返回 None（由调用方给中文原因）。
+    """
+    import os
+
+    candidates = (os.path.join(directory, "metadata.json"),
+                  os.path.join(directory, LATEST_META_FILENAME),
+                  os.path.join(directory, LATEST_DIRNAME, "metadata.json"))
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
 def load_surrogate_predictor(model_dir, model_type=None):
     """按 metadata.json 的 model_type 自动加载预测器。
 
@@ -86,25 +109,48 @@ def load_surrogate_predictor(model_dir, model_type=None):
     if not os.path.isdir(directory):
         raise SurrogateError("模型目录不存在：%s" % (directory,))
     kind = model_type
+    load_dir = directory
     if not kind:
-        path = os.path.join(directory, METADATA_FILENAME)
-        if not os.path.isfile(path):
-            raise SurrogateError("模型目录缺少 %s，无法判断模型类型：%s"
-                                 % (METADATA_FILENAME, directory))
+        # 两套元数据文件名：D2 的 GBDT 用 `metadata.json`（在 latest/ 里），
+        # D3 的 Set-Transformer 用 `latest.meta.json`（在模型目录顶层，与 latest.pt 并列）。
+        # 2026-12-09（D4a）实测踩过：只认前者会让 `load_surrogate_predictor(models/surrogate)`
+        # 直接抛「缺少 metadata.json」——于是 ml_train 的 --benchmark-solver 与
+        # friday_pipeline 的代理加载在 transformer 权重上全部失效。
+        path = _resolve_metadata_path(directory)
+        if path is None:
+            raise SurrogateError(
+                "模型目录里既没有 %s 也没有 %s，无法判断模型类型：%s"
+                % (METADATA_FILENAME, LATEST_META_FILENAME, directory))
+        load_dir = os.path.dirname(path)
         import json
 
         try:
             with open(path, encoding="utf-8-sig") as stream:
                 payload = json.load(stream)
         except (OSError, ValueError) as exc:
-            raise SurrogateError("metadata.json 读取失败：%s（%s）" % (path, exc))
+            raise SurrogateError("模型元数据读取失败：%s（%s）" % (path, exc))
         kind = str((payload or {}).get("model_type") or "")
     kind = str(kind or "").strip()
     loader = _MODEL_LOADERS.get(kind)
+    if loader is None and kind == "transformer":
+        # 惰性注册：`model_transformer` 装了 torch 才会 import 成功；
+        # 这一步让「只 import 了 surrogate_scorer」的调用方也能加载 D3 权重。
+        try:
+            from . import model_transformer as _mt      # noqa: F401 - 只为触发注册
+
+            loader = _MODEL_LOADERS.get(kind)
+        except Exception as exc:                           # noqa: BLE001 - 缺 torch 要可读
+            raise SurrogateError(
+                "模型类型 transformer 需要 PyTorch（%s）；请用 "
+                "D:/aoqi-envs/aoqi-dl/Scripts/python.exe 运行" % (exc,))
     if loader is None:
         raise SurrogateError("暂不支持的模型类型 %r（已注册：%s）"
                              % (kind, "、".join(sorted(_MODEL_LOADERS)) or "无"))
-    return loader(directory)
+    if not os.path.isfile(os.path.join(load_dir, METADATA_FILENAME)) and os.path.isfile(
+        os.path.join(load_dir, LATEST_DIRNAME, METADATA_FILENAME)
+    ):
+        load_dir = os.path.join(load_dir, LATEST_DIRNAME)
+    return loader(load_dir)
 
 
 def surrogate_stats(win_rate, avg_rounds=None, avg_alive=None, first_side_rate=None,
@@ -360,11 +406,17 @@ class MLSurrogateScorer(object):
     # ---- 特征 ----
 
     def _matchup_of(self, genome, side):
-        """单对 (候选, 守阵) -> MatchupFeatures（守阵侧复用 side_cache 键）。"""
+        """单对 (候选, 守阵) -> MatchupFeatures（攻守两侧都复用 side_cache 键）。
+
+        **攻方也必须有缓存键**（2026-12-09 D4a 实测）：`extract_matchup_tensors` 里攻方走
+        `_genome_from_opponent`/`_assemble` 的单条解析成本约 46 ms，一批 1 万套候选 x 20
+        个守阵若逐条重解析攻方，光特征侧就要多花十几分钟。这里用 `genome.signature()`
+        作键（同一候选在多个守阵上只解析一次），与 `def_side_key` 同一机制、互不影响。
+        """
         return extract_matchup_tensors(
             genome, side.units, scene=side.scene, buff_id=side.buff_id, bank=self.bank,
             attacker_affix=int(genome.affix or 0), defender_affix=side.affix,
-            def_side_key=side.matchup_key)
+            atk_side_key=genome.signature(), def_side_key=side.matchup_key)
 
     def build_matchups(self, genomes, sides):
         """B 套候选 × M 个守阵 -> 扁平 MatchupFeatures 列表（顺序 = 候选优先、守阵次之）。"""

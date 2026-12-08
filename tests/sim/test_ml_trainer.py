@@ -778,3 +778,52 @@ def _make_dataset(base_dir, defenders=10, per_defender=14, seed=3):
     result = D.append_records(rows, "sim_rollouts", "unit-test", base_dir=base_dir)
     assert result["rows"] == int(defenders) * int(per_defender)
     return base_dir
+
+
+# ---------------------------------------------------------------- 5. 报告维度与攻方召回（D4a）
+
+def test_report_dimension_is_real_not_zero(train_mod, tmp_path):
+    """transformer 报告里的「x N 维」必须是真实维度（旧版显示成 x 0 维）。"""
+    data_dir = _make_dataset(str(tmp_path / "data"))
+    out_dir = str(tmp_path / "models")
+    args = train_mod.build_parser().parse_args([
+        "--model", "transformer", "--data-dir", data_dir, "--out-dir", out_dir,
+        "--epochs", "1", "--batch-size", "32", "--n-models", "1",
+        "--d-model", "32", "--device", "cpu", "--benchmark-batch", "32", "--quiet"])
+    empty_context = {"src": {}, "roster": {"pets": []}, "plugins": {}}
+    train_mod.train(args, context=empty_context)
+    text = open(os.path.join(out_dir, "report.md"), encoding="utf-8").read()
+    assert "x 0 维" not in text, "transformer 报告不该再出现「x 0 维」"
+    assert "x %d 维" % (F.D_UNIT,) in text, "应显示真实的单位特征维度"
+
+
+def test_report_includes_attacker_recall_row(train_mod, tmp_path):
+    """报告硬指标表必须含攻方维度 Top-20 召回行（D4a 新增）。"""
+    data_dir = _make_dataset(str(tmp_path / "data"))
+    out_dir = str(tmp_path / "models")
+    args = train_mod.build_parser().parse_args([
+        "--model", "transformer", "--data-dir", data_dir, "--out-dir", out_dir,
+        "--epochs", "1", "--batch-size", "32", "--n-models", "1",
+        "--d-model", "32", "--device", "cpu", "--benchmark-batch", "32", "--quiet"])
+    empty_context = {"src": {}, "roster": {"pets": []}, "plugins": {}}
+    train_mod.train(args, context=empty_context)
+    text = open(os.path.join(out_dir, "report.md"), encoding="utf-8").read()
+    assert "attacker_top20_recall_in_top15pct" in text
+    document = json.loads(open(os.path.join(out_dir, "metrics.json"),
+                             encoding="utf-8").read())
+    value = document["evaluation"]["val"]["attacker_top20_recall_in_top15pct"]
+    assert value is None or (0.0 <= float(value) <= 1.0)
+
+
+def test_dimension_helper_falls_back_to_d_unit():
+    """`_dimension_of`：优先 d_tabular，其次 d_unit，都没有才 0（不硬编码维度）。"""
+    train_mod = None
+    import importlib
+    import sys as _sys
+    if TOOLS_DIR not in _sys.path:
+        _sys.path.insert(0, TOOLS_DIR)
+    train_mod = importlib.import_module("ml_train")
+    assert train_mod._dimension_of({"d_tabular": 1340}) == 1340
+    assert train_mod._dimension_of({"d_unit": 155}) == 155
+    assert train_mod._dimension_of({}) == 0
+    assert train_mod._dimension_of({"d_tabular": 0, "d_unit": 155}) == 155

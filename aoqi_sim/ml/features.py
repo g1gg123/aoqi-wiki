@@ -551,6 +551,23 @@ def _finite(array):
 
 # ---------------------------------------------------------------- 阵容解析
 
+def _side_key_suffix(affix=None, hero_skill=None, psychic_skill=None):
+    """侧视图缓存键的「覆盖参数」后缀（无覆盖时返回空串，与旧键逐位相同）。
+
+    `resolve_side` 的 `affix` / `hero_skill` / `psychic_skill` 都可能覆盖基因里的值，
+    但 `LineupGenome.signature()` 不含它们；不加后缀就会「同一套基因不同覆盖命中同一份
+    缓存」。没有覆盖时不加任何字符，保证既有缓存内容与历史行为零变化。
+    """
+    parts = []
+    if affix is not None:
+        parts.append("affix=%r" % (affix,))
+    if hero_skill is not None:
+        parts.append("h=%r" % (hero_skill,))
+    if psychic_skill is not None:
+        parts.append("k=%r" % (psychic_skill,))
+    return "" if not parts else "|" + "|".join(parts)
+
+
 @dataclass(frozen=True)
 class UnitSlot:
     """一格单位（供特征抽取用的最小视图）。"""
@@ -1182,9 +1199,19 @@ class SpeciesFeatureBank(object):
         return side
 
     def resolve_side(self, obj, side_key=None, hero_skill=None, psychic_skill=None, affix=None):
-        """任意阵容表达 -> ResolvedSide（带缓存；units 输入建议给 side_key 才会缓存）。"""
+        """任意阵容表达 -> ResolvedSide（带缓存；units 输入建议给 side_key 才会缓存）。
+
+        **缓存键必须唯一标识「输入对象」**（2026-12-09 D4a 实测修正）：`LineupGenome`
+        的 `signature()` 里不含「显式 affix 覆盖」与面板来源，而两个函数参数
+        `affix`（覆盖阵型加成）与 `hero_skill/psychic_skill`（units 输入覆盖技）都会改变
+        结果。旧实现用裸 `signature()` 作键，于是「同一套基因、不同 affix」会命中同一份
+        缓存，返回上一套加成解析出来的侧视图 —— 这是**静默错值**，比慢严重得多。
+        现在键一律带 `|affix=..|h=..|k=..` 后缀：没有覆盖时后缀为空、与旧键逐位相同
+        （不影响既有缓存内容与任何单测断言），有覆盖时各走各的键。
+        """
+        suffix = _side_key_suffix(affix, hero_skill, psychic_skill)
         if isinstance(obj, (list, tuple)):
-            key = side_key
+            key = None if side_key is None else "%s%s" % (side_key, suffix)
             if key is not None:
                 cached = self._side_cache.get(key)
                 if cached is not None:
@@ -1194,12 +1221,26 @@ class SpeciesFeatureBank(object):
             side = self._resolve_units_side(obj, hero_skill=hero_skill,
                                             psychic_skill=psychic_skill, affix=affix)
             return self._cache_side(key, side)
+        # **先查缓存、再解析**（2026-12-09 D4a 提速的关键一步）：
+        # `resolve_genome` 对守阵 dict 会走 `_genome_from_opponent` -> `_assemble` ->
+        # `_report_race_info` -> `race_info`，单条约 60 ms（整表重扫 1.48 M 次）。
+        # 旧实现先 `resolve_genome` 再查缓存，等于「每一条样本都白付一次装配成本」，
+        # 给不给 side_key 都一样慢——这才是 496 s 的真正根因。
+        # 现在只要给了 side_key 就**直接用键查**，命中就不必解析输入对象；
+        # 没给键（或没命中）才走完整解析，行为与旧实现逐位一致。
+        key = None if side_key is None else "%s%s" % (side_key, suffix)
+        if key is not None:
+            cached = self._side_cache.get(key)
+            if cached is not None:
+                self._stats["side_cache_hit"] += 1
+                return cached
         genome = resolve_genome(obj, self.roster, self.src)
-        key = side_key or genome.signature()
-        cached = self._side_cache.get(key)
-        if cached is not None:
-            self._stats["side_cache_hit"] += 1
-            return cached
+        if key is None:
+            key = "%s%s" % (genome.signature(), suffix)
+            cached = self._side_cache.get(key)
+            if cached is not None:
+                self._stats["side_cache_hit"] += 1
+                return cached
         self._stats["side_cache_miss"] += 1
         side = self._resolve_genome_side(genome, affix=affix)
         return self._cache_side(key, side)
@@ -1740,6 +1781,15 @@ def extract_matchup_tensors(attacker_input, defender_input, scene="ranked", buff
     attacker_affix / defender_affix：阵型加成（None = 取基因里的 affix）。
     atk_side_key / def_side_key：外部缓存键（如 attacker signature / defender_hash），
         给定时复用已解析的侧视图（守阵在 1 万条样本里只解析一次）。
+
+    **atk_side_key 非给不可（2026-12-09 D4a 实测）**：守阵 dict 的解析链是
+    `_genome_from_opponent` -> `inputs._assemble` -> `_report_race_info` -> `race_info`，
+    单条约 46 ms（`formation_code.race_info` 每次整表重扫 1.18 M 次 `base_race_of`）。
+    2.1 万条样本里只有 529 套独立攻阵 / 230 个守阵：不给攻方缓存键时，21,387 条样本
+    要把同一批攻阵重解析 40 次（实测 496.7 s）；给了之后只解析 759 次（529 攻阵 + 230
+    守阵），实测 **张量 14.25 s / 表格 20.19 s**（攻方侧缓存命中率 99.1%，提速 25~35 倍）。
+    所以 `tools/ml_train.build_feature_matrix` 与 `trainer.build_tensor_batch` 都必须
+    把样本里的 `attacker_sig` 传进来。
 
     返回 MatchupFeatures：
         atk_units / def_units (9, D_UNIT) float32、atk_mask / def_mask (9,)、
