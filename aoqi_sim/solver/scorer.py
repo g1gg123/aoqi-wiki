@@ -93,6 +93,13 @@ class ScoreResult:
     uncertainty: float = 0.0
     source: str = "simulator"
     per_defender: Tuple[Dict[str, Any], ...] = ()
+    #: 打满回合（20 回合平局 = 攻方判负）的场次比例：目标是 0，反平局调度靠它识别僵局。
+    max_round_rate: float = 0.0
+    #: 破阵进度（anti-draw，2026-12-08）：`0.6 * 击杀率 + 0.4 * 掉血率`，
+    #: 全 0 胜平局高原里唯一的连续梯度信号；拿不到终局快照时 None（不拿 0 冒充）。
+    progress_score: Optional[float] = None
+    #: 塑造分（受控、严格小于半个胜场）：进化目标 f1 里加的那一点点平滑梯度。
+    shaping_bonus: float = 0.0
 
     # ---- 视图 ----
 
@@ -102,9 +109,16 @@ class ScoreResult:
 
     def row(self) -> Dict[str, Any]:
         """`recommend_eval.sort_key` 认的行结构（`signature` + `stats` + `rank_score`）。"""
+        stats = dict(self.stats or {})
+        # 反平局字段必须出现在行上（`sort_key` 从 `stats` 读它们；这里补齐单守阵路径
+        # 里 ScoreResult 才有的值，保证「行结构」与「对象字段」逐位一致）。
+        stats.setdefault("max_round_rate", float(self.max_round_rate or 0.0))
+        if self.progress_score is not None:
+            stats.setdefault("progress_score", float(self.progress_score))
+        stats.setdefault("shaping_bonus", float(self.shaping_bonus or 0.0))
         return {"signature": self.signature,
                 "code": self.code,
-                "stats": dict(self.stats or {}),
+                "stats": stats,
                 "rank_score": float(self.rank_score or 0.0),
                 "source": "search"}
 
@@ -443,6 +457,9 @@ class SimulatorScorer(object):
                 "avg_rounds": stats.get("avg_rounds"),
                 "worst_alive": stats.get("worst_alive"),
                 "speed_margin": stats.get("speed_margin"),
+                "max_round_rate": float(stats.get("max_round_rate") or 0.0),
+                "progress_score": stats.get("progress_score"),
+                "shaping_bonus": float(stats.get("shaping_bonus") or 0.0),
                 "runaway_rate": float(stats.get("runaway_rate") or 0.0),
                 "unsupported_avg": float(stats.get("unsupported_avg") or 0.0),
                 "errors": int(stats.get("errors") or 0),
@@ -451,9 +468,12 @@ class SimulatorScorer(object):
             }
             weight = max(0.0, float(item.get("weight") or 0.0)) or 1.0
             total_weight += weight
+            # 反平局（2026-12-08）：`max_round_rate` / `progress_score` / `shaping_bonus`
+            # 同样按守阵权重加权；`progress_score` 为 None 的守阵不参与加权（不拿 0 冒充）。
             for name in ("rank_score", "win_rate", "wilson_lower", "wilson_upper",
                          "runaway_rate", "unsupported_avg", "errors",
-                         "first_side_rate", "avg_rounds", "worst_alive", "speed_margin"):
+                         "first_side_rate", "avg_rounds", "worst_alive", "speed_margin",
+                         "max_round_rate", "progress_score", "shaping_bonus"):
                 value = item.get(name)
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
                     weighted[name] = weighted.get(name, 0.0) + weight * float(value)
@@ -480,6 +500,13 @@ class SimulatorScorer(object):
                         stats_merged[name] = round(float(merged.get(name) or 0.0), 9)
                     else:
                         stats_merged.pop(name, None)
+                # 反平局字段同样走加权口径：多守阵下「平均破阵进度」与「平均平局率」
+                # 必须反映整片守阵池，而不是被第 1 条守阵绑架。
+                for name in ("max_round_rate", "progress_score", "shaping_bonus"):
+                    if name in weighted:
+                        stats_merged[name] = round(float(merged.get(name) or 0.0), 9)
+                    else:
+                        stats_merged.pop(name, None)
         result = ScoreResult(
             genome=genome, code=code, signature=signature, stats=stats_merged,
             rank_score=float(merged.get("rank_score", 0.0)),
@@ -497,6 +524,10 @@ class SimulatorScorer(object):
             runaway_rate=float(merged.get("runaway_rate", 0.0)),
             unsupported_avg=float(merged.get("unsupported_avg", 0.0)),
             errors=int(round(merged.get("errors", 0.0))),
+            max_round_rate=float(merged.get("max_round_rate", 0.0) or 0.0),
+            progress_score=(None if "progress_score" not in weighted
+                            else float(merged.get("progress_score") or 0.0)),
+            shaping_bonus=float(merged.get("shaping_bonus", 0.0) or 0.0),
             per_defender=tuple(dict(item) for item in per_defender))
         result.robustness = robustness_of(stats_merged, team_size=self.team_size,
                                           max_rounds_ref=self.max_rounds_ref)

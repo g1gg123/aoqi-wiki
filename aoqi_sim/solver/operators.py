@@ -61,6 +61,21 @@ SKELETON_CROSSOVER_RATE = 0.55
 #: 变异时「从零探索」算子的触发比例（其余走领域算子）
 EXPLORE_MUTATION_RATE = 0.30
 
+#: 「去盾转矛」算子（anti-draw，2026-12-08）的默认权重。
+#:
+#: 为什么需要它：主流守阵普遍偏肉/高盾，从守阵迁移出来的攻阵骨架天然带着 3-4 个纯盾位，
+#: 于是「盾打盾 -> 打满 20 回合平局（攻方判负）」。这条算子**定向**把纯盾位换成背包里的
+#: 高输出 / 破盾 / 驱散核心，而不是靠随机变异去撞。
+#: 权重给 0.10 时与 hero_guard 同量级：默认会在每代里稳定出现，但不至于压过主力算子；
+#: 高平局率场景由引擎把权重抬到 DESHIELD_HIGH_DRAW_WEIGHT（见 engine_pymoo / engine_pyribs）。
+DESHIELD_WEIGHT = 0.10
+
+#: 高平局（draw_rate >= 0.4 且没有胜出解）时把「去盾转矛」抬到的权重
+DESHIELD_HIGH_DRAW_WEIGHT = 0.32
+
+#: 一次「去盾转矛」最多替换几个纯盾位（>=2 才可能在一步内破开 3-4 盾的龟缩阵）
+DESHIELD_MAX_SWAP = 2
+
 #: 「从零探索」一次最多换掉几只主力（大跨度，但别把好骨架全丢掉）
 EXPLORE_MAX_SWAP = 3
 
@@ -436,8 +451,13 @@ class LineupMutation(Mutation):
     """
 
     #: 领域算子 ↔ `recommend_search` 的计划级算子（`crossover` 走 Crossover 组件，不在这里）
+    #:
+    #: `deshield_to_attack`（anti-draw，2026-12-08）是本仓库自定义的算子：
+    #: 它不依赖 `SearchContext`（直接读约束模型的职业分类），因此即使算子上下文缺失
+    #: 也照样能跑——高平局场景里这条韧性最重要。
     DOMAIN_OPERATORS = ("position_swap", "counter_sub", "skill_switch",
-                        "affix_switch", "speed_boost", "hero_guard")
+                        "affix_switch", "speed_boost", "hero_guard",
+                        "deshield_to_attack")
 
     def __init__(self, model, search_context=None, explore_rate=EXPLORE_MUTATION_RATE,
                  operator_weights=None, seed=42, log=None, prob=0.9, **kwargs):
@@ -450,6 +470,8 @@ class LineupMutation(Mutation):
         self.seed = int(seed)
         self.log = log or (lambda *_a, **_k: None)
         self.counter = 0
+        #: 最近一次 `_mutate` 真正生效的算子名（anti-draw 统计用；None = 从零探索/回退）
+        self.last_operator = None
         self.stats = dict((name, 0) for name in
                           self.DOMAIN_OPERATORS + ("explore", "fallback"))
 
@@ -467,7 +489,12 @@ class LineupMutation(Mutation):
         return Xp
 
     def _mutate(self, genome, rng):
-        """单套基因组 → 变异后的基因组（不做合法性承诺，交给 `LineupRepair`）。"""
+        """单套基因组 → 变异后的基因组（不做合法性承诺，交给 `LineupRepair`）。
+
+        `last_operator` 记录**本次实际生效**的算子里最后一个（`None` 表示走的是从零探索或
+        全部失败回退）：engine_pyribs 的发射器靠它单独统计去盾转矛的命中率。
+        """
+        self.last_operator = None
         if rng.random() < self.explore_rate:
             mutated = self._explore(genome, rng)
             if mutated is not None:
@@ -477,6 +504,7 @@ class LineupMutation(Mutation):
         mutated = self._domain(genome, operator, rng)
         if mutated is not None:
             self.stats[operator] = self.stats.get(operator, 0) + 1
+            self.last_operator = operator
             return mutated
         self.stats["fallback"] += 1
         return genome
@@ -491,8 +519,14 @@ class LineupMutation(Mutation):
         return rng.choices(names, weights=weights, k=1)[0]
 
     def _domain(self, genome, operator, rng):
-        """调 `SearchContext` 的对应算子，取第一条方案转回基因组（失败返回 None）。"""
+        """调 `SearchContext` 的对应算子，取第一条方案转回基因组（失败返回 None）。
+
+        `deshield_to_attack` 是**唯一不需要 SearchContext** 的领域算子：它直接读
+        `ConstraintModel` 的职业分类做定向替换，因此算子上下文缺失时仍然可用。
+        """
         context = self.search_context
+        if operator == "deshield_to_attack":
+            return self._deshield(genome, rng)
         if context is None:
             return None
         if operator == "affix_switch":
@@ -509,6 +543,14 @@ class LineupMutation(Mutation):
             return None
         plan = moves[rng.randrange(len(moves))]
         return _genome_of_plan(plan, genome)
+
+    def _deshield(self, genome, rng):
+        """去盾转矛：把纯盾位换成高输出/破盾核心（严格遵守 affix_lock 与 bans）。"""
+        lock = getattr(self.search_context, "affix_lock", None)
+        constraints = getattr(self.model, "constraints", None)
+        banned = getattr(self.model, "banned_bases", None) or set()
+        return deshield_genome(self.model, genome, rng, banned=banned,
+                               affix_lock=lock)
 
     def _affix_switch(self, genome, context, rng):
         """**真正换掉 affix 的那个变异**（P0-3）。
@@ -785,6 +827,10 @@ def _accepts_genome(model, genome):
 
 
 #: 领域算子的默认权重（与 `recommend_search.OPERATORS` 的档位配额同量级）
+#:
+#: `deshield_to_attack`（anti-draw，2026-12-08）：默认 0.10，与 `hero_guard` 同量级——
+#: 每代稳定出现但不至于压过主力算子；高平局场景由引擎抬到 `DESHIELD_HIGH_DRAW_WEIGHT`
+#: （0.32），这一步由 `engine_pymoo` / `engine_pyribs` 的 draw_rate 自适应调度完成。
 DEFAULT_OPERATOR_WEIGHTS = {
     "position_swap": 0.24,
     "counter_sub": 0.26,
@@ -792,10 +838,135 @@ DEFAULT_OPERATOR_WEIGHTS = {
     "affix_switch": 0.10,
     "speed_boost": 0.12,
     "hero_guard": 0.10,
+    "deshield_to_attack": DESHIELD_WEIGHT,
 }
 
 
 # ---------------------------------------------------------------- 修复与去重
+
+def _role_of(model, base):
+    """本体 -> Candidate（拿不到返回 None）。"""
+    pool = getattr(model, "by_base", None)
+    if not isinstance(pool, dict):
+        return None
+    try:
+        return pool.get(int(base))
+    except (TypeError, ValueError):
+        return None
+
+
+def _deshield_candidates(model, banned=()):
+    """背包里可以拿来「转矛」的高价值核心，按优先级排好。
+
+    优先级（同分再看战力）：
+
+    1. 带 **shield_break**（破盾）的输出位——直接克 22 战意强化与高盾肉阵；
+    2. 带 **dispel**（驱散）的输出位——打掉守方增益；
+    3. 其余 **attacker**（神攻/神速）——纯输出位，靠伤害堆死对面。
+
+    一律**排除**肉盾位（拿去换肉盾等于没换）与被 bans 禁掉的本体。
+    """
+    pool = getattr(model, "pool", None) or ()
+    banned = set(int(base) for base in (banned or ()))
+    picked = []
+    for item in pool:
+        base = int(item.base_race_id)
+        if base in banned or item.is_tank:
+            continue
+        rank = 3
+        if item.has_shield_break:
+            rank = 0
+        elif item.has_dispel:
+            rank = 1
+        elif item.is_attacker:
+            rank = 2
+        if rank >= 3:
+            continue
+        picked.append((rank, -float(item.power or 0.0), base, item))
+    picked.sort()
+    return [item for _rank, _power, _base, item in picked]
+
+
+def deshield_genome(model, genome, rng, banned=(), max_swap=DESHIELD_MAX_SWAP,
+                    affix_lock=None):
+    """「去盾转矛」：把阵容里的**纯盾位**定向换成背包里的高输出/破盾核心。
+
+    这是 anti-draw 的主力算子（规格：守阵 -> 攻阵的定向改写）。口径：
+
+    - **只换纯盾位**：is_tank 且没有 shield_break / dispel 的主力（带破盾的肉盾是战术位，
+      换掉反而丢手段）；契约/召唤目标、同格携带对象与锁定格位**一律不动**；
+    - 每次换 1-2 个（max_swap 封顶），且新核心**必须当前不在场上**（本体唯一）；
+    - 换完交给 model.repair() 合法化，保证 100% 合法；
+    - **affix_lock 严格遵守**：锁定时原样保留该档位，绝不改档位。
+
+    返回新基因组；没有可换的纯盾位 / 没有可用的核心 / 修复失败时返回 None
+    （调用方按「本算子无操作」处理，交给其他算子或 Repair 兜底）。
+    """
+    if model is None or genome is None:
+        return None
+    banned = set(int(base) for base in (banned or ()))
+    # 契约/召唤目标与同格携带对象都不是「独立主力位」，不能拿来换
+    linked_targets = set(int(row[2]) for row in genome.links)
+    linked_targets.update(int(pair[1]) for pair in genome.carried)
+    forced_slots = set(int(slot) for slot, _base in getattr(genome, "link_slots", ()) or ())
+    tanks = []
+    for slot, value in enumerate(genome.slots):
+        if value is None:
+            continue
+        base = int(value)
+        item = _role_of(model, base)
+        if item is None or not item.is_pure_tank:
+            continue
+        if base in linked_targets or slot in forced_slots:
+            continue
+        tanks.append((slot, base))
+    if not tanks:
+        return None
+    on_field = set(int(value) for value in genome.slots if value is not None)
+    pool = [item for item in _deshield_candidates(model, banned)
+            if int(item.base_race_id) not in on_field]
+    if not pool:
+        return None
+    count = min(len(tanks), len(pool), max(1, int(max_swap or 1)))
+    if count <= 0:
+        return None
+    rng = rng or random.Random(0)
+    # 优先换掉「最肉」的那几个纯盾位（战力最高的肉盾通常就是拖回合的主力）
+    tanks.sort(key=lambda pair: (-float((_role_of(model, pair[1]).power) or 0.0), pair[0]))
+    targets = tanks[:count]
+    picks = pool[:count]
+    slots = list(genome.slots)
+    replaced = set(base for _slot, base in targets)
+    swapped = set(int(item.base_race_id) for item in picks)
+    for (slot, _base), item in zip(targets, picks):
+        slots[slot] = int(item.base_race_id)
+    # 幸存者：主人没有被替换、目标也没被换下场的那些关联
+    carried = [pair for pair in genome.carried
+               if int(pair[0]) not in replaced and int(pair[1]) not in swapped]
+    links = [row for row in genome.links
+             if int(row[1]) not in replaced and int(row[2]) not in swapped]
+    explicit = dict((int(owner), int(slot)) for owner, slot in genome.link_slots)
+    link_slots = []
+    for kind, owner, target in links:
+        slot = explicit.get(int(owner))
+        if slot is not None and 0 <= int(slot) < SLOT_COUNT and slots[int(slot)] is None:
+            link_slots.append((int(owner), int(slot)))
+    affix = int(genome.affix or 0)
+    if affix_lock is not None:
+        affix = max(0, min(AFFIX_RANGE[-1], int(affix_lock)))
+    candidate = LineupGenome(
+        slots=tuple(slots), carried=tuple(carried), links=tuple(links),
+        link_slots=tuple(link_slots),
+        hero_skill_id=genome.hero_skill_id,
+        psychic_skill_id=genome.psychic_skill_id,
+        transforms=genome.transforms,
+        affix=affix,
+    )
+    try:
+        return model.repair(candidate, seed=rng.randrange(1 << 20)).canonical()
+    except Exception as exc:                            # noqa: BLE001 - 转矛失败不算错
+        _LOG.warning("求解器：去盾转矛修复失败（%s）", exc)
+        return None
 
 class LineupRepair(Repair):
     """调 `ConstraintModel.repair()` 做**最小编辑距离**合法化（设计规格 §4.2）。
@@ -890,4 +1061,7 @@ def _signature_of(individual):
 __all__ = ["LineupSampling", "LineupCrossover", "LineupMutation", "LineupRepair",
            "LineupDuplicateElimination", "genome_array", "genomes_of",
            "DEFAULT_OPERATOR_WEIGHTS", "DEFAULT_WARM_RATIO",
-           "SKELETON_CROSSOVER_RATE", "EXPLORE_MUTATION_RATE", "HAS_PYMOO"]
+           "SKELETON_CROSSOVER_RATE", "EXPLORE_MUTATION_RATE", "HAS_PYMOO",
+           # anti-draw（2026-12-08）：守阵 -> 攻阵的定向改写
+           "deshield_genome", "DESHIELD_WEIGHT", "DESHIELD_HIGH_DRAW_WEIGHT",
+           "DESHIELD_MAX_SWAP", "is_legal_genome"]

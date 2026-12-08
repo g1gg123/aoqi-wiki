@@ -172,11 +172,16 @@ class SingleDefenderObjective(object):
         results = self._score_with(scorer, genomes, budget)
         matrix = []
         for result in results:
+            # 反平局（2026-12-08）：f1 里加**受控**破阵进度塑造分。
+            # `shaping_bonus` 由 `recommend_eval.progress_shaping_bonus` 算出：
+            # 严格小于 0.5 * one_win_step、封顶 0.04、且 win_rate == 1.0 时恒 0，
+            # 所以「任何有 1 胜的阵仍然严格优于 0 胜阵」这条不变量不受影响；
+            # 它只在「全 0 胜平局高原」里提供方向（击杀多、打残多的排前面）。
+            f1 = float(result.rank_score or 0.0) + float(result.shaping_bonus or 0.0)
             if self.single_objective:
-                matrix.append([-float(result.rank_score or 0.0)])
+                matrix.append([-f1])
             else:
-                matrix.append([-float(result.rank_score or 0.0),
-                               -float(result.robustness or 0.0)])
+                matrix.append([-f1, -float(result.robustness or 0.0)])
         return matrix, results
 
     def _score_with(self, scorer, genomes, budget):
@@ -280,6 +285,10 @@ def defender_series(result, defenders):
             "errors": int(item.get("errors") or 0),
             "first_side_rate": item.get("first_side_rate"),
             "avg_rounds": item.get("avg_rounds"),
+            # 反平局（2026-12-08）：逐守阵的平局率与破阵进度，供 pool_metrics 汇总。
+            "max_round_rate": _metric_of(item, "max_round_rate"),
+            "progress_score": item.get("progress_score"),
+            "shaping_bonus": _metric_of(item, "shaping_bonus"),
         })
     return rows, weights
 
@@ -307,10 +316,28 @@ def pool_metrics(result, defenders, threshold=COVERAGE_THRESHOLD, tail_ratio=TAI
     coverage_50 = coverage_ratio(rates, 0.50)
     tail = tail_score(rates, tail_ratio)
     tail_rank = tail_score(scores, tail_ratio)
+    # 反平局（2026-12-08）：加权平均平局率 + 加权平均破阵进度（缺 progress 的守阵不参与）。
+    # `weighted_shaping` 是加在 f1 上的**受控**微小平滑梯度（严格小于半个胜场，
+    # 见 `recommend_eval.progress_shaping_bonus` 的三条不变量）。
+    draw_rate = (sum(row["weight"] * float(row.get("max_round_rate") or 0.0)
+                     for row in rows) / weight_sum)
+    progress_pairs = [(row["weight"], float(row["progress_score"]))
+                      for row in rows
+                      if isinstance(row.get("progress_score"), (int, float))
+                      and not isinstance(row.get("progress_score"), bool)]
+    progress_mass = sum(weight for weight, _value in progress_pairs)
+    weighted_progress = ((sum(weight * value for weight, value in progress_pairs)
+                          / progress_mass) if progress_mass > 0 else None)
+    weighted_shaping = (sum(row["weight"] * float(row.get("shaping_bonus") or 0.0)
+                            for row in rows) / weight_sum)
     return {
         "defenders": len(rows),
         "weighted_rank_score": round(float(weighted_rank), 9),
         "weighted_win_rate": round(float(weighted_win), 9),
+        "weighted_shaping": round(float(weighted_shaping), 9),
+        "weighted_progress": (None if weighted_progress is None
+                              else round(float(weighted_progress), 9)),
+        "draw_rate": round(float(draw_rate), 9),
         "coverage_70": round(float(coverage_70), 9),
         "coverage_70_count": int(sum(1 for value in rates if value >= hit)),
         "coverage_50": round(float(coverage_50), 9),
@@ -378,11 +405,14 @@ class MetaPoolObjective(object):
         self.last_metrics = metrics
         matrix = []
         for item in metrics:
+            # 反平局（2026-12-08）：f1 = 加权通吃分 + 受控破阵进度塑造分。
+            # 加权通吃分本身已经含 `max_round` 稳定性惩罚（打满回合会扣分），
+            # 塑造分只在「整片守阵池都是 0 胜僵局」时提供方向，量级严格小于半个胜场。
+            f1 = float(item["weighted_rank_score"]) + float(item.get("weighted_shaping") or 0.0)
             if self.single_objective:
-                matrix.append([-float(item["weighted_rank_score"])])
+                matrix.append([-f1])
             else:
-                matrix.append([-float(item["weighted_rank_score"]),
-                               -float(item["quality"])])
+                matrix.append([-f1, -float(item["quality"])])
         return matrix, results
 
     def to_positive(self, matrix):

@@ -79,6 +79,25 @@ FINE_MIN_DISTANCE = 0.20
 FINE_POOL_FACTOR = 2.5
 FINE_POOL_MAX = 40
 
+#: 初始池里「去盾转矛」变体的占比上限（anti-draw，2026-12-08）。
+#:
+#: 痛点：热启动池 60-120 套里大部分是**守阵迁移**（源 B），而主流守阵普遍偏肉/高盾，
+#: 直接把这些龟缩阵灌进初始池，等于让搜索从「盾打盾」的盆地里起跑。
+#: 这里给每条热启动骨架再生成一个「去盾转矛」变体（把纯盾位换成破盾/高输出核心），
+#: 并按下面的比例混进初始池——既保留原骨架（它可能本来就对），又给搜索一条**明显不同**
+#: 的起跑线。上限按 batch_size 的比例给，避免把冷启动名额挤掉。
+DESHIELD_VARIANT_RATIO = 0.5
+
+#: 代间高平局检测阈值（anti-draw，2026-12-08）：与 `engine_pymoo` 的
+#: GEN_DRAW_ALERT_* 同一口径，两个后端的行为必须一致。
+GEN_DRAW_ALERT_RATE = 0.35
+GEN_DRAW_ALERT_MAX_WIN_RATE = 0.35
+
+#: 高平局时把去盾转矛抬到的权重（与 operators.DESHIELD_HIGH_DRAW_WEIGHT 同值）。
+#: 这里显式写一份而不是 import：engine_pyribs 的常量区在 import 段之前定义，
+#: 而这条权重只是「目标值」，重复一份比把 import 提前更安全（有单测锁两者一致）。
+DESHIELD_HIGH_DRAW_WEIGHT = 0.32
+
 #: 速度分位采样数（确定性随机，用于估计「背包可选阵容总速度」的分布）
 SPEED_SAMPLES = 1024
 
@@ -1163,10 +1182,15 @@ def solve(objective, model, config, defenders, anchor, warm_genomes=(),
             history.append({"genome": genome, "score": result, "metrics": metric,
                             "descriptor": descriptor, "source": "evolve",
                             "signature": genome.signature()})
+        # ---- 高平局自适应（anti-draw，2026-12-08）----
+        # 与本代逐条结果同源统计（只读 ScoreResult，零额外仿真）：
+        # 平均打满回合率 >= GEN_DRAW_ALERT_RATE 且没有高胜解 -> 抬升去盾转矛权重。
+        draw = _note_generation_draw(pairs, operators)
         entry = {"iteration": iteration + 1, "children": len(fresh),
                  "produced": len(children),
                  "archive": archive.stats(),
-                 "best_weighted": round(_best_weighted(history), 9)}
+                 "best_weighted": round(_best_weighted(history), 9),
+                 "draw": draw}
         generation_stats.append(entry)
         progress("搜索：第 %d/%d 代，新增 %d 套（网格覆盖 %.1f%%，QD %.3f）…"
                  % (iteration + 1, int(config.iterations), len(fresh),
@@ -1290,7 +1314,9 @@ class _Operators(object):
         self.seed = int(seed)
         self.counter = 0
         self.stats = {"mutations": 0, "crossovers": 0, "explores": 0,
-                      "cold": 0, "repair_failed": 0, "repaired": 0}
+                      "cold": 0, "repair_failed": 0, "repaired": 0,
+                      # anti-draw（2026-12-08）：去盾转矛的发射计数与高平局触发次数
+                      "deshield": 0, "deshield_boosts": 0}
 
     def produce(self, parents, count):
         """从精英产生 count 套新候选：交叉 + 变异 + 从零探索，并逐套合法化。"""
@@ -1317,6 +1343,12 @@ class _Operators(object):
             elif parents:
                 genome = self.mutation._explore(parents[rng.randrange(len(parents))], rng)
                 self.stats["explores"] += 1
+            # ---- 去盾转矛专用发射器（anti-draw，2026-12-08）----
+            # 与 pymoo 那边共用同一个算子权重池：`LineupMutation._pick_operator` 会按
+            # `operator_weights` 抽到 `deshield_to_attack`，这条分支只是把它单独计数。
+            if genome is not None and getattr(self.mutation, "last_operator", None) \
+                    == "deshield_to_attack":
+                self.stats["deshield"] += 1
             if genome is None:
                 genome = self._cold(rng)
             if genome is None:
@@ -1378,7 +1410,8 @@ def _initial_genomes(config, model, warm_genomes, operators, rng, log=None):
     warm = [genome.canonical() for genome in (warm_genomes or ())]
     want = max(int(config.batch_size), int(config.anchor_size))
     stats = {"warm": 0, "cold": 0, "requested": want,
-             "warm_available": len(warm), "warm_ratio": float(config.warm_ratio)}
+             "warm_available": len(warm), "warm_ratio": float(config.warm_ratio),
+             "deshielded": 0, "deshield_available": 0}
     # 热启动：全量注入（`zero_template` 时跳过）
     warm_n = 0 if (config.zero_template or not warm) else len(warm)
     out = []
@@ -1393,6 +1426,21 @@ def _initial_genomes(config, model, warm_genomes, operators, rng, log=None):
         seen.add(signature)
         out.append(genome)
     stats["warm"] = len(out)
+    # ---- 去盾转矛变体（anti-draw，2026-12-08）----
+    # 对每条热启动骨架再生成一个「纯盾位 -> 破盾/高输出核心」的变体，按比例混进初始池。
+    # 这样即使整批热启动都来自高盾守阵，初始池里也必然有一批**明显不同**的起跑线，
+    # 而不是把预算全花在「盾打盾」的同一个盆地里。
+    if warm and not config.zero_template:
+        seeded = _deshield_variants(model, out, operators, rng,
+                                    limit=max(1, int(round(want * DESHIELD_VARIANT_RATIO))),
+                                    stats=stats)
+        for genome in seeded:
+            signature = genome.signature()
+            if signature in seen:
+                continue
+            seen.add(signature)
+            out.append(genome)
+        stats["deshielded"] = len(seeded)
     # 冷启动：按 `1 - warm_ratio` 的份额补（热启动已满额时也要给冷启动留口子，
     # 否则搜索完全没有从零探索的种子）
     cold_share = max(int(round(want * (1.0 - float(config.warm_ratio)))),
@@ -1416,37 +1464,6 @@ def _initial_genomes(config, model, warm_genomes, operators, rng, log=None):
                 break
     stats["cold"] = len(out) - stats["warm"]
     return out, stats
-    out = []
-    seen = set()
-    for genome in warm[:warm_n]:
-        genome = operators._legal(genome, rng)
-        if genome is None:
-            continue
-        signature = genome.signature()
-        if signature in seen:
-            continue
-        seen.add(signature)
-        out.append(genome)
-    stats["warm"] = len(out)
-    cold_want = max(0, want - len(out))
-    if cold_want:
-        try:
-            batch = model.sample_diverse(cold_want + 2, seed=int(config.rng_seed))
-        except Exception as exc:                     # noqa: BLE001 - 冷启动失败不拖垮求解
-            if log is not None:
-                log("MAP-Elites 冷启动采样失败：%s" % (exc,))
-            batch = []
-        for genome in batch:
-            genome = genome.canonical()
-            signature = genome.signature()
-            if signature in seen:
-                continue
-            seen.add(signature)
-            out.append(genome)
-            if len(out) >= want:
-                break
-    stats["cold"] = len(out) - stats["warm"]
-    return out, stats
 
 
 def _best_weighted(history):
@@ -1457,6 +1474,91 @@ def _best_weighted(history):
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value > best:
             best = float(value)
     return best
+
+
+def _deshield_variants(model, genomes, operators, rng, limit=0, stats=None):
+    """给热启动骨架生成「去盾转矛」变体（anti-draw，2026-12-08）。
+
+    口径（与 Noto：仅对**含纯盾位**的骨架生成，最多 limit 条）：
+
+    - 逐条骨架调 operators.deshield_genome（只换纯盾位 -> 破盾/高输出核心，经 repair 合法化）；
+    - 生成失败/无纯盾位/与已选重复时跳过，绝不返回半合法结果；
+    - 仍走 operators._legal 做一次本体口径自检，确保进入初始池的每一套都合法。
+
+    返回变体列表（可能为空）；stats 给了就顺手把「尝试数」写进去。
+    """
+    if not genomes or int(limit) <= 0:
+        return []
+    from .operators import deshield_genome
+
+    banned = getattr(model, "banned_bases", None) or set()
+    seen = set(genome.signature() for genome in genomes)
+    out = []
+    attempts = 0
+    for genome in genomes:
+        if len(out) >= int(limit):
+            break
+        attempts += 1
+        try:
+            variant = deshield_genome(model, genome, rng, banned=banned)
+        except Exception as exc:                     # noqa: BLE001 - 变体失败不算错
+            _LOG.warning("MAP-Elites 去盾转矛变体失败：%s", exc)
+            continue
+        if variant is None:
+            continue
+        variant = operators._legal(variant, rng)
+        if variant is None:
+            continue
+        signature = variant.signature()
+        if signature in seen:
+            continue
+        seen.add(signature)
+        out.append(variant)
+    if stats is not None:
+        stats["deshield_attempts"] = int(attempts)
+        stats["deshield_available"] = len(out)
+    return out
+
+
+def _note_generation_draw(pairs, operators):
+    """代间高平局检测 + 去盾转矛权重自适应（anti-draw，2026-12-08）。
+
+    触发口径与 engine_pymoo.LineupProblem._note_generation **完全一致**：
+
+    - 本代有效候选的 max_round_rate 均值 >= GEN_DRAW_ALERT_RATE（0.35）；
+    - **且**本代最高 win_rate < GEN_DRAW_ALERT_MAX_WIN_RATE（0.35）。
+
+    两条同时成立时把 mutation.operator_weights["deshield_to_attack"] 抬到
+    DESHIELD_HIGH_DRAW_WEIGHT（幂等，抬到位后不再重复计数）。
+
+    返回本代的记账 dict（写进 search_stats.generations[i].draw）。
+    """
+    results = [pair[1] for pair in (pairs or ()) if len(pair) > 1]
+    valid = [item for item in results if item is not None and item.is_valid()]
+    entry = {"draw_rate": None, "best_win_rate": None, "boosted": False}
+    if not valid:
+        return entry
+    draws = [float(item.max_round_rate or 0.0) for item in valid
+             if isinstance(getattr(item, "max_round_rate", None), (int, float))]
+    if not draws:
+        return entry
+    rate = sum(draws) / float(len(draws))
+    best = max(float(item.win_rate or 0.0) for item in valid)
+    entry["draw_rate"] = round(float(rate), 6)
+    entry["best_win_rate"] = round(float(best), 6)
+    if rate < GEN_DRAW_ALERT_RATE or best >= GEN_DRAW_ALERT_MAX_WIN_RATE:
+        return entry
+    mutation = getattr(operators, "mutation", None)
+    if mutation is None:
+        return entry
+    current = float(mutation.operator_weights.get("deshield_to_attack", 0.0) or 0.0)
+    if current >= float(DESHIELD_HIGH_DRAW_WEIGHT):
+        return entry
+    mutation.operator_weights["deshield_to_attack"] = float(DESHIELD_HIGH_DRAW_WEIGHT)
+    operators.stats["deshield_boosts"] = int(operators.stats.get("deshield_boosts") or 0) + 1
+    entry["boosted"] = True
+    entry["weight"] = float(DESHIELD_HIGH_DRAW_WEIGHT)
+    return entry
 
 
 def _diverse_elites(elites, limit):

@@ -100,6 +100,26 @@ SPEED_RISK_BEHIND = "behind"
 ERROR_PENALTY = 4.0            # 单场报错比例（errors / total）：强惩罚
 RUNAWAY_PENALTY = 1.5          # 刷分比例满额（与历史读数逐位一致）
 
+#: **破阵进度塑造分**（anti-draw，2026-12-08）：给「打满 20 回合平局」的 0 胜高原注入方向。
+#:
+#: 痛点：主流守阵普遍偏肉/高盾，拿守阵微调出来的攻阵极易陷入「盾打盾 -> 打满回合平局
+#: （攻方判负）」，此时全部候选 win_rate=0、wilson_lower=0，进化算法完全没有梯度信号，
+#: 只能靠 signature 字典序乱排。
+#:
+#: 口径（**只看已有的终局快照，零额外仿真开销**）：
+#: - `enemy_kill_rate` = 敌方阵亡单位数 / 敌方总单位数（[0,1]，攻方胜时 1.0）；
+#: - `enemy_hp_dealt_rate` = 敌方已损失血量 / 敌方初始总血量上限（[0,1]，攻方胜时 1.0）；
+#: - `progress_score = 0.6 * enemy_kill_rate + 0.4 * enemy_hp_dealt_rate`（缺失时 None）。
+#:
+#: 塑造分**只是微小平滑梯度**，永远撼动不了胜负主信号：
+#: `shaping_bonus = min(PROGRESS_SHAPING_CAP, PROGRESS_SHAPING_RATIO * one_win_step) *
+#: (1 - win_rate) * progress_score`，恒 `< 0.5 * one_win_step`（见 `progress_shaping_bonus`），
+#: 且 `win_rate == 1.0` 时严格为 0。
+PROGRESS_KILL_WEIGHT = 0.6     # 击杀权重（破阵进度里「打死几只」比「掉多少血」更硬）
+PROGRESS_HP_WEIGHT = 0.4       # 掉血权重
+PROGRESS_SHAPING_CAP = 0.04    # 塑造分绝对上限（约 0.4 场胜负/30 颗种子量级）
+PROGRESS_SHAPING_RATIO = 0.4   # 塑造分相对 one_win_step 的比例（严格 < 0.5）
+
 #: 兼容旧名（Phase 2 常量）：新口径下 max_round / unsupported 的上限改由
 #: 「场胜率等价量 × one_win_step」决定，这两个旧满额值不再参与计算，只保留常量名给
 #: 外部脚本与文档引用（不要拿它们做判断）。
@@ -153,6 +173,136 @@ def wilson_interval(wins, total, z=WILSON_Z):
 def _mean(values):
     values = [v for v in values if isinstance(v, (int, float))]
     return (sum(values) / float(len(values))) if values else None
+
+
+# ---------------------------------------------------------------- 破阵进度（anti-draw 梯度）
+
+def enemy_progress_of(final, units, winner=None):
+    """终局快照 -> `(enemy_kill_rate, enemy_hp_dealt_rate)`（拿不到时对应项为 None）。
+
+    只读**已有的** `Engine.run()['final']`，不做任何额外仿真，所以是零开销字段：
+
+    - `enemy_kill_rate` = 敌方阵亡单位数 / 敌方单位总数（按终局快照里的 team 归属统计，
+      伴生单位（克隆/异灵/神使）只要有 `alive` 就一起计入分母）；
+    - `enemy_hp_dealt_rate` = 敌方已损失血量 / 敌方初始总血量上限。初始上限优先读输入单位
+      的 `initial.max_hp`，缺失时退回终局快照的 `max_hp`（引擎的 `max_hp` 会随「生命上限
+      提升」变化，此时用输入端的静态上限才是「初始总血量」的真口径）。
+
+    **攻方胜时两项都直接给 1.0**（敌方被打光，口径不需要再从快照反推）。
+    快照缺失（单测桩数据 / 引擎没有 units）时返回 `(None, None)`，绝不拿 0 冒充。
+    """
+    # 攻方胜：敌方必然被打光，进度直接满分（不依赖快照是否完整）
+    if winner == 0:
+        return 1.0, 1.0
+    if not isinstance(final, dict) or not final:
+        return None, None
+    # 敌方阵营号：输入单位里 team != 0 的那一边（默认 1）。
+    enemy_team = 1
+    totals = {}
+    for unit in units or ():
+        if not isinstance(unit, dict):
+            continue
+        uid = unit.get("uid")
+        if uid is None:
+            continue
+        team = _as_int(unit.get("team"))
+        if team is not None and team != 0:
+            enemy_team = int(team)
+        totals[str(uid)] = unit
+    total = 0
+    killed = 0
+    max_hp_sum = 0.0
+    lost_sum = 0.0
+    hp_seen = 0
+    for uid, snapshot in final.items():
+        if not isinstance(snapshot, dict):
+            continue
+        source = totals.get(str(uid)) or {}
+        team = _as_int(source.get("team"))
+        if team is None:
+            # 终局快照里的 uid 形如 "1:7532"；没有输入单位可比对时按前缀判阵营。
+            team = _team_of_uid(uid)
+        if team is None or int(team) == 0:
+            continue
+        if int(team) != int(enemy_team):
+            continue
+        total += 1
+        if not snapshot.get("alive"):
+            killed += 1
+        # 初始总血量上限：输入端的 initial.max_hp 优先（静态、不受战中提升影响）
+        initial = source.get("initial") if isinstance(source.get("initial"), dict) else {}
+        base = _as_count(initial.get("max_hp")) if initial else 0.0
+        if base <= 0:
+            base = _as_count(snapshot.get("max_hp"))
+        hp = snapshot.get("hp")
+        if base > 0 and isinstance(hp, (int, float)) and not isinstance(hp, bool):
+            max_hp_sum += float(base)
+            lost_sum += max(0.0, float(base) - float(hp))
+            hp_seen += 1
+    if total <= 0:
+        return None, None
+    kill_rate = min(1.0, max(0.0, float(killed) / float(total)))
+    if hp_seen <= 0 or max_hp_sum <= 0:
+        return round(kill_rate, 9), None
+    hp_rate = min(1.0, max(0.0, lost_sum / max_hp_sum))
+    return round(kill_rate, 9), round(hp_rate, 9)
+
+
+def _team_of_uid(uid):
+    """`"1:7532"` / `"1:200#异灵"` -> 阵营号（解析不出时 None）。"""
+    text = str(uid or "")
+    head = text.split(":", 1)[0].strip()
+    if head.lstrip("-").isdigit():
+        return int(head)
+    return None
+
+
+def progress_score_of(kill_rate, hp_rate):
+    """`0.6 * 击杀率 + 0.4 * 掉血率`；两项都缺时返回 None。
+
+    单项缺失时按另一项归一（不拿 0 冒充「一点没打到」）：只有击杀信息就用击杀率，
+    只有血量信息就用掉血率。
+    """
+    kill = (kill_rate if isinstance(kill_rate, (int, float))
+            and not isinstance(kill_rate, bool) else None)
+    hp = (hp_rate if isinstance(hp_rate, (int, float))
+          and not isinstance(hp_rate, bool) else None)
+    if kill is None and hp is None:
+        return None
+    if kill is None:
+        return round(min(1.0, max(0.0, float(hp))), 9)
+    if hp is None:
+        return round(min(1.0, max(0.0, float(kill))), 9)
+    value = (PROGRESS_KILL_WEIGHT * float(kill) + PROGRESS_HP_WEIGHT * float(hp))
+    return round(min(1.0, max(0.0, value)), 9)
+
+
+def progress_shaping_bonus(win_rate, progress_score, total=0):
+    """破阵进度塑造分（**严格** `< 0.5 * one_win_step`，`win_rate == 1.0` 时为 0）。
+
+    口径：`min(PROGRESS_SHAPING_CAP, PROGRESS_SHAPING_RATIO * one_win_step(total)) *
+    (1 - win_rate) * progress_score`。三条不变量（都有单测锁）：
+
+    1. **任何有 1 胜的阵永远严格优于 0 胜阵**：bonus 上限 < 0.5 * one_win_step，而
+       「多 1 胜」在同样样本量下带来的 Wilson 下界增量恰好是 one_win_step；
+    2. `win_rate == 1.0`（或 progress_score 缺失）时恒 0——饱和局不加分，排序口径不变；
+    3. 只在「全 0 胜平局高原」里提供方向：击杀 5 只打残 85% 血拖平的阵，明明白白排在
+       「0 击杀刮痧拖平」前面。
+    """
+    rate = (win_rate if isinstance(win_rate, (int, float))
+            and not isinstance(win_rate, bool) else 0.0)
+    score = (progress_score if isinstance(progress_score, (int, float))
+             and not isinstance(progress_score, bool) else None)
+    if score is None or score <= 0.0:
+        return 0.0
+    rate = min(1.0, max(0.0, float(rate)))
+    if rate >= 1.0:
+        return 0.0
+    step = one_win_step(total)
+    cap = min(float(PROGRESS_SHAPING_CAP), float(PROGRESS_SHAPING_RATIO) * float(step))
+    # 再夹一次「严格小于半个胜场」：one_win_step 极小时 CAP 会接管，这里保证硬不变量
+    cap = min(cap, 0.49 * float(step)) if step > 0 else 0.0
+    return round(max(0.0, cap * (1.0 - rate) * min(1.0, float(score))), 9)
 
 
 # ---------------------------------------------------------------- 统计与排序
@@ -235,6 +385,24 @@ def aggregate_runs(runs, speed_margin=None):
     stats["first_side_rate"] = (float(len(own_first)) / len(first_flags)) if first_flags else None
     rate = float(win_rate) if total else 0.0
     stats["win_rate_std"] = math.sqrt(rate * (1.0 - rate) / total) if total > 1 else 0.0
+    # 破阵进度（anti-draw，2026-12-08）：只从逐场结果里已有的 `enemy_kill_rate` /
+    # `enemy_hp_dealt_rate` 求均值，**不额外跑任何仿真**。三项都可能是 None（缺终局快照），
+    # 此时 `progress_score` 恒 None，绝不拿 0 冒充「一点没打到」。
+    kill_values = [row.get("enemy_kill_rate") for row in ok
+                   if isinstance(row.get("enemy_kill_rate"), (int, float))
+                   and not isinstance(row.get("enemy_kill_rate"), bool)]
+    hp_values = [row.get("enemy_hp_dealt_rate") for row in ok
+                 if isinstance(row.get("enemy_hp_dealt_rate"), (int, float))
+                 and not isinstance(row.get("enemy_hp_dealt_rate"), bool)]
+    stats["avg_enemy_kill_rate"] = _mean(kill_values)
+    stats["avg_enemy_hp_dealt_rate"] = _mean(hp_values)
+    stats["progress_score"] = progress_score_of(stats["avg_enemy_kill_rate"],
+                                               stats["avg_enemy_hp_dealt_rate"])
+    stats["progress_matched"] = len(kill_values) + len(hp_values)
+    # 破阵进度塑造分：严格 < 0.5 * one_win_step，且 win_rate == 1.0 时恒 0。
+    # 它**不计入 rank_score**（等式 `rank_score = wilson_lower - stability_penalty.total`
+    # 保持不变），只作为进化目标里的微小平滑梯度与排序的安全 tie-breaker。
+    stats["shaping_bonus"] = progress_shaping_bonus(win_rate, stats["progress_score"], total)
     stats["stability_penalty"] = stability_penalty(stats)
     stats["rank_score"] = rank_score(stats)
     return stats
@@ -409,10 +577,17 @@ def sort_key(row, coarse_stage=False):
     Phase 2（P0-1）：`coarse_stage=True` 时在 rank_score / wilson_lower **并列**的那一层优先用
     `wilson_upper`（降序）——粗筛只有 3 颗种子，wilson_lower 只有 4 个离散值，同等下界里「上界更高」
     的那套样本更少被 3 场运气撑起来，保留它比按回合数排序更稳。默认 False，精评与最终排序口径零变化。
+
+    反平局（2026-12-08）：`progress_score` 作为**最末级的实质 tie-breaker**（speed_margin 之后、
+    elite/signature 之前）参与 0 胜平局之间的排序。它**不进入 `rank_score`**
+    （wilson_lower 减去 stability_penalty.total 的等式保持不变），也不会让任何 0 胜候选压过
+    有真实胜场的候选（win_rate 大于 0 时该键恒 0，而前面的 win_rate 一级已经分出先后）。
     """
     stats = row.get("stats") or {}
     if not stats.get("valid"):
-        return (1, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, str(row.get("signature") or ""))
+        # 列数与有效行保持一致（首元素 1 > 0 已决定排序，这里只是保持元组同构）
+        return (1, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0, 0.0, 0,
+                str(row.get("signature") or ""))
     avg_rounds = stats.get("avg_rounds")
     avg_alive = stats.get("avg_alive")
     win_rate = float(stats.get("win_rate") or 0.0)
@@ -437,6 +612,13 @@ def sort_key(row, coarse_stage=False):
     first_rate_key = -_round(first_side_rate, 6) if first_side_rate is not None else 2.0
     worst_alive = stats.get("worst_alive")
     worst_alive_key = -(_round(worst_alive, 6) if worst_alive is not None else -1e9)
+    # 反平局（2026-12-08）：**只在 0 胜平局之间**用破阵进度分先后——
+    # 「击杀 5 只打残 85% 血拖平」必须排在「0 击杀刮痧拖平」前面，给进化算法方向。
+    # 有胜场（win_rate > 0）时恒为 0.0，**零行为变化**：胜负主信号永远压过进度分，
+    # 绝不会让任何 0 胜候选在排序上压过有真实胜场的候选。
+    progress = stats.get("progress_score")
+    progress_key = (-_round(progress, 6) if (progress is not None and win_rate <= 0.0)
+                    else 0.0)
     # Phase 2B（饱和局区分度）：今日 51% 的求解出现 `p=1.00`（wins == total）饱和，
     # 此时 rank_score / wilson_lower / win_rate 三项**全部并列**，排序只能靠后手。
     # 在最后一级（signature 之前）插入「速度裕度」优先键：同为 100% 全胜时，
@@ -455,6 +637,7 @@ def sort_key(row, coarse_stage=False):
             rounds_key,
             -(_round(avg_alive, 6) if avg_alive is not None else -1e9),
             speed_key,
+            progress_key,
             elite,
             str(row.get("signature") or ""))
 
@@ -1731,7 +1914,10 @@ def run_seeds(inp, seeds, plugins, max_rounds=None):
                # REC-3-2：开战全队速度差（我方 − 敌方）；与种子无关，只读输入
                "speed_margin": margin,
                "max_actions_per_turn": 0, "max_turns_per_round": 0,
-               "max_psychic_per_round": 0, "runaway": False}
+               "max_psychic_per_round": 0, "runaway": False,
+               # 破阵进度（anti-draw，2026-12-08）：从终局快照直接读，零额外仿真开销。
+               # 拿不到终局血量（单测桩数据）时安全填 None，绝不拿 0 冒充。
+               "enemy_kill_rate": None, "enemy_hp_dealt_rate": None}
         try:
             inp["scene"]["seed"] = int(seed)
             result = Engine(inp, plugins).run()
@@ -1742,6 +1928,11 @@ def run_seeds(inp, seeds, plugins, max_rounds=None):
             row["rounds"] = result.get("rounds")
             row["reason"] = result.get("reason")
             row["alive"] = sum(1 for uid in my_uids if (final.get(uid) or {}).get("alive"))
+            # 破阵进度：敌方阵亡比例 + 已损失血量比例（只读 final，不额外跑仿真）
+            kill_rate, hp_rate = enemy_progress_of(final, inp.get("units"),
+                                                   winner=result.get("winner"))
+            row["enemy_kill_rate"] = kill_rate
+            row["enemy_hp_dealt_rate"] = hp_rate
             # B-3：首个大回合先手方（0 = 我方先手）。引擎结果里没有就直接留 None，不猜。
             row["first_side"] = result.get("first_side")
             unsupported = result.get("unsupported") or ()

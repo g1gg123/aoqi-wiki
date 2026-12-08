@@ -179,8 +179,9 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
                        mode=None, bans=None, affix=None, template_codes=(),
                        template_file=None, max_candidates=60, mapping=None,
                        progress=None, log=None, include_capture=True, benchmark_dir=None,
-                       program_dir=None):
-    """从「本人模板 / 历史战报胜阵 / 守阵迁移」生成热启动基因组。
+                       program_dir=None, experience_dir=None, model=None,
+                       deshield_ratio=0.5):
+    """从「本人模板 / 历史战报胜阵 / 守阵迁移 / 经验池速杀攻阵」生成热启动基因组。
 
     复用 `recommend_candidates.generate_candidates`（与旧版候选池**同一套来源与校验**），
     再逐套转 `LineupGenome`：皮肤归本体、契约/召唤/携带分流。转换失败的单套跳过，不崩。
@@ -188,6 +189,17 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
     `include_capture=False` 时**不扫守阵库**（只出本人模板）：`solve_pool` 先用一条锚点
     做一次完整的「模板 + 迁移」基础池，再让少量代表锚点做定向补充，避免对每条锚点重复
     扫 184 条 `capture/`（P1-9）。
+
+    **热启动池的来源优先级（anti-draw，2026-12-08）**：
+
+    1. **真战报胜阵**（`benchmark_dir`）——最强证据；
+    2. **用户模板**（`template_codes` / `template_file`）；
+    3. **经验池高胜速杀攻阵**（`experience_dir`，经合法性 + bans + mode 校验去重）；
+    4. **守阵迁移的去盾转矛变体**（`deshield_ratio` 比例，把纯盾位换成破盾/高输出核心）；
+    5. **原始守阵迁移**（`source_b`，占比受 `deshield_ratio` 挤压，防止热启动池被纯肉盾垄断）。
+
+    返回 `(genomes, stats)`，stats 里 `source_experience` / `source_deshielded` 记录 3/4 的来源条数，
+    `source_b_kept` / `source_b_trimmed` 记录 5 的截断情况，便于验收观测。
     """
     from .. import recommend_candidates as cand_mod
 
@@ -207,6 +219,8 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
     genomes = []
     seen = set()
     failed = 0
+    # 按来源分桶记账：优先级 = 战报胜阵 > 本人模板 > 经验池速杀攻阵 > 去盾变体 > 原始守阵迁移
+    by_source = {"benchmark": [], "template": [], "capture": [], "experience": []}
     for candidate in candidates or ():
         decoded = candidate.get("decoded")
         if not isinstance(decoded, dict):
@@ -223,14 +237,241 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
             continue
         seen.add(signature)
         genomes.append(genome)
-    return genomes, {"generated": len(candidates or ()), "converted": len(genomes),
-                     "failed": failed,
-                     "source_a": (stats or {}).get("source_a"),
-                     "source_b": (stats or {}).get("source_b"),
-                     # 来源 C 记账（今日/近期真实胜阵）：0 就是真的没进热启动池，
-                     # 报告里必须能看出「战报先验到底有没有生效」。
-                     "source_benchmark": int((stats or {}).get("source_benchmark") or 0),
-                     "benchmark_dir": resolved_benchmark}
+        key = str(candidate.get("source") or "")
+        if key in by_source:
+            by_source[key].append(genome)
+    # ---- 经验池高胜速杀攻阵（纯攻阵来源，排在模板之后、守阵迁移之前）----
+    experience_added, experience_info = _experience_warm_genomes(
+        src, roster, experience_dir=experience_dir, mode=mode, bans=bans,
+        scene_name=scene_name, mapping=mapping, seen=seen, log=log,
+        program_dir=program_dir)
+    genomes.extend(experience_added)
+    # ---- 去盾转矛：把原始守阵迁移（来源 B）按比例改写成攻阵 -------
+    deshielded = []
+    capture_pool = by_source["capture"]
+    kept_capture = list(capture_pool)
+    if model is not None and capture_pool and float(deshield_ratio or 0.0) > 0.0:
+        import random as _random
+
+        from .operators import deshield_genome
+
+        banned = getattr(model, "banned_bases", None) or set()
+        rng = _random.Random(20261208)
+        limit = max(0, int(round(len(capture_pool) * float(deshield_ratio))))
+        for genome in capture_pool:
+            if len(deshielded) >= limit:
+                break
+            try:
+                variant = deshield_genome(model, genome, rng, banned=banned)
+            except Exception as exc:                   # noqa: BLE001 - 单套失败不拖垮热启动
+                log("求解器：去盾转矛失败（%s）" % (exc,))
+                continue
+            if variant is None:
+                continue
+            signature = variant.signature()
+            if signature in seen:
+                continue
+            seen.add(signature)
+            deshielded.append(variant)
+        # **原始守阵迁移必须保留**（2026-12-08 平衡口径修订）：主人口径是「守阵也能做
+        # 参考」。原始骨架如果本来就能快速击穿目标，它在粗筛里应当照样能胜出；只有在
+        # 高盾互拖平局时，才由去盾变体 / 破阵进度梯度 / 进攻冷启动接管破局。
+        # 因此这里**不砍任何原始 migration**，只把两类按比例交错排布（见下）。
+    # ---- 最终排序：主来源在前，守阵迁移与其去盾变体**交错**在后 ----
+    # 交错（原始、变体、原始、变体…）而不是「变体全在前、原始垫底」，保证：
+    # - 原始守阵迁移在初始种群/粗筛预算里始终拿到自己的份额（不会被变体挤出）；
+    # - 去盾变体也稳定出现，僵局时能提供明显不同的起跑线。
+    primary = (list(by_source["benchmark"]) + list(by_source["template"])
+               + list(experience_added))
+    interleaved = _interleave(capture_pool, deshielded)
+    ordered = primary + interleaved
+    # 其它来源（若有）接在后面，保证不丢任何候选
+    known = set(id(item) for item in ordered)
+    tail = [item for item in genomes if id(item) not in known]
+    ordered.extend(tail)
+    # 按签名去重（顺序优先保留高优先级来源）
+    final, final_seen = [], set()
+    for genome in ordered:
+        signature = genome.signature()
+        if signature in final_seen:
+            continue
+        final_seen.add(signature)
+        final.append(genome)
+    return final, {"generated": len(candidates or ()), "converted": len(final),
+                   "failed": failed,
+                   "source_a": (stats or {}).get("source_a"),
+                   "source_b": (stats or {}).get("source_b"),
+                   # 来源 C 记账（今日/近期真实胜阵）：0 就是真的没进热启动池，
+                   # 报告里必须能看出「战报先验到底有没有生效」。
+                   "source_benchmark": int((stats or {}).get("source_benchmark") or 0),
+                   # anti-draw 记账：去盾变体与经验池速杀攻阵各进了几套
+                   "source_experience": len(experience_added),
+                   "source_deshielded": len(deshielded),
+                   # `source_b` 是候选生成器的上阵条数；`source_b_candidates` 是**转成功**的条数，
+                   # 截断/让位都发生在这一批上（两者可能因单套转换失败而不等）
+                   "source_b_candidates": len(capture_pool),
+                   # 平衡口径（2026-12-08）：原始守阵迁移**全部保留**并与去盾变体交错；
+                   # kept 恒等于 candidates，trimmed 恒 0（保留这两个字段是为了报告兼容）
+                   "source_b_kept": len(capture_pool),
+                   "source_b_trimmed": 0,
+                   "source_b_interleaved": True,
+                   "experience": dict(experience_info or ()),
+                   "benchmark_dir": resolved_benchmark}
+
+
+def _defender_prior_contributions(frequency, defends, src, has_base_of=True):
+    """守阵库出场频次 -> **次级参考先验**权重（按职业分层衰减，2026-12-08）。
+
+    口径：
+
+    - 基础权重 = `DEFENDER_PRIOR_GAIN * min(1.0, 出场率 * DEFENDER_PRIOR_SCALE)`；
+    - **纯肉盾 / 拖回合型**（`is_pure_tank`：神盾/肉盾且无破盾无驱散）再乘
+      `DEFENDER_TANK_DECAY`（0.30）——压低「盾打盾」倾向，但**不彻底屏蔽**；
+    - 其余（偏输出的功能核心：神攻/神速/带破盾/驱散/支持位）给满额次级权重。
+
+    分类一律读官方图鉴职业（`aoqi_sim.jobs`），**不写死精灵 ID**；图鉴查不到职业时
+    按「功能核心」处理（宁可保留参考、也不无依据地把它当肉盾压掉）。
+
+    返回 `{"weights": {本体: 权重}, "function_core": [...], "tank": [...]}`。
+    """
+    from .. import jobs as jobs_mod
+
+    from .constraints import role_class_of
+
+    dictionary = (src or {}).get("dictionary") or {}
+    weights = {}
+    function_core = []
+    tank = []
+    total = max(1, int(defends or 0))
+    for base, count in (frequency or {}).items():
+        rate = float(count) / float(total)
+        value = float(DEFENDER_PRIOR_GAIN) * min(1.0, rate * DEFENDER_PRIOR_SCALE)
+        record = dictionary.get(str(base)) or {}
+        job = record.get("job")
+        role = role_class_of(job)
+        # 纯肉盾判定：神盾/肉盾职 **且** 没有破盾/驱散输出手段（与 Candidate.is_pure_tank 同口径）
+        codes = set(jobs_mod.job_codes(job))
+        has_output = bool(codes & {1, 2, 3, 4, 22, 32})
+        is_tank = role == "tank"
+        if is_tank and not has_output:
+            value *= float(DEFENDER_TANK_DECAY)
+            tank.append(int(base))
+        else:
+            function_core.append(int(base))
+        if value > 0:
+            weights[int(base)] = round(float(value), 9)
+    return {"weights": weights, "function_core": function_core, "tank": tank}
+
+
+def _interleave(originals, variants):
+    """把两类热启动骨架**交错**排布：原始、变体、原始、变体……
+
+    2026-12-08 平衡口径：主人口径是「守阵也能做参考」。旧写法把去盾变体全部排在
+    原始守阵迁移**之前**，等于在初始种群/粗筛预算里系统性挤掉原始骨架——
+    如果某套守阵原骨架本身就能快速击穿目标，它反而排不到前面。
+
+    交错规则（长度不等时余项按原顺序接在后面，**一条都不丢**）：
+
+    - 每 2 条里先放 1 条原始、再放 1 条变体；
+    - 原始或变体任一耗尽后，剩下的按各自原顺序全部接上。
+    """
+    originals = list(originals or ())
+    variants = list(variants or ())
+    if not variants:
+        return originals
+    if not originals:
+        return variants
+    out = []
+    index = 0
+    while index < len(originals) or index < len(variants):
+        if index < len(originals):
+            out.append(originals[index])
+        if index < len(variants):
+            out.append(variants[index])
+        index += 1
+    return out
+
+
+def _experience_warm_genomes(src, roster, experience_dir=None, mode=None, bans=None,
+                             scene_name=None, mapping=None, seen=None, log=None,
+                             program_dir=None, limit=12):
+    """经验池里的**高胜速杀攻阵** → 热启动基因组（anti-draw，2026-12-08）。
+
+    只读、受缓存保护、且必须**同时**满足：
+
+    - 记录本身的 `win_rate >= 0.6` / `max_round_rate <= 0.15` / `total > 0`（与先验同口径）；
+    - 与当前 `mode` 兼容（记录 mode 为空视为兼容）；
+    - 转成 `LineupGenome` 后经官方合法性 + `bans` 校验；
+    - 签名不与已收集的热启动重复。
+
+    文件不存在或为空时返回 `([], {"reason": ...})`——**优雅跳过**，绝不抛错。
+    """
+    log = log or (lambda *_a, **_k: None)
+    info = {"available": 0, "used": 0, "skipped": 0, "dir": None, "reason": None}
+    directory = _default_experience_dir(experience_dir=experience_dir,
+                                        program_dir=program_dir)
+    if not directory:
+        info["reason"] = "no_experience_dir"
+        return [], info
+    info["dir"] = directory
+    try:
+        records = _read_experience_records(directory)
+    except Exception as exc:                           # noqa: BLE001 - 读取失败不阻断
+        info["reason"] = "read_failed:%s" % (type(exc).__name__,)
+        log("求解器：经验池读取失败（%s）" % (exc,))
+        return [], info
+    info["available"] = len(records)
+    wanted_mode = str(mode or "").strip() or None
+    from . import constraints as constraints_mod
+
+    mapping = mapping or RosterMap(roster, src)
+    banned = constraints_mod.SolverConstraints(mode=wanted_mode, bans=bans)
+    banned_bases, banned_heroes, banned_psychics = _banned_of(banned, mapping)
+    out = []
+    seen = seen if isinstance(seen, set) else set()
+    for record in records:
+        if len(out) >= int(limit):
+            break
+        row = _experience_attacker_row(record, wanted_mode)
+        if row is None:
+            continue
+        genome_dict = (record.get("attacker_genome") or {})
+        try:
+            genome = LineupGenome.from_dict(genome_dict).canonical()
+        except Exception:                              # noqa: BLE001 - 单条脏数据跳过
+            info["skipped"] += 1
+            continue
+        # bans / 禁英雄技 / 禁通灵技：任何一条命中就跳过（绝不放禁用精灵进热启动）
+        bases = set(int(base) for base in genome.bases())
+        if bases & banned_bases:
+            info["skipped"] += 1
+            continue
+        if genome.hero_skill_id in banned_heroes and genome.hero_skill_id is not None:
+            info["skipped"] += 1
+            continue
+        if genome.psychic_skill_id in banned_psychics and genome.psychic_skill_id is not None:
+            info["skipped"] += 1
+            continue
+        signature = genome.signature()
+        if signature in seen:
+            info["skipped"] += 1
+            continue
+        seen.add(signature)
+        out.append(genome)
+    info["used"] = len(out)
+    return out, info
+
+
+def _banned_of(constraints, mapping):
+    """约束配置 → (禁选本体, 禁英雄技, 禁通灵技)；皮肤按本体归并。"""
+    from .. import arena_config
+
+    item = arena_config.normalize_bans(getattr(constraints, "bans", None))
+    species = set()
+    for race in item.banned_species:
+        base = mapping.base_of(race) if mapping is not None else None
+        species.add(int(base if base is not None else race))
+    return species, set(item.banned_heroes), set(item.banned_psychics)
 
 # ---------------------------------------------------------------- 主入口
 
@@ -248,7 +489,8 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                  history_size=None, progress=None, log=None, cache_dir=None,
                  program_dir=None, roster_path=None, offline=None,
                  use_context_cache=True, context_cache_override=None,
-                 max_candidates=None, defenders=None, benchmark_dir=None):
+                 max_candidates=None, defenders=None, benchmark_dir=None,
+                 experience_dir=None, deshield_ratio=0.5, anti_tank_override=None):
     """单守阵求解（也可传多条守阵，为 M3 铺路）：返回结构化报告 dict。
 
     参数口径与旧版报告保持一致（`context` / `opponent` / `capture_dir` /
@@ -365,8 +607,13 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
     core_prior, core_prior_meta = ({}, {"reason": "zero_template"}) if zero_template else \
         core_prior_weights(src, roster, benchmark_dir=benchmark_dir,
                            capture_dir=capture_dir or _default_capture_dir(),
-                           mapping=mapping)
+                           mapping=mapping, experience_dir=experience_dir,
+                           mode=mode, program_dir=program_dir)
     timings["core_prior"] = time.perf_counter() - phase
+    # ---- 高盾/续航守阵判定（只触发破盾/驱散机制软偏置，不做职业配比限制）----
+    # 部分通灵师依赖特定职业数量触发通灵，绝不能用职业上下限把合法通灵体系判死。
+    anti_tank_mode = (bool(anti_tank_override) if anti_tank_override is not None
+                      else _anti_tank_of(features))
     # ---- 约束模型 ----
     phase = time.perf_counter()
     constraints = SolverConstraints(
@@ -376,7 +623,8 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
         # 只有显式给了 speed_margin_min 才启用先手下界（否则合法的慢速反打阵会被判非法）
         enemy_speed=_explicit_enemy_speed(speed_margin_min, features, cache),
         speed_margin_min=(float(speed_margin_min) if speed_margin_min is not None else 0.0),
-        soft_counter_tags=tuple(counter_tags), affix=int(affix or 0))
+        soft_counter_tags=tuple(counter_tags), affix=int(affix or 0),
+        anti_tank_mode=anti_tank_mode)
     model = ConstraintModel(src, roster, constraints)
     timings["constraints"] = time.perf_counter() - phase
     # ---- 热启动基因组 ----
@@ -400,7 +648,10 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                 mapping=mapping, progress=progress, log=log,
                 # 环境先验：今日/近期真实战报胜阵（来源 C）必须进热启动池，
                 # 否则「模拟 100% 但实战输」的阵容无法被真实战绩校正。
-                benchmark_dir=benchmark_dir, program_dir=program_dir)
+                benchmark_dir=benchmark_dir, program_dir=program_dir,
+                # anti-draw（2026-12-08）：经验池高胜速杀攻阵 + 守阵迁移的去盾转矛变体
+                experience_dir=experience_dir, model=model,
+                deshield_ratio=float(deshield_ratio or 0.0))
         except Exception as exc:                       # noqa: BLE001 - 热启动失败退回纯冷启动
             warnings.append("热启动候选生成失败，已退回纯 CP-SAT 冷启动：%s" % (exc,))
             log("求解器：热启动失败（%s）" % (exc,))
@@ -449,7 +700,7 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                    counter_tags, warm_stats, affix, affix_locked, mode, mode_rule,
                    effective_bans, meta, warnings, timings, top, started,
                    affix_source=affix_source, core_prior=core_prior,
-                   core_prior_meta=core_prior_meta)
+                   core_prior_meta=core_prior_meta, anti_tank_mode=anti_tank_mode)
 
 # ---------------------------------------------------------------- 基因 → 阵型代码
 
@@ -506,32 +757,54 @@ _CORE_PRIOR_CACHE = {}
 
 
 def core_prior_weights(src, roster, benchmark_dir=None, capture_dir=None, mapping=None,
-                       limit=40):
-    """战报/守阵库**高频核心先验** → `{本体 raceId: 权重}`（纯静态统计，不跑仿真）。
+                       limit=40, experience_dir=None, mode=None, program_dir=None):
+    """核心先验 → `{本体 raceId: 权重}`（纯静态统计，不跑仿真）。
 
-    两个来源（都只读、失败一律返回已收集到的部分，绝不抛错）：
+    **攻守数据源分层（2026-12-08 平衡口径）**：主来源只用真正的**攻阵证据**；
+    `capture/` 守阵库保留为**次级参考先验**（主人口径：「守阵也能做参考，不要完全摒弃」，
+    但也不能让「盾打盾」成为推荐方向）。三个来源：
 
-    1. **近期真实胜阵**（`benchmark_dir`，今日/近几天的实战赢阵）：每个本体的出场次数
-       作权重，再 ×2——真实赢下来的阵容是最强证据；
-    2. **守阵环境高频**（`capture/` 全部守阵）：同一本体在多少条守阵里出场（皮肤按
-       `base_of` 归并到本体），权重按出场率给（上限 1）。
+    1. **真实战报胜阵**（`benchmark_dir`）——**最高主权重**：每个本体的出场次数 ×2.0，
+       真实赢下来的阵容是最强证据；
+    2. **经验池高胜速杀攻阵**（`experience_dir`，默认 `data/pvp_experience/index.jsonl`）
+       ——**最高主权重**：只收与当前模式兼容、且满足 `win_rate >= 0.6` /
+       `max_round_rate <= 0.15` / `total > 0` 的记录，权重 = 2.0 × win_rate × 速杀因子；
+    3. **守阵环境次级参考**（`capture/`）——**次级权重**：按出场率给
+       `DEFENDER_PRIOR_GAIN × min(1, 率×2)`；其中**纯肉盾/拖回合型**再乘
+       `DEFENDER_TANK_DECAY`（0.30）压低「盾打盾」倾向，**不彻底屏蔽**。
+       偏输出的功能核心（环境强卡）保留满额次级权重。
+
+    量级对比：主来源单项权重在 2.0~2.8 量级，守阵次级在 0.0~0.3 量级——归一化以后
+    守阵来源最多排到中段，**绝不会喧宾夺主**；只有当本次完全没有战报/经验来源时，
+    守阵才成为唯一先验（此时它的绝对优先级仍然低于「无先验」的随机探索权重）。
 
     返回的权重已按「最大值 = 1」归一，交 `SolverConstraints.core_prior`。空结果表示
     「没有可用先验」，此时调用方**不应**改变任何采样行为。
 
-    **不写死任何魔法名单**：所有偏好都来自磁盘上的战报与抓包，换数据就换先验。
+    **不写死任何魔法名单**：所有偏好都来自磁盘上的战报、经验池与抓包，换数据就换先验。
+    `--zero-template` 时调用方直接传空 dict（本函数根本不会被调用）。
     """
     from .. import recommend_candidates as cand_mod
 
-    key = (id(src), id(roster), str(benchmark_dir or ""), str(capture_dir or ""), int(limit))
+    key = (id(src), id(roster), str(benchmark_dir or ""), str(capture_dir or ""),
+           int(limit), str(experience_dir or ""), str(mode or ""))
     cached = _CORE_PRIOR_CACHE.get(key)
     if cached is not None:
         return dict(cached[0]), dict(cached[1])
     mapping = mapping or RosterMap(roster, src)
     base_of = getattr(mapping, "base_of", None)
     weights = {}
-    meta = {"benchmark_dir": None, "capture_dir": None, "benchmark_codes": 0,
-            "capture_defends": 0, "races": 0, "reason": None}
+    meta = {"benchmark_dir": None, "capture_dir": None, "experience_dir": None,
+            "benchmark_codes": 0, "capture_defends": 0,
+            # 守阵**只作反制对象**：不再把这些高频精灵加进攻阵正向先验。
+            # 保留计数供观测（验收要能看到「守阵确实读到了、但没进 weights」）。
+            "capture_defenders_observed": 0,
+            # 平衡口径（2026-12-08）：守阵**不再被完全摒弃**，而是作为次级参考先验
+            # 进 weights（纯肉盾按 DEFENDER_TANK_DECAY 衰减）。这个字段保留为 False，
+            # 表示「守阵来源没有被排除」；报告/验收通过 defender_prior 看实际量级。
+            "defender_excluded": False, "defender_prior_mode": "secondary",
+            "experience_records": 0, "experience_used": 0,
+            "experience_killed": 0, "races": 0, "reason": None}
     # ---- 来源 1：真实战报胜阵 ----
     benchmark_dir = _default_benchmark_dir(benchmark_dir=benchmark_dir)
     if benchmark_dir:
@@ -559,7 +832,41 @@ def core_prior_weights(src, roster, benchmark_dir=None, capture_dir=None, mappin
                 base = eval_mod_as_int(base)
                 if base is not None:
                     weights[base] = weights.get(base, 0.0) + 2.0
-    # ---- 来源 2：守阵环境高频 ----
+    # ---- 来源 2：经验池高胜速杀攻阵（**纯攻阵来源**，2026-12-08）----
+    # 只收「与当前模式兼容 + win_rate >= 0.6 + max_round_rate <= 0.15 + total > 0」的记录：
+    # 这几条正是「真的能打赢、而且不是靠打满回合拖出来的」的定义。权重按 win_rate 与
+    # 速杀因子加权（越干脆权重越高）。文件不存在/为空时优雅跳过。
+    experience_dir = _default_experience_dir(experience_dir=experience_dir,
+                                             program_dir=program_dir)
+    if experience_dir:
+        meta["experience_dir"] = experience_dir
+        try:
+            records = _read_experience_records(experience_dir)
+            meta["experience_records"] = len(records)
+            wanted_mode = str(mode or "").strip() or None
+            used = 0
+            for record in records:
+                row = _experience_attacker_row(record, wanted_mode)
+                if row is None:
+                    continue
+                factor = row["factor"]
+                used += 1
+                if factor.get("speed_kill"):
+                    meta["experience_killed"] += 1
+                for base in row["bases"]:
+                    weights[base] = weights.get(base, 0.0) + 2.0 * float(factor["weight"])
+            meta["experience_used"] = used
+        except Exception as exc:                       # noqa: BLE001 - 先验缺失不阻断求解
+            _LOG.warning("经验池速杀攻阵先验读取失败：%s", exc)
+    # ---- 守阵库：**次级参考先验**（2026-12-08 平衡口径）----
+    # 主人的口径是「守阵也能做参考，不要完全摒弃别人的守阵」。所以这里**仍然写 weights**，
+    # 但只作**次级环境参考**，且按职业分层衰减：
+    #
+    # - 偏输出的功能核心（环境强卡）：按出场率给 DEFENDER_PRIOR_GAIN × min(1, 率×2)；
+    # - 纯肉盾/拖回合型：再乘 DEFENDER_TANK_DECAY（0.30），压低「盾打盾」但不屏蔽。
+    #
+    # 相比主来源（战报胜阵 ×2.0、经验池最高 ×2.0×1.4），守阵来源量级明显更低，
+    # 归一化以后不会喧宾夺主——只是让「环境里到底流行什么强度」有适度体现。
     capture_dir = capture_dir or _default_capture_dir()
     if capture_dir and os.path.isdir(capture_dir):
         meta["capture_dir"] = capture_dir
@@ -586,12 +893,22 @@ def core_prior_weights(src, roster, benchmark_dir=None, capture_dir=None, mappin
                     for base in seen:
                         frequency[base] = frequency.get(base, 0) + 1
             meta["capture_defends"] = defends
+            meta["capture_defenders_observed"] = defends
             if defends:
-                for base, count in frequency.items():
-                    rate = float(count) / float(defends)
-                    weights[base] = weights.get(base, 0.0) + min(1.0, rate * 2.0)
+                contrib = _defender_prior_contributions(
+                    frequency, defends, src, callable(base_of))
+                meta["defender_prior"] = {
+                    "defends": int(defends),
+                    "races": int(len(contrib)),
+                    "function_cores": int(len(contrib.get("function_core") or ())),
+                    "tank_units": int(len(contrib.get("tank") or ())),
+                    "gain": float(DEFENDER_PRIOR_GAIN),
+                    "tank_decay": float(DEFENDER_TANK_DECAY),
+                }
+                for base, value in (contrib.get("weights") or {}).items():
+                    weights[base] = weights.get(base, 0.0) + float(value)
         except Exception as exc:                       # noqa: BLE001 - 先验缺失不阻断求解
-            _LOG.warning("守阵高频先验读取失败：%s", exc)
+            _LOG.warning("守阵次级先验读取失败（不影响主来源）：%s", exc)
     if not weights:
         meta["reason"] = "no_source"
         return {}, meta
@@ -648,6 +965,193 @@ def _default_capture_dir():
     from .. import recommend_eval as eval_mod
 
     return os.path.join(eval_mod.ROOT, "capture")
+
+
+#: 经验池「高胜速杀攻阵」的门槛（anti-draw，2026-12-08）。
+#:
+#: 三条缺一不可：真的赢（win_rate >= 0.6）、没靠拖回合（max_round_rate <= 0.15）、
+#: 有真实样本（total > 0）。任何一条不满足都不该进攻阵先验——
+#: 「0 胜拖平」的样本教不出能破僵的阵容。
+EXPERIENCE_MIN_WIN_RATE = 0.6
+EXPERIENCE_MAX_DRAW_RATE = 0.15
+#: 速杀因子区间：`avg_rounds` 越短越「速杀」，因子在 [0.6, 1.4] 之间线性插值。
+EXPERIENCE_SPEED_REF_ROUNDS = 20.0
+EXPERIENCE_SPEED_FACTOR_RANGE = (0.6, 1.4)
+
+#: **守阵环境的次级参考先验**（2026-12-08 平衡口径修订）。
+#:
+#: 主人明确要求：「守阵也能做参考，不要到时候完全摒弃别人的守阵」。
+#: 因此 capture/ 守阵库**仍然进 weights**，但只作**次级环境参考**：
+#:
+#: - **偏输出的功能核心**（role_class 不是 tank，或带破盾/驱散）保留适度正权重，
+#:   它们是「环境强卡」，攻阵里带上它们合理；
+#: - **纯肉盾 / 拖回合型单位**（is_pure_tank：神盾/肉盾且无破盾无驱散）的权重再乘
+#:   DEFENDER_TANK_DECAY，压低「盾打盾」倾向但**不彻底屏蔽**
+#:   （高盾环境里带控制/续航的肉盾作为参考仍有价值）。
+#:
+#: 量级：两个主来源（战报胜阵 ×2.0、经验池最高 ×2.0×1.4）远高于守阵次级量级，
+#: 归一化后守阵来源的单项权重落在 0.05-0.35 一档，**绝不喧宾夺主**。
+DEFENDER_PRIOR_GAIN = 0.30        # 守阵库里「非肉盾功能核心」的次级基准权重
+DEFENDER_TANK_DECAY = 0.30        # 纯肉盾/拖回合型的额外衰减系数（规格 0.25~0.35）
+DEFENDER_PRIOR_SCALE = 2.0        # 出场率放大（与历史读数同量级，上限 1.0）
+
+
+def _default_experience_dir(experience_dir=None, program_dir=None):
+    """经验池目录：显式值优先，否则 `<program_dir>/data/pvp_experience`（不存在返回 None）。
+
+    返回 None 表示「本次没有经验池来源」——调用方应当**优雅跳过**，
+    而不是当成错误或拿空目录继续。
+    """
+    from .. import recommend_eval as eval_mod
+
+    base = program_dir or eval_mod.ROOT
+    candidate = os.path.abspath(experience_dir or os.path.join(base, "data", "pvp_experience"))
+    index = os.path.join(candidate, "index.jsonl")
+    if not os.path.isfile(index):
+        return None
+    try:
+        if os.path.getsize(index) <= 0:
+            return None                          # 空文件：等于没有来源
+    except OSError:
+        return None
+    return candidate
+
+
+def _read_experience_records(experience_dir):
+    """读经验池 `index.jsonl` → 记录列表（坏行跳过并告警；**只读**，绝不写盘）。
+
+    复用 `solver.experience.ExperienceLogger.read_records` 的容错口径（同一套解析），
+    但它按实例持锁；这里只读，直接走 logger 的只读路径即可，不会产生任何副作用。
+    """
+    from .experience import ExperienceLogger
+
+    logger = ExperienceLogger(base_dir=experience_dir, save_runs=False)
+    return list(logger.read_records() or ())
+
+
+def _experience_attacker_row(record, wanted_mode=None):
+    """一条经验池记录 → 可用的攻阵先验行（不可用时返回 None）。
+
+    过滤口径（**必须有真实胜场，且不是拖出来的**）：
+
+    - `total > 0`（真跑过仿真，0 场样本没有信息量）；
+    - `win_rate >= EXPERIENCE_MIN_WIN_RATE`（0.6）；
+    - `max_round_rate <= EXPERIENCE_MAX_DRAW_RATE`（0.15）——旧记录没有这个字段时，
+      用 `avg_rounds` 反推「有没有拖满」：`avg_rounds >= 0.75 × 20` 视为高平局。
+    - `mode` 兼容：记录 mode 为空视为兼容（老数据），否则必须与当前模式相同。
+
+    返回 `{"bases": [本体...], "factor": {...}}`；`factor.weight` 是
+    `win_rate × 速杀因子`，速杀因子由 `avg_rounds` 线性映射到 [0.6, 1.4]。
+    """
+    if not isinstance(record, dict):
+        return None
+    stats = record.get("sim_stats") if isinstance(record.get("sim_stats"), dict) else {}
+    total = eval_mod_as_int(stats.get("total"))
+    if total is None or total <= 0:
+        return None
+    win_rate = stats.get("win_rate")
+    if isinstance(win_rate, bool) or not isinstance(win_rate, (int, float)):
+        wins = eval_mod_as_int(stats.get("wins"))
+        if wins is None:
+            return None
+        win_rate = float(wins) / float(total)
+    if float(win_rate) < EXPERIENCE_MIN_WIN_RATE:
+        return None
+    draw_rate = stats.get("max_round_rate")
+    avg_rounds = stats.get("avg_rounds")
+    if isinstance(draw_rate, bool) or not isinstance(draw_rate, (int, float)):
+        # 旧记录没有 max_round_rate：用 avg_rounds 粗判（拖满 75% 回合上限 = 高平局）
+        if isinstance(avg_rounds, (int, float)) and not isinstance(avg_rounds, bool):
+            draw_rate = 1.0 if float(avg_rounds) >= 0.75 * EXPERIENCE_SPEED_REF_ROUNDS else 0.0
+        else:
+            draw_rate = 0.0
+    if float(draw_rate) > EXPERIENCE_MAX_DRAW_RATE:
+        return None
+    record_mode = str(record.get("mode") or "").strip() or None
+    if wanted_mode and record_mode and record_mode != str(wanted_mode):
+        return None
+    genome = record.get("attacker_genome") if isinstance(record.get("attacker_genome"), dict) \
+        else {}
+    slots = genome.get("slots") or ()
+    bases = []
+    for value in slots:
+        race = eval_mod_as_int(value)
+        if race is not None and race > 0 and race not in bases:
+            bases.append(race)
+    if not bases:
+        return None
+    low, high = EXPERIENCE_SPEED_FACTOR_RANGE
+    if isinstance(avg_rounds, (int, float)) and not isinstance(avg_rounds, bool):
+        ratio = max(0.0, min(1.0, 1.0 - float(avg_rounds) / EXPERIENCE_SPEED_REF_ROUNDS))
+        speed_factor = low + (high - low) * ratio
+    else:
+        speed_factor = 1.0
+    speed_kill = bool(float(avg_rounds or 0.0) <= 0.5 * EXPERIENCE_SPEED_REF_ROUNDS) \
+        if isinstance(avg_rounds, (int, float)) and not isinstance(avg_rounds, bool) else False
+    return {"bases": bases,
+            "factor": {"win_rate": float(win_rate), "speed_factor": float(speed_factor),
+                       "weight": float(win_rate) * float(speed_factor),
+                       "speed_kill": speed_kill}}
+
+
+def _anti_tank_of(features):
+    """守阵特征 -> 是否开启「反肉盾机制偏置」（多盾 / 高续航）。
+
+    判定依据（都是**已实测**的特征，不猜）：
+
+    - `tags.shield`（守阵技能文本里有护盾类机制）或 `defense_buff == 22`（战意强化）；
+    - `tags.heal` 或 `tags.revive`（续航/复活：拖回合的主因）或 `defense_buff == 26`
+      （繁花成阵 = 续航/回复/护盾/高防）；
+    - `tags.buff`（增益堆叠，需要驱散）。
+
+    仅用于给破盾/驱散机制加软偏置，**不限制任何职业数量**（保护依赖职业数量的通灵师）。
+    """
+    features = features or {}
+    tags = features.get("tags") or {}
+    buff = features.get("defense_buff")
+    try:
+        buff = int(buff) if buff not in (None, "") else None
+    except (TypeError, ValueError):
+        buff = None
+    return bool(tags.get("shield") or tags.get("heal") or tags.get("revive")
+                or tags.get("buff") or buff in (22, 26))
+
+
+def _pool_anti_tank(anchor, context, mode):
+    """环境池反肉盾机制判据：锚点池多数（>= 50%）偏肉/高续航时开启破盾/驱散机制软偏置。"""
+    hit = total = 0
+    for spec in anchor or ():
+        total += 1
+        buff = getattr(spec, "defense_buff", None)
+        try:
+            buff = int(buff) if buff not in (None, "") else None
+        except (TypeError, ValueError):
+            buff = None
+        if buff in (22, 26):
+            hit += 1
+            continue
+        try:
+            from .. import recommend_search as search_mod
+
+            features = search_mod.enemy_features(
+                context.get("src") if isinstance(context, dict) else None,
+                eval_mod_cache(context, spec, mode),
+                base_of=None)
+        except Exception:                              # noqa: BLE001 - 单条特征失败跳过
+            continue
+        if _anti_tank_of(features):
+            hit += 1
+    return bool(total and float(hit) / float(total) >= 0.5)
+
+
+def eval_mod_cache(context, spec, mode):
+    """给 `enemy_features` 用的敌方缓存（拿不到返回 None，特征提取会自行降级）。"""
+    try:
+        from .. import recommend_eval as eval_mod
+
+        return eval_mod.DefenderCache(context, spec.opponent, spec.scene_name, mode=mode)
+    except Exception:                                  # noqa: BLE001 - 缓存可选
+        return None
 
 
 def _enemy_speed(features, cache=None):
@@ -828,6 +1332,13 @@ def _recommendation(item, holdout_stats=None):
         "runaway_rate": float((score.runaway_rate if score is not None else 0.0) or 0.0),
         "unsupported_avg": float((score.unsupported_avg if score is not None else 0.0) or 0.0),
         "errors": int((score.errors if score is not None else 0) or 0),
+        # anti-draw（2026-12-08）：平局率与破阵进度（报告/前端直接读，不用反推）
+        "max_round_rate": float((score.max_round_rate if score is not None else 0.0) or 0.0),
+        "progress_score": (score.progress_score if score is not None else None),
+        "shaping_bonus": float((score.shaping_bonus if score is not None else 0.0) or 0.0),
+        "avg_enemy_kill_rate": (stats.get("avg_enemy_kill_rate") if score is not None else None),
+        "avg_enemy_hp_dealt_rate": (stats.get("avg_enemy_hp_dealt_rate") if score is not None
+                                    else None),
         "wins": int(stats.get("wins") or 0),
         "total": int(stats.get("total") or 0),
         "valid": int(stats.get("valid") or 0),
@@ -850,7 +1361,7 @@ def _recommendation(item, holdout_stats=None):
 def _report(context, primary, specs, config, run, scorer, model, features, counter_tags,
             warm_stats, affix, affix_locked, mode, mode_rule, bans, meta, warnings,
             timings, top, started, affix_source="explicit", core_prior=None,
-            core_prior_meta=None):
+            core_prior_meta=None, anti_tank_mode=False):
     """把一次求解的产物整理成**旧版报告字段兼容**的结构化报告（前端/异步任务不用改）。
 
     `affix_source`：我方阵型加成的来源（`explicit` / `defender_same_as_attacker`），
@@ -935,7 +1446,8 @@ def _report(context, primary, specs, config, run, scorer, model, features, count
         "solver": {"backend": SOLVER_BACKEND, "algorithm": config.algorithm,
                    "preset": config.preset, "zero_template": bool(config.zero_template),
                    "must_include_species": list(
-                       getattr(model.constraints, "must_include_species", ()) or ())},
+                       getattr(model.constraints, "must_include_species", ()) or ()),
+                   "anti_tank_mode": bool(anti_tank_mode)},
     }
     report = {
         "ok": bool(ranked),
@@ -985,6 +1497,10 @@ def _report(context, primary, specs, config, run, scorer, model, features, count
                    "crossover": dict(run.evaluation.get("crossover") or ()),
                    "mutation": dict(run.evaluation.get("mutation") or ()),
                    "repair": dict(run.evaluation.get("repair") or ()),
+                   # anti-draw（2026-12-08）：高平局调度的实际生效情况（权重 / 冷启动占比 /
+                   # 代间抬升次数），验收与 A/B 对照直接读这一段。
+                   "draw_schedule": dict(run.search_stats.get("draw_schedule")
+                                          or run.evaluation.get("draw_schedule") or ()),
                    "zero_template": bool(config.zero_template)},
         "export": [item.get("formation_code") for item in recommendations
                    if item.get("formation_code")],
@@ -1076,7 +1592,8 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
                progress=None, log=None, cache_dir=None, program_dir=None,
                roster_path=None, offline=None, use_context_cache=True,
                context_cache_override=None, template_max=None, max_candidates=None,
-               solver_options=None, modes=None, benchmark_dir=None):
+               solver_options=None, modes=None, benchmark_dir=None,
+               experience_dir=None):
     """环境守阵池通用强阵求解：返回结构化报告 dict（含单套最佳与互补阵容包）。
 
     两种后端：
@@ -1212,11 +1729,14 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
     core_prior, core_prior_meta = ({}, {"reason": "zero_template"}) \
         if cfg["zero_template"] else core_prior_weights(
             src, roster, benchmark_dir=benchmark_dir,
-            capture_dir=capture_dir or context.get("capture_dir"), mapping=mapping)
+            capture_dir=capture_dir or context.get("capture_dir"), mapping=mapping,
+            experience_dir=experience_dir, mode=mode, program_dir=program_dir)
     timings["core_prior"] = time.perf_counter() - phase
     # ---- 约束模型（我方候选池）----
     phase = time.perf_counter()
     scene_name = specs[0].scene_name
+    # 反肉盾机制判据（只影响破盾/驱散软偏置，不限制职业数量）
+    anti_tank_mode = _pool_anti_tank(anchor, context, mode)
     constraints = SolverConstraints(
         mode=mode, scene_name=scene_name, bans=effective_bans,
         must_include_species=tuple(must_include_species or ()), min_mains=None,
@@ -1225,7 +1745,8 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
         # （权重加权均值），让 --speed-margin-min 在池模式下也真正生效。
         enemy_speed=_anchor_enemy_speed(anchor, context, mode, speed_margin_min),
         speed_margin_min=(float(speed_margin_min) if speed_margin_min is not None else 0.0),
-        soft_counter_tags=(), affix=int(affix or 0))
+        soft_counter_tags=(), affix=int(affix or 0),
+        anti_tank_mode=anti_tank_mode)
     model = ConstraintModel(src, roster, constraints)
     timings["constraints"] = time.perf_counter() - phase
     # ---- 热启动基因组（模板 / 守阵迁移）----
@@ -1370,7 +1891,8 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
     return _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mode,
                         effective_bans, affix, warm_stats, warnings, timings, top,
                         started, backend, affix_source=affix_source,
-                        core_prior=core_prior, core_prior_meta=core_prior_meta)
+                        core_prior=core_prior, core_prior_meta=core_prior_meta,
+                        anti_tank_mode=anti_tank_mode)
 
 
 
@@ -1658,7 +2180,8 @@ def _fine_and_portfolio(scorer, objective, cfg, specs, rows, progress):
 
 def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mode, bans,
                  affix, warm_stats, warnings, timings, top, started, backend,
-                 affix_source="explicit", core_prior=None, core_prior_meta=None):
+                 affix_source="explicit", core_prior=None, core_prior_meta=None,
+                 anti_tank_mode=False):
     """把一次环境池求解的产物整理成结构化报告（字段见设计规格 §4.3 场景 B）。
 
     `affix_source` 记录 `affix` 是怎么来的：显式给定是 `explicit`，未指定时按守阵同款
@@ -1718,7 +2241,8 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
         "solver": {"backend": ("map_elites" if backend == "map_elites" else backend),
                    "preset": cfg["preset"], "zero_template": bool(cfg["zero_template"]),
                    "must_include_species": list(
-                       getattr(model.constraints, "must_include_species", ()) or ())},
+                       getattr(model.constraints, "must_include_species", ()) or ()),
+                   "anti_tank_mode": bool(anti_tank_mode)},
     }
     by_mode = {}
     for spec in specs:
@@ -1858,6 +2382,12 @@ def _pool_row(item, specs, model=None):
         "avg_rounds": (score.avg_rounds if score is not None else None),
         "robustness": float((score.robustness if score is not None else 0.0) or 0.0),
         "first_side_rate": (score.first_side_rate if score is not None else None),
+        # anti-draw（2026-12-08）：平局率与破阵进度（环境池报告里同样是直接可读字段）
+        "max_round_rate": float((score.max_round_rate if score is not None else 0.0) or 0.0),
+        "progress_score": (score.progress_score if score is not None else None),
+        "shaping_bonus": float((score.shaping_bonus if score is not None else 0.0) or 0.0),
+        "draw_rate": float(metrics.get("draw_rate") or 0.0),
+        "weighted_progress": metrics.get("weighted_progress"),
         "matchups": _matchup_rows_full(metrics.get("wins_per_defender") or ()),
         # 本行**自己的**编队容量：优先取约束模型（求解时按桶建的），取不到退回数格子。
         "main_limit": _main_limit_of(model, genome),

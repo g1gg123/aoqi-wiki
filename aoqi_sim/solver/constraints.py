@@ -59,6 +59,52 @@ COUNTER_MAP = {
 COUNTER_TAGS = ("dispel", "immunity", "anti_stealth", "shield_break",
                 "anti_heal", "burst", "soul_drain", "flex_meta")
 
+# ---------------------------------------------------------------- 攻阵职能分类（anti-turtle）
+#
+#: 2026-12-08：攻阵求解的「职能配比」分类。**一律按官方 `JobTypeConfigXML` 的职业编号判**
+#: （图鉴 `job` 字段是 `-` 分隔的复合职业，如 `38-32` = 魔法神通灵师 + 魔法神攻），
+#: **绝不写死精灵 ID 白名单**——换一份图鉴、出新精灵都自动生效。
+#:
+#: 分组口径（编号来自官方表，见 `aoqi_sim/jobs.py` 文件头）：
+#: - `tank`：基础职业 神盾（24/34）或 肉盾（6）——纯防御位，攻阵里是「龟缩」风险源；
+#: - `attacker`：基础职业 神攻（22/32）或 神速（21/31）——输出/节奏位，破盾与点杀主力；
+#: - `support`：治疗（4）、赋能师（17/18）与 神平衡（23/33）——增益/续航/半肉，中性；
+#: - `other`：其余（超级英雄/通灵师/召唤师等）或职业字段缺失。
+ROLE_ATTACKER = "attacker"
+ROLE_TANK = "tank"
+ROLE_SUPPORT = "support"
+ROLE_OTHER = "other"
+
+#: 职业编号集合（官方 `JobTypeConfigXML`，物/魔两版）
+_ATTACKER_CODES = frozenset((21, 31, 22, 32))     # 神速 / 神攻
+_TANK_CODES = frozenset((24, 34, 6))              # 神盾 / 肉盾
+_SUPPORT_CODES = frozenset((4, 17, 18, 23, 33))   # 治疗 / 赋能师 / 神平衡
+
+
+def role_class_of(job):
+    """图鉴 `job` 字段 -> `attacker` / `tank` / `support` / `other`（纯职业判定）。
+
+    优先级刻意是 **tank > attacker > support**：
+
+    - 复合职业里只要**含**神盾/肉盾成分就归 tank（`24-22` 这种半肉半攻的按肉盾处理，
+      因为攻阵最怕的就是把它当输出用却打不动人）；
+    - 其次含神攻/神速就归 attacker；
+    - 再次含 治疗/赋能/平衡 归 support；
+    - 都没有（超级英雄、通灵师、召唤师单独成职业、或职业字段缺失）归 other。
+
+    这个判定**不看技能文本、不看战力、不看 ID**，因此在任何一份图鉴上都可复现。
+    """
+    from aoqi_sim import jobs as jobs_mod
+
+    codes = set(jobs_mod.job_codes(job))
+    if codes & _TANK_CODES:
+        return ROLE_TANK
+    if codes & _ATTACKER_CODES:
+        return ROLE_ATTACKER
+    if codes & _SUPPORT_CODES:
+        return ROLE_SUPPORT
+    return ROLE_OTHER
+
 
 class ConstraintError(ValueError):
     """约束建不出来（中文原因）。"""
@@ -88,6 +134,32 @@ class Candidate:
     counter_tags: Tuple[int, ...] = ()         # 它具备的对策标签下标（见 COUNTER_TAGS）
     element_skill: Optional[int] = None        # 元素技/赋能技技能号（无则 None）
     self_element_skill: Optional[int] = None   # 幻元技技能号（无则 None）
+    #: 攻阵职能分类（anti-turtle，2026-12-08）：只按官方职业编号判，不看 ID 白名单。
+    #: `role_class` ∈ {attacker, tank, support, other}；布尔标记是它的便捷视图。
+    role_class: str = ROLE_OTHER
+    #: 有没有**破盾**手段（`shield_break` 对策标签）：去盾转矛算子的第一优先级目标特征。
+    has_shield_break: bool = False
+    #: 有没有**驱散**手段（`dispel` 对策标签）：打掉敌方增益，也是高价值输出位。
+    has_dispel: bool = False
+
+    @property
+    def is_attacker(self) -> bool:
+        """是不是输出位（神攻/神速，按官方职业编号判）。"""
+        return self.role_class == ROLE_ATTACKER
+
+    @property
+    def is_tank(self) -> bool:
+        """是不是纯防御位（神盾/肉盾，按官方职业编号判）。"""
+        return self.role_class == ROLE_TANK
+
+    @property
+    def is_pure_tank(self) -> bool:
+        """「纯盾」= 肉盾职 **且** 没有破盾/驱散等输出手段。
+
+        去盾转矛算子只替换这一类：带 `shield_break` / `dispel` 的肉盾本来就能打，
+        换掉它反而丢掉破盾手段。
+        """
+        return bool(self.is_tank and not self.has_shield_break and not self.has_dispel)
 
 
 def _name_of(src: Dict[str, Any], race: int) -> str:
@@ -166,6 +238,10 @@ class SolverConstraints:
     #: **适度**加权——只是偏置，不是硬约束，随机性仍然保留（保证多样性）。
     #: `--zero-template` 时 runner 传空 dict（纯从背包搜，语义不变）。
     core_prior: Any = None
+
+    #: 遇到多盾/高续航守阵时开启：只给破盾/驱散等**机制对策**加软偏置，
+    #: **不做职业数量配比约束**（部分通灵师依赖特定职业数量触发通灵，硬限职业会误杀合法通灵体系）。
+    anti_tank_mode: bool = False
 
     def resolved_mode(self) -> Optional[str]:
         """显式 mode 优先，其次由 scene_name 反推，最后 None（不做模式限制）。"""
@@ -458,6 +534,8 @@ class ConstraintModel(object):
                 if psychic:
                     break
             element, self_element = self._transform_of(base)
+            tags = self._counter_tags_of(base)
+            role = role_class_of(job)
             pool.append(Candidate(
                 index=len(pool), base_race_id=int(base),
                 name=_name_of(self.src, base), power=_power_of(best),
@@ -466,8 +544,11 @@ class ConstraintModel(object):
                 is_whiteboard=(int(base) == WHITEBOARD_RACE),
                 hero_skills=((hero,) if (hero_ok and hero and hero not in banned_heroes) else ()),
                 psychic_skills=((psychic,) if (psychic and psychic not in banned_psychics) else ()),
-                counter_tags=self._counter_tags_of(base),
                 element_skill=element, self_element_skill=self_element,
+                counter_tags=tags,
+                role_class=role,
+                has_shield_break=(COUNTER_TAGS.index("shield_break") in tags),
+                has_dispel=(COUNTER_TAGS.index("dispel") in tags),
             ))
         self.pool = pool
         self.by_base = dict((item.base_race_id, item) for item in pool)
@@ -788,6 +869,10 @@ class ConstraintModel(object):
                        for tag in self.constraints.required_counter_tags if tag in COUNTER_TAGS)
         boost = set(COUNTER_TAGS.index(tag)
                     for tag in self.constraints.soft_counter_tags if tag in COUNTER_TAGS)
+        anti_tank = bool(getattr(self.constraints, "anti_tank_mode", False))
+        # anti_tank_mode 只按**机制对策（破盾/驱散）**加软偏置，不按职业加减分：
+        # 部分通灵师依赖特定职业数量触发通灵，不能按职业压低肉盾/平衡/辅助位。
+        counter_bonus = max(1, strength // 2) if anti_tank else 0
         objective: Dict[int, int] = {}
         for item in self.pool:
             weight = rng.randint(-strength, strength)
@@ -797,6 +882,8 @@ class ConstraintModel(object):
                 weight += max(1, strength // 2)
             if prior:
                 weight += int(round(strength * prior.get(int(item.base_race_id), 0.0)))
+            if anti_tank and (item.has_shield_break or item.has_dispel):
+                weight += counter_bonus
             objective[item.index] = int(weight)
         return objective
 
@@ -990,12 +1077,16 @@ class ConstraintModel(object):
         boost = set(COUNTER_TAGS.index(tag)
                     for tag in self.constraints.soft_counter_tags if tag in COUNTER_TAGS)
         prior = self._core_prior_map()
+        anti_tank = bool(getattr(self.constraints, "anti_tank_mode", False))
 
         def key(item: "Candidate") -> Tuple[int, float, int]:
             bonus = sum(1 for position in item.counter_tags if position in boost)
             score = item.power / 1e6 + noise.get(item.index, 0.0) * (0.5 + attempt)
             if prior:
                 score += 0.15 * prior.get(int(item.base_race_id), 0.0)
+            if anti_tank and (item.has_shield_break or item.has_dispel):
+                # 只按破盾/驱散机制加分，不按职业减分（保护依赖职业数量的通灵体系）
+                score += 0.20
             return (-bonus, -score, item.base_race_id)
 
         return key

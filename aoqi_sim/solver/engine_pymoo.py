@@ -35,7 +35,8 @@ from .genome import LineupGenome
 from .objectives import DefenderSpec, SingleDefenderObjective
 from .operators import (LineupCrossover, LineupDuplicateElimination, LineupMutation,
                         LineupRepair, LineupSampling, genome_array, genomes_of,
-                        DEFAULT_OPERATOR_WEIGHTS, DEFAULT_WARM_RATIO)
+                        DEFAULT_OPERATOR_WEIGHTS, DEFAULT_WARM_RATIO,
+                        DESHIELD_HIGH_DRAW_WEIGHT, DESHIELD_WEIGHT)
 from .scorer import EvalBudget, ScoreResult
 
 _LOG = logging.getLogger(__name__)
@@ -67,6 +68,26 @@ EVOLVE_MIN_BUDGET_RATIO = 0.45
 #: 整整一代进化；1 颗种子足够把「必输的模板」与「能赢的骨架」分开，省下的预算给
 #: 进化与精评。standard / deep 档预算充足，仍保留 2 颗种子防运气过拟合。
 WARM_SCREEN_SEED1_MAX_CALLS = 600
+
+
+#: **高平局自适应调度**（anti-draw，2026-12-08）的阈值。
+#:
+#: 背景：主流守阵普遍偏肉/高盾，热启动池里的守阵迁移骨架大量打满 20 回合平局
+#: （攻方判负）。此时「热启动一个都赢不了 + 高平局」说明旧模板对当前守阵整体失效，
+#: 继续把预算灌给它们只会拖垮搜索；同时进化本身也容易陷进「盾打盾」的同一个盆地。
+#:
+#: 两个触发条件（都按**实测**统计，不猜）：
+#:
+#: 1. 热启动粗筛：winning_warm == 0 **且** draw_rate >= WARM_DRAW_ALERT_RATE(0.4)
+#:    -> 压低 effective_warm_ratio 到 <= WARM_RATIO_HIGH_DRAW(0.25)，并抬升
+#:    deshield_to_attack 的算子权重；
+#: 2. 进化代间：代内 avg_max_round_rate >= GEN_DRAW_ALERT_RATE(0.35) **且** 该代
+#:    没有任何高胜解 -> 把 deshield_to_attack 权重按代际梯次抬到
+#:    DESHIELD_HIGH_DRAW_WEIGHT，让搜索主动去破僵。
+WARM_DRAW_ALERT_RATE = 0.40
+WARM_RATIO_HIGH_DRAW = 0.25
+GEN_DRAW_ALERT_RATE = 0.35
+GEN_DRAW_ALERT_MAX_WIN_RATE = 0.35
 
 #: 精评/定序要预留的预算占比（P1-6）：`max_sim_calls` 里给 fine + refine 留出这部分。
 #:
@@ -303,13 +324,21 @@ class LineupProblem(Problem):
     这是「单次批量提交」的实现位置，改成逐条循环就会白烧 90% 的并行度。
     """
 
-    def __init__(self, objective, n_obj=2, recorder=None):
+    def __init__(self, objective, n_obj=2, recorder=None, mutation=None):
         super().__init__(n_var=1, n_obj=int(n_obj), n_ieq_constr=0, elementwise=False)
         self.objective = objective
         self.recorder = recorder
         self.batches = 0
         self.batch_sizes = []
         self.results = []
+        #: 变异算子（anti-draw，2026-12-08）：代间检测到「大面积僵局」时抬升去盾转矛权重。
+        #: 传 None 时完全不做自适应（单测桩/自定义路径零行为变化）。
+        self.mutation = mutation
+        #: 代间自适应记账（报告里 `search.draw_boosts` 直接读）
+        self.draw_boosts = 0
+        self.draw_boosts_history = []
+        self.last_draw_rate = None
+        self.last_best_win_rate = None
 
     def _evaluate(self, X, out, *args, **kwargs):
         """整代批量求值：`X` 形状 `(n, 1)`，`out["F"]` 形状 `(n, n_obj)`。"""
@@ -323,7 +352,46 @@ class LineupProblem(Problem):
             for result in results:
                 self.recorder.note(result, stage="search")
         self.results.extend(results)
+        self._note_generation(results)
         out["F"] = np.array(matrix, dtype=float)
+
+    def _note_generation(self, results):
+        """代间自适应（anti-draw，2026-12-08）：检测「大面积僵局」并抬升去盾转矛权重。
+
+        触发口径（与规格一致，只读**已有**的 ScoreResult，零额外仿真）：
+
+        - 本代有效候选的 `max_round_rate` 均值 >= GEN_DRAW_ALERT_RATE（0.35）；
+        - **且**本代没有任何「高胜解」（最高 win_rate < GEN_DRAW_ALERT_MAX_WIN_RATE = 0.35）。
+
+        两条同时成立 = 整代都陷在盾打盾的同一个盆地里，此时把 deshield_to_attack 的抽样
+        权重抬到 DESHIELD_HIGH_DRAW_WEIGHT，让下一代主动往「去盾转矛」的方向跳。
+        抬到位后不重复改动（幂等：报告里的权重就是最终生效值）。
+        """
+        valid = [item for item in (results or ()) if item is not None and item.is_valid()]
+        if not valid:
+            return
+        draws = [float(item.max_round_rate or 0.0) for item in valid
+                 if isinstance(getattr(item, "max_round_rate", None), (int, float))]
+        if not draws:
+            return
+        rate = sum(draws) / float(len(draws))
+        best = max(float(item.win_rate or 0.0) for item in valid)
+        self.last_draw_rate = round(float(rate), 9)
+        self.last_best_win_rate = round(float(best), 9)
+        if rate < GEN_DRAW_ALERT_RATE or best >= GEN_DRAW_ALERT_MAX_WIN_RATE:
+            return
+        mutation = self.mutation
+        if mutation is None:
+            return
+        current = float(mutation.operator_weights.get("deshield_to_attack", 0.0) or 0.0)
+        target = float(DESHIELD_HIGH_DRAW_WEIGHT)
+        if current >= target:
+            return
+        mutation.operator_weights["deshield_to_attack"] = target
+        self.draw_boosts += 1
+        self.draw_boosts_history.append(
+            {"batch": int(self.batches), "draw_rate": round(float(rate), 6),
+             "best_win_rate": round(float(best), 6), "weight": float(target)})
 
 
 # ---------------------------------------------------------------- 求解结果
@@ -535,9 +603,14 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
     #   此时还按 0.85 灌旧模板，等于让一半以上席位去评估「已知必输」的阵。
     effective_warm_ratio = float(config.warm_ratio)
     winning_warm = int(warm_screen.get("winning") or 0)
+    warm_draw_rate = float(warm_screen.get("draw_rate") or 0.0)
     if warm_screen.get("enabled") and warm_screen.get("evaluated"):
         if winning_warm <= 0:
             effective_warm_ratio = min(effective_warm_ratio, COLD_RATIO_NO_WINNER)
+            # anti-draw（2026-12-08）：0 胜且高平局 = 旧模板整体陷在「盾打盾」里，
+            # 进一步压到 WARM_RATIO_HIGH_DRAW（<= 0.25），把席位让给 CP-SAT 冷启动。
+            if warm_draw_rate >= WARM_DRAW_ALERT_RATE:
+                effective_warm_ratio = min(effective_warm_ratio, WARM_RATIO_HIGH_DRAW)
         else:
             share = min(1.0, float(winning_warm) / max(1.0, float(config.pop_size) * 0.5))
             effective_warm_ratio = min(0.85, max(effective_warm_ratio,
@@ -549,6 +622,16 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
         progress("热启动粗筛：%d 套按 rank_score 排序（评估 %d 套，最好胜率 %.0f%%）"
                  % (warm_screen.get("candidates") or 0, warm_screen.get("evaluated") or 0,
                     100.0 * float(warm_screen.get("best_win_rate") or 0.0)))
+    # ---- 高平局自适应：算子权重（anti-draw，2026-12-08）----
+    # 触发条件两条任一即可：
+    #   1. 热启动粗筛 0 胜 + 高平局（旧模板整体陷在盾打盾里）；
+    #   2. 求解参数里显式开了 anti_tank_mode（遇多盾/高续航守阵）。
+    # 抬升的只是 deshield_to_attack 的**抽样权重**，不动任何硬约束。
+    operator_weights = _adaptive_operator_weights(
+        dict(config.operator_weights or ()),
+        high_draw=bool(warm_screen.get("high_draw")),
+        anti_tank=bool(getattr(getattr(model, "constraints", None),
+                              "anti_tank_mode", False)))
     sampling = LineupSampling(model, warm_genomes=warm_genomes,
                               zero_template=config.zero_template,
                               warm_ratio=effective_warm_ratio, seed=config.rng_seed, log=log,
@@ -556,12 +639,13 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
     crossover = LineupCrossover(model, search_context=search_context,
                                 seed=config.rng_seed, log=log)
     mutation = LineupMutation(model, search_context=search_context,
-                              operator_weights=config.operator_weights,
+                              operator_weights=operator_weights,
                               seed=config.rng_seed, log=log)
     repair = LineupRepair(model, seed=config.rng_seed, log=log, roster=roster, src=src)
     duplicate = LineupDuplicateElimination()
 
-    problem = LineupProblem(objective, n_obj=(1 if single else 2), recorder=recorder)
+    problem = LineupProblem(objective, n_obj=(1 if single else 2), recorder=recorder,
+                            mutation=mutation)
     if single:
         algorithm = GA(pop_size=config.pop_size, sampling=sampling, crossover=crossover,
                        mutation=mutation, repair=repair, eliminate_duplicates=duplicate,
@@ -692,6 +776,18 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
     evaluation["mutation"] = dict(mutation.stats)
     evaluation["problem"] = {"batches": problem.batches,
                              "batch_sizes": list(problem.batch_sizes)}
+    # anti-draw（2026-12-08）：把「高平局自适应到底有没有真的触发」写进报告，
+    # 验收与 A/B 对照直接读这三个字段，不用反推。
+    evaluation["draw_schedule"] = {
+        "warm_draw_rate": round(float(warm_screen.get("draw_rate") or 0.0), 9),
+        "warm_high_draw": bool(warm_screen.get("high_draw")),
+        "effective_warm_ratio": round(float(effective_warm_ratio), 9),
+        "operator_weights": dict(operator_weights or ()),
+        "gen_draw_boosts": int(problem.draw_boosts),
+        "gen_draw_boost_history": list(problem.draw_boosts_history),
+        "last_draw_rate": problem.last_draw_rate,
+        "last_best_win_rate": problem.last_best_win_rate,
+    }
     evaluation["recorder"] = recorder.summary()
     run.evaluation = evaluation
     run.search_stats["coarse_seeds"] = list(coarse_seeds)
@@ -701,6 +797,8 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
     run.search_stats["zero_template"] = bool(config.zero_template)
     run.search_stats["warm_ratio"] = float(config.warm_ratio)
     run.search_stats["max_sim_calls"] = config.max_sim_calls
+    # anti-draw（2026-12-08）：高平局调度结果（`search.draw_schedule` 直接读）
+    run.search_stats["draw_schedule"] = dict(evaluation.get("draw_schedule") or {})
     return run
 
 
@@ -715,6 +813,31 @@ def _warm_screen_seeds(config):
     if isinstance(total, int) and 0 < total <= WARM_SCREEN_SEED1_MAX_CALLS:
         return 1
     return seeds
+
+
+def _adaptive_operator_weights(weights, high_draw=False, anti_tank=False):
+    """高平局 / 多盾守阵时抬升 deshield_to_attack 的算子权重（anti-draw，2026-12-08）。
+
+    只改**抽样权重**；不动任何硬约束，也不重排其它算子的相对比例：
+
+    - high_draw=True（热启动 0 胜 + 平均打满回合率 >= 0.4）：直接抬到
+      DESHIELD_HIGH_DRAW_WEIGHT（0.32）；
+    - anti_tank=True（守阵多盾/高续航，由 runner 判定）：至少抬到 0.22，
+      但不超过 0.32——即使守阵本身不肉，遇到高平局也还有上一条兜底；
+    - 两条都不满足时**原样返回**（行为逐位不变）。
+
+    返回新 dict（不改入参），调用方把它交给 LineupMutation(operator_weights=...)。
+    """
+    out = dict(weights or ())
+    current = float(out.get("deshield_to_attack", 0.0) or 0.0)
+    target = current
+    if anti_tank:
+        target = max(target, min(0.22, DESHIELD_HIGH_DRAW_WEIGHT))
+    if high_draw:
+        target = max(target, DESHIELD_HIGH_DRAW_WEIGHT)
+    if target > current:
+        out["deshield_to_attack"] = float(target)
+    return out
 
 
 def _warm_screen_budget(search_limit, config):
@@ -823,8 +946,19 @@ def _screen_warm_start(target, objective, warm_genomes, config, recorder, progre
         stats["best_win_rate"] = max(float(item.win_rate or 0.0) for item in valid)
     # 粗筛里**真有胜场**的候选数：自适应热启动占比靠它判断「旧模板还有没有用」
     stats["winning"] = sum(1 for item in valid if float(item.win_rate or 0.0) > 0.0)
+    # 高平局诊断（anti-draw，2026-12-08）：粗筛阶段的平均打满回合率。
+    # 全部来自 ScoreResult.max_round_rate（aggregate_runs 已算好），零额外仿真。
+    draw_rates = [float(item.max_round_rate or 0.0) for item in valid
+                  if isinstance(getattr(item, "max_round_rate", None), (int, float))]
+    stats["draw_rate"] = (sum(draw_rates) / len(draw_rates)) if draw_rates else 0.0
+    stats["high_draw"] = bool(stats["winning"] <= 0
+                              and stats["draw_rate"] >= WARM_DRAW_ALERT_RATE)
     progress("热启动粗筛：评估 %d/%d 套（预算 %d 场），已按 rank_score 定序"
              % (len(candidates), len(warm_genomes), budget_calls))
+    if stats["high_draw"]:
+        progress("热启动粗筛：0 套能赢且平均打满回合率 %.0f%%（高平局），"
+                 "触发进攻冷启动切换（热启动占比压到 %.2f，抬升去盾转矛）"
+                 % (100.0 * stats["draw_rate"], WARM_RATIO_HIGH_DRAW))
     return ordered, stats
 
 
