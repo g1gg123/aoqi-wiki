@@ -546,6 +546,16 @@ REDLINE_SIM = "模拟参考，不承诺真实胜率"
 REDLINE_PROGRESSION = "星灵/星神/养成方案不随阵型代码自动同步"
 REDLINES = (REDLINE_SIM, REDLINE_PROGRESSION)
 
+#: 推荐/扫榜结果里的**强制声明**（JSON 字段 disclaimers 与 CLI 文本都必须原样出现）。
+#:
+#: 与上面的 REDLINES 是同一套口径的两种措辞：REDLINES 用在 API 元数据与前端横幅，
+#: DISCLAIMERS 用在求解报告（单守阵推荐 / 扫榜结果）里。原先这两个常量放在旧版
+#: aoqi_sim/recommend.py，旧版局部搜索删除后迁到这里作为**唯一来源**——
+#: 新求解器（aoqi_sim.solver.runner）、异步任务与命令行全部从这里取，绝不各写一份。
+DISCLAIMER_SIM = "模拟参考（Wilson 95% 置信区间 + 相对排序），不承诺真实胜率"
+DISCLAIMER_PROGRESSION = "星灵/星神/养成方案不随阵型代码自动同步"
+DISCLAIMERS = (DISCLAIMER_SIM, DISCLAIMER_PROGRESSION)
+
 #: 展示口径说明（前端横幅第二行）
 WILSON_REFERENCE_NOTE = "Wilson 95% 胜率区间 + 相对排序（参考口径，不是真实胜率承诺）"
 WILSON_REFERENCE_ONLY = True

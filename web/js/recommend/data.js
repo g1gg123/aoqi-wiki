@@ -436,20 +436,23 @@ export function decodeHandoff(text) {
 
 // ---------------------------------------------------------------- 求解器（M4）
 
-//: 单守阵破阵可用后端（与 aoqi_sim/recommend_jobs.py 的 RECOMMEND_SOLVERS 同口径）
+//: 单守阵破阵可用后端（与 aoqi_sim/recommend_jobs.py 的 RECOMMEND_SOLVERS 同口径）。
+//: 旧版局部搜索（模板 + 局部搜索）已从前端移除，这里只列新求解器。
 export const RECOMMEND_SOLVERS = [
-  { key: "legacy", label: "旧版启发式（模板 + 局部搜索）", needs: [] },
   { key: "pymoo", label: "pymoo NSGA-II（多目标帕累托）", needs: ["pymoo", "ortools"] },
   { key: "pymoo_ga", label: "pymoo GA（单目标进化）", needs: ["pymoo", "ortools"] },
 ];
 
 //: 环境池可用后端（与 SWEEP_SOLVERS 同口径）
 export const SWEEP_SOLVERS = [
-  { key: "legacy", label: "旧版模板扫榜", needs: [] },
   { key: "map_elites", label: "pyribs MAP-Elites（质量多样性 + 互补阵容包）",
     needs: ["ribs", "ortools"] },
   { key: "pymoo", label: "pymoo 进化（环境池）", needs: ["pymoo", "ortools"] },
 ];
+
+//: 默认求解器：pymoo（新求解器取代旧版局部搜索）。默认值不写进请求体，
+//: 由后端同口径默认兜底（与「默认值不加键」的既有习惯一致）。
+export const DEFAULT_SOLVER = "pymoo";
 
 //: 缺依赖时选项文案里的后缀（与后端 solver_hint 的提示一致）
 export const SOLVER_NEEDS_HINT = "（需 .venv-solver）";
@@ -466,9 +469,10 @@ export function solverState(payload) {
   return {
     available,
     report: source,
-    // legacy 永远可用；能力列表里没提到的后端按「可用」处理（老服务端没有这个字段时不误报不可用）
-    isAvailable: (key) => (key === "legacy" ? true
-      : (available[key] === undefined ? true : available[key] === true)),
+    // 能力表非空时，表里没提到的后端按**不可用**处理；能力表为空（老服务端没有 solvers
+    // 字段、或接口本身不可用）时一律按「可用」宽容处理，不误报不可用。
+    isAvailable: (key) => (Object.keys(available).length
+      ? available[String(key)] === true : true),
     hint: String(source.hint || ""),
   };
 }
@@ -484,9 +488,9 @@ export function solverOptions(tab, payload) {
   }));
 }
 
-/** 默认求解器：能力列表里有可用的新后端时不擅自切换（默认仍 legacy），只是给页面读默认值。 */
+/** 默认求解器：pymoo（旧版局部搜索已移除；页面初始选中与兜底都用它）。 */
 export function defaultSolver() {
-  return "legacy";
+  return DEFAULT_SOLVER;
 }
 
 /** 必带精灵输入 → {ids, invalid}（复用 parseIds：逗号/空格/换行/分号都认）。 */
@@ -506,19 +510,20 @@ export function speedMarginValue(value) {
 
 /**
  * M4 新字段的公共填充：只在**真的启用**时写进请求体。
- * 默认值（solver=legacy / 无必带 / 无速度余量 / 不勾开关）时一个键都不加，
- * 保证老请求体逐字节不变（既有 data.selftest.mjs 断言锁住了这一点）。
+ * 默认值（solver=pymoo / 无必带 / 无速度余量 / 不勾开关）时一个键都不加，
+ * 保证默认请求体保持最小形状（既有 data.selftest.mjs 断言锁住了这一点）。
  */
 function fillSolverFields(body, source, kind) {
   const solver = String(source.solver || "").trim();
-  if (solver && solver !== "legacy") body.solver = solver;
+  // 默认求解器 pymoo 不写键（后端同口径默认）；显式选了别的后端才发 solver
+  if (solver && solver !== DEFAULT_SOLVER) body.solver = solver;
   const must = mustIncludeIds(source.mustInclude);
   if (must.ids.length) body.must_include_species = must.ids;
   const margin = speedMarginValue(source.speedMargin);
   if (margin !== null) body.speed_margin_min = margin;
   if (source.zeroTemplate === true) body.zero_template = true;
-  // M4-4②：只有**明确给了布尔值**才写键。页面在「legacy + 用户没手动点过开关」时传
-  // undefined，于是默认状态的请求体与旧版逐字节一致（不多发 collect_experience: false）。
+  // M4-4②：只有**明确给了布尔值**才写键。页面在「用户没手动点过经验池开关」时传
+  // undefined，于是默认状态的请求体不多发 collect_experience（默认值按求解器口径由后端决定）。
   if (typeof source.collectExperience === "boolean") {
     body.collect_experience = source.collectExperience;
   }
@@ -693,4 +698,3 @@ export function queryParams(search) {
   return { mode: normalizeMode(params.get("mode"), null),
     bi: Number.isInteger(bi) && bi > 0 ? bi : null };
 }
-

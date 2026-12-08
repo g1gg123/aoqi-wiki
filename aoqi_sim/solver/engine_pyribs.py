@@ -588,20 +588,34 @@ class QualityArchive(object):
             by_cell.setdefault(int(item.get("cell") or 0), []).append(item)
         cells = sorted(by_cell)
         picked = []
+        # **高分格优先**（Phase 2B）：格数多于名额时按「该格最高目标值」降序取，
+        # 而不是只按格号。旧实现偏见：格号小的先入选，与质量无关。
         if len(cells) > count:
             cells = sorted(cells, key=lambda cell: (-max(
                 item["objective"] for item in by_cell[cell]), cell))[:count]
         for cell in cells:
             picked.append(by_cell[cell][rng.randrange(len(by_cell[cell]))])
         if len(picked) < count:
-            half = max(1, len(items) // 2)
-            top = items[:half]
-            rest = items[half:] or items
-            want_top = int(round((count - len(picked)) * float(exploit_ratio)))
-            for _ in range(want_top):
-                picked.append(top[rng.randrange(len(top))])
+            # 剩下的名额按**质量加权**抽（不做简单两段切分）：目标值越高的格被抓去当父代
+            # 的概率越大，同时保留尾部格子持续产生后代（否则网格另一半永远填不满）。
+            weights = []
+            for item in items:
+                value = float(item.get("objective") or 0.0)
+                weights.append(max(1e-6, value) ** 2)
+            total = sum(weights)
+            if total <= 0:
+                weights = [1.0] * len(items)
+                total = float(len(items))
             while len(picked) < count:
-                picked.append(rest[rng.randrange(len(rest))])
+                target_value = rng.random() * total
+                cursor = 0.0
+                chosen = items[-1]
+                for index, item in enumerate(items):
+                    cursor += weights[index]
+                    if cursor >= target_value:
+                        chosen = item
+                        break
+                picked.append(chosen)
         rng.shuffle(picked)
         return picked[:count]
 
@@ -747,8 +761,14 @@ def shared_worker_eval(job):
         state["stats"]["defender_builds"] += 1
         state["stats"]["defenders"] = len(state["caches"])
     started = time.perf_counter()
+    # D3（2026-12-07）：攻方档位必须取**攻方自己**的配置 —— 显式 job.affix > 攻方阵型代码顶层 a
+    # > 0，绝不能像旧实现那样回落成守阵的 `cache.affix`（那会把守方 addpi 偷给攻方）。
+    # 求解器顶层（runner/recommend）已经把「未指定 = 按守阵同款」显式化成一个整数再下发，
+    # 所以这条共享 worker 路径只需要正确解析显式值 / 代码值。
+    from ..lineup import resolve_left_affix
+
     affix = job.get("affix")
-    effective = cache.affix if affix is None else int(affix)
+    effective, _affix_source = resolve_left_affix(explicit=affix, code=job.get("code"))
     input_key = (job.get("code"), effective, str(key))
     inp = _lru_get(state["inputs"], input_key) if isinstance(state["inputs"], OrderedDict) \
         else state["inputs"].get(input_key)
@@ -1080,6 +1100,30 @@ def solve(objective, model, config, defenders, anchor, warm_genomes=(),
     progress("加载资源：锚点守阵 %d 条（全量池 %d 条）…" % (len(anchor), len(defenders)))
     initial, inject_stats = _initial_genomes(config, model, warm_genomes, operators, rng,
                                              log=log)
+    # **初始快速筛选（Phase 2B）**：热启动候选可能远超 `batch_size`/`anchor_size`
+    # （环境池里有 60~120 套），全量对 18 条锚点跑 `coarse_seeds` 会一口吃光预算。
+    # 这里先用 **1 颗种子** 把初始池筛一遍，只让最有希望的一批进网格——省下的预算
+    # 全部留给进化与精评。
+    # **初始注入按来源优先级截断**（Phase 2B，map_elites 的核心提速点）：
+    #
+    # 环境池的热启动池常有 60~120 套（战报胜阵 + 本人模板 + 守阵迁移），而 `fast` 档
+    # 900 场预算里，仅「初始池 × 锚点（12~20 条）× coarse_seeds(2~3)」就要 1440~7200 场，
+    # 一开始就把预算吃光，进化与精评只剩零头——这就是今日 map_elites 全胜率仅 19% 的
+    # 直接原因。
+    #
+    # 口径（**绝不再多付一轮仿真**）：列表本身已按「来源优先级」排好（战报胜阵 > 本人
+    # 模板 > 守阵迁移，见 `warm_start_genomes` 的生成顺序），因此直接保留前 `keep` 套即可；
+    # 其余候选不注册（多样性由迭代进化补齐）。旧版「先跑 1 颗种子全量排序再截断」等于
+    # 额外付 120×18 = 2160 场，反而更贵（实测 2026-12-08：内存涨到 10 GB、单文件测试
+    # 从 4 分钟涨到 10 分钟以上）。
+    keep = max(int(config.batch_size) * 2, int(config.anchor_size) * 2)
+    if inject_stats.get("warm") and len(initial) > keep:
+        inject_stats["prefilter"] = {"enabled": True, "candidates": len(initial),
+                                     "kept": keep, "truncated": len(initial) - keep,
+                                     "reason": "priority_truncate"}
+        initial = initial[:keep]
+        progress("粗筛：初始池按来源优先级保留 %d/%d 套（战报胜阵 > 模板 > 守阵迁移）…"
+                 % (keep, inject_stats["prefilter"]["candidates"]))
     progress("生成候选：热启动 %d 套 + 冷启动 %d 套…"
              % (inject_stats.get("warm") or 0, inject_stats.get("cold") or 0))
     history = []
@@ -1234,6 +1278,10 @@ class _Operators(object):
         self.model = model
         self.roster = roster
         self.src = src
+        self.search_context = search_context
+        # **affix_lock 必须传下去**（Phase 2B）：`runner` 把「显式档位 / 与守阵同款」
+        # 落成整数后锁在 `search_context.affix_lock` 上；`LineupMutation._affix_for` /
+        # `LineupCrossover._affix_of` 会读它，锁不住就等于让进化把档位随机改掉。
         self.mutation = LineupMutation(model, search_context=search_context,
                                        seed=seed, log=log)
         self.crossover = LineupCrossover(model, search_context=search_context,

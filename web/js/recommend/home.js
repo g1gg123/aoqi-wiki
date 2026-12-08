@@ -305,8 +305,10 @@ export async function render(c, query) {
     zeroTemplateRow, collectRow, solverHint);
 
   // 每个 Tab 各自记住自己选的求解器 / 经验池开关（单守阵与扫榜的后端集合不同）
-  const solverChoice = { single: "legacy", sweep: "legacy" };
-  const collectChoice = { single: false, sweep: false };
+  const solverChoice = { single: D.defaultSolver(), sweep: D.defaultSolver() };
+  // 经验池勾选与求解器**互不联动**：默认勾上（新求解器默认自动落盘，与后端同口径），
+  // 用户手动改过开关之后完全尊重用户选择
+  const collectChoice = { single: true, sweep: true };
   const collectTouched = { single: false, sweep: false };
   //: 零模板只对单守阵有意义：切到扫榜时**记住**用户勾选，切回来不能丢
   let zeroTemplate = false;
@@ -324,7 +326,7 @@ export async function render(c, query) {
     const known = options.map((item) => item.key);
     if (!known.includes(solverChoice[tab])) {
       solverChoice[tab] = (options.find((item) => item.available) || options[0] || {}).key
-        || "legacy";
+        || D.defaultSolver();
     }
     solverSelect.value = solverChoice[tab];
     collectToggle.checked = Boolean(collectChoice[tab]);
@@ -339,7 +341,7 @@ export async function render(c, query) {
         + D.SOLVER_NEEDS_HINT + "请用 Python 3.10 的 .venv-solver 启动服务。";
     } else {
       solverHint.textContent = "当前环境：Python " + (python || "?")
-        + "；选新求解器时默认自动写入经验池（可手动关掉）。";
+        + "；求解结果默认自动写入经验池（可手动关掉）。";
     }
   }
 
@@ -350,13 +352,8 @@ export async function render(c, query) {
   solverSelect.addEventListener("change", () => {
     const tab = state.tab === "sweep" ? "sweep" : "single";
     solverChoice[tab] = solverSelect.value;
-    // M4-4②：经验池开关跟随求解器联动（用户手动点过就完全尊重用户选择）：
-    //   切到新求解器 → 自动勾上；切回 legacy → 自动取消（legacy 默认不落盘）。
-    // 这样「legacy → pymoo → legacy」往返之后，checkbox 回到初始状态、请求体也回到旧版形状。
-    if (!collectTouched[tab]) {
-      collectChoice[tab] = solverSelect.value !== "legacy";
-      collectToggle.checked = collectChoice[tab];
-    }
+    // 经验池开关与求解器**不联动**：可选后端都会按后端默认落盘，勾选状态完全由用户决定
+    // （drawSolverOptions 只回显本 Tab 记住的勾选）。
     drawSolverOptions();
   });
   collectToggle.addEventListener("change", () => {
@@ -382,8 +379,8 @@ export async function render(c, query) {
   }
 
   function currentSolver() {
-    return state.tab === "sweep" ? (solverChoice.sweep || "legacy")
-      : (solverChoice.single || "legacy");
+    return state.tab === "sweep" ? (solverChoice.sweep || D.defaultSolver())
+      : (solverChoice.single || D.defaultSolver());
   }
 
   function currentCollect() {
@@ -394,14 +391,13 @@ export async function render(c, query) {
   /**
    * 经验池开关 → 请求体取值（M4-4②）。
    *
-   * 用户没手动改过开关、且当前就是默认的 legacy 时返回 `undefined`：
-   * `data.js` 的 `fillSolverFields` 见到非布尔值就不写键，于是**默认状态的请求体
-   * 与旧版逐字节相同**（不多发 `collect_experience: false`）。切了新求解器或用户
-   * 手动切换过开关时，明确发布尔值。
+   * 用户没手动改过开关时返回 `undefined`：`data.js` 的 `fillSolverFields` 见到
+   * 非布尔值就不写键，于是默认状态的请求体不多发 `collect_experience`（默认值按
+   * 求解器口径由后端决定：pymoo 等新求解器默认落盘）。用户手动改过开关后明确发布尔值。
    */
   function collectValue() {
     const tab = state.tab === "sweep" ? "sweep" : "single";
-    if (!collectTouched[tab] && currentSolver() === "legacy") return undefined;
+    if (!collectTouched[tab]) return undefined;
     return currentCollect();
   }
 
@@ -607,9 +603,9 @@ export async function render(c, query) {
   async function startRecommend() {
     if (!state.opponent) { setStatus("先选一条守阵（守阵库或实时对手）", true); return; }
     const solverName = currentSolver();
-    if (solverName !== "legacy"
-        && !D.solverState(solverState.report || {}).isAvailable(solverName)) {
-      setStatus("所选求解器后端在当前环境不可用（需 .venv-solver）；请改用旧版后端，"
+    // 旧版局部搜索移除后不再有「恒可用」的后端：所有后端一视同仁做可用性校验
+    if (!D.solverState(solverState.report || {}).isAvailable(solverName)) {
+      setStatus("所选求解器后端在当前环境不可用（需 .venv-solver）；请改用其它可用后端，"
         + "或按求解器面板的提示启动 Python 3.10 环境。", true);
       return;
     }
@@ -942,8 +938,9 @@ export async function render(c, query) {
     const solverName = currentSolver();
     // M4-3：所有**会提前 return 的校验**必须排在「禁用按钮 + 清空结果区」之前——
     // 旧写法先锁按钮再校验后端可用性，一旦不可用就直接 return，按钮永久卡在 disabled。
-    if (solverName !== "legacy" && !D.solverState(solverState.report || {}).isAvailable(solverName)) {
-      setStatus("该 Tab 的求解器后端在当前环境不可用（需 .venv-solver），请改用旧版后端"
+    // 所有后端都做可用性校验（旧版局部搜索移除后不再有「恒可用」的后端）
+    if (!D.solverState(solverState.report || {}).isAvailable(solverName)) {
+      setStatus("该 Tab 的求解器后端在当前环境不可用（需 .venv-solver），请改用其它可用后端"
         + "或按提示启动 Python 3.10 环境。", true);
       return;
     }

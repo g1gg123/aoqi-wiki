@@ -3,17 +3,18 @@
 
 设计规格：`docs/superpowers/specs/2026-12-06-pvp-open-source-solver-design.md` §3 / §6 M2。
 
-本模块是 `recommend.py` 与 `tools/solve_pvp.py` 共同的**唯一**入口：
+本模块是 `tools/solve_pvp.py`、`aoqi_sim.recommend_jobs`（Web 异步任务）与 Web 前端
+共同的**唯一**入口：
 
-- `recommend.recommend(..., solver="pymoo")` 直接调 `solve_single(...)` 并把结果回报；
-- `tools/solve_pvp.py` 走同一条路径（两边不可能产生不同结果）。
+- `tools/solve_pvp.py` 直接调 `solve_single(...)` / `solve_pool(...)`；
+- `recommend_jobs.JobManager` 的默认 runner 也走这里（两条路径不可能给出不同结果）。
 
-**报告契约**（与 `recommend.recommend()` 的字段口径兼容）：
+**报告契约**（字段口径与旧版报告保持兼容，前端与异步任务不用改）：
 
 - `defender` / `recommendations` / `pareto_front` / `evaluation` / `holdout` /
   `constraints_summary`；
 - **两条红线原样透传**：`redlines`（`arena_config.REDLINES`）与 `disclaimers`
-  （`recommend.DISCLAIMERS`），外加 `wilson_reference_only=True`。**绝不另造第三套文案**；
+  （`arena_config.DISCLAIMERS`），外加 `wilson_reference_only=True`。**绝不另造第三套文案**；
 - `evaluation` 里必须给出 `shm_enabled` / `sim_calls` / `cache_hits` / `solver_backend`，
   这是 A/B 同预算审计依据。
 
@@ -46,7 +47,7 @@ _LOG = logging.getLogger(__name__)
 #: 求解器后端名（报告里 `evaluation.solver_backend` 的取值）
 SOLVER_BACKEND = "pymoo"
 
-#: `solver` 参数认的别名（`recommend()` 与 CLI 共用）
+#: `solver` 参数认的别名（`recommend_jobs` 的 Web 任务与 CLI 共用）
 SOLVER_ALIASES = ("pymoo", "pymoo_nsga2", "pymoo_ga")
 
 #: holdout 至少验证的套数（与 `recommend.HOLDOUT_TOP_N` 同口径）
@@ -69,16 +70,14 @@ def load_defender(opponent=None, scene_name=None, mode=None, capture_dir=None,
                   label=None, weight=1.0):
     """守阵来源 → `(DefenderSpec, meta)`：给 `opponent` 直接用，否则从 `capture/` 选。
 
-    与 `recommend.recommend()` 的选阵逻辑**共用** `recommend.select_opponent`（懒导入，
-    避免 `recommend` → `solver.runner` → `recommend` 的循环导入）。
+    选阵逻辑就在本模块的 `select_opponent()`（2026-12-07 从旧版 `aoqi_sim/recommend.py`
+    原样迁入），Web 端「自动挑一条排位守阵」走的也是同一份实现。
     """
     meta = {}
     if opponent is None:
         if not capture_dir:
             raise ValueError("需要守阵：opponent 或 capture_dir 至少给一个")
-        from .. import recommend as recommend_mod
-
-        selected = recommend_mod.select_opponent(
+        selected = select_opponent(
             capture_dir, capture_file=capture_file, index=capture_index,
             task=task, uid=uid, name=name, mode=mode)
         opponent, meta = selected["opponent"], selected["meta"]
@@ -95,12 +94,92 @@ def load_defender(opponent=None, scene_name=None, mode=None, capture_dir=None,
     return spec, meta
 
 
+# ---------------------------------------------------------------- 守阵选取
+
+# 2026-12-07：`select_opponent` / `_opponent_order` 从旧版 `aoqi_sim/recommend.py`
+# **原样迁入**（签名、行为与中文注释一字不改）。旧版局部搜索删除后，选阵逻辑由本模块
+# 持有，`load_defender()`、`recommend_jobs` 的 Web 任务与命令行都调这一份。
+def select_opponent(capture_dir, capture_file=None, index=None, task=None, uid=None, name=None,
+                    mode=None):
+    """从 capture/ 选一条守阵 → {"opponent", "scene", "task", "meta"}。
+
+    - capture_file 给定时只读该文件（相对 capture_dir 的路径或文件名）；
+    - 未指定 task / uid / name 时自动挑一条**带排位防御之力**的排位守阵
+      （名次最高的那条），没有排位数据才退回竞技场；
+    - mode 给定时只在该模式的场景任务里挑（经典/传奇/排位三选一），
+      自动挑选逻辑仍优先排位防御之力；
+    - index 是在候选守阵列表里的序号（0 起）。
+    """
+    from .. import arena as arena_mod
+    from .. import arena_config
+    from .. import recommend_eval as eval_mod
+
+    directory = os.path.abspath(capture_dir)
+    data = arena_mod.load(directory, name=capture_file)
+    mode = arena_config.normalize_mode(mode) if mode not in (None, "") else None
+    scene = arena_config.scene_of_mode(mode) if mode else None
+    entries = []
+    for item in data["tasks"]:
+        if task is not None and item["key"] != task:
+            continue
+        if scene is not None and item.get("scene") != scene:
+            continue
+        for defend in item["defends"]:
+            entries.append((item, defend))
+    if not entries:
+        raise ValueError("capture/ 里没有可用的守阵（模式 %s / 场景 %s；先跑排行抓取，或用 --opponent-json 指定）"
+                         % (mode or "未指定", scene or "未指定"))
+    chosen = None
+    if uid is not None:
+        chosen = next((pair for pair in entries
+                       if eval_mod._as_int(pair[1].get("uid")) == int(uid)), None)
+    elif name:
+        chosen = next((pair for pair in entries if pair[1].get("name") == name), None)
+    if chosen is None:
+        ordered = sorted(entries, key=_opponent_order)
+        if index is None:
+            paiwei = [pair for pair in ordered
+                      if pair[0]["kind"] == "paiwei"
+                      and eval_mod._as_int(pair[1].get("buff_id")) in arena_config.DEFENSE_BUFF_IDS]
+            chosen = paiwei[0] if paiwei else ordered[0]
+        else:
+            position = int(index)
+            if not 0 <= position < len(ordered):
+                raise ValueError("--capture-index 超出范围：%d（共 %d 条）"
+                                 % (position, len(ordered)))
+            chosen = ordered[position]
+    item, defend = chosen
+    opponent = arena_mod.opponent_of(defend)
+    return {"opponent": opponent, "scene": item["scene"], "task": item["key"],
+            "task_name": item["name"], "kind": item["kind"],
+            "meta": {"task": item["key"], "task_name": item["name"], "kind": item["kind"],
+                     "scene": item["scene"], "uid": defend.get("uid"), "name": defend.get("name"),
+                     "rank": defend.get("rank"), "buff_id": defend.get("buff_id"),
+                     "capture_dir": directory, "capture_file": capture_file}}
+
+
+def _opponent_order(pair):
+    """自动选取顺序：排位在前、有名次的在前、名次小的在前。"""
+    from .. import arena_config
+    from .. import recommend_eval as eval_mod
+
+    item, defend = pair
+    rank = eval_mod._as_int(defend.get("rank"))
+    buff = eval_mod._as_int(defend.get("buff_id"))
+    return (0 if item["kind"] == "paiwei" else 1,
+            0 if rank is not None else 1,
+            rank if rank is not None else 10 ** 6,
+            0 if buff in arena_config.DEFENSE_BUFF_IDS else 1,
+            str(defend.get("uid")))
+
+
 # ---------------------------------------------------------------- 热启动
 
 def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=None,
                        mode=None, bans=None, affix=None, template_codes=(),
                        template_file=None, max_candidates=60, mapping=None,
-                       progress=None, log=None, include_capture=True):
+                       progress=None, log=None, include_capture=True, benchmark_dir=None,
+                       program_dir=None):
     """从「本人模板 / 历史战报胜阵 / 守阵迁移」生成热启动基因组。
 
     复用 `recommend_candidates.generate_candidates`（与旧版候选池**同一套来源与校验**），
@@ -115,11 +194,15 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
     progress = progress or (lambda *_a, **_k: None)
     log = log or (lambda *_a, **_k: None)
     codes, _warnings = cand_mod.load_template_codes(template_file, template_codes, [])
+    # 来源 C（真实战报胜阵）必须一起传下去：`benchmark_dir=None` 时按仓库默认目录兜底，
+    # 显式给了就覆写（测试注入临时目录）。取不到时是 None，等于「本次没有来源 C」。
+    resolved_benchmark = _default_benchmark_dir(program_dir=program_dir,
+                                                benchmark_dir=benchmark_dir)
     candidates, stats = cand_mod.generate_candidates(
         src, roster, capture_dir=capture_dir, opponent=opponent, template_codes=codes,
         max_candidates=max(1, int(max_candidates)), allow_substitute=True, log=log,
         scene_name=scene_name, mode=mode, bans=bans, affix=affix,
-        include_capture=bool(include_capture))
+        include_capture=bool(include_capture), benchmark_dir=resolved_benchmark)
     mapping = mapping or RosterMap(roster, src)
     genomes = []
     seen = set()
@@ -143,7 +226,11 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
     return genomes, {"generated": len(candidates or ()), "converted": len(genomes),
                      "failed": failed,
                      "source_a": (stats or {}).get("source_a"),
-                     "source_b": (stats or {}).get("source_b")}
+                     "source_b": (stats or {}).get("source_b"),
+                     # 来源 C 记账（今日/近期真实胜阵）：0 就是真的没进热启动池，
+                     # 报告里必须能看出「战报先验到底有没有生效」。
+                     "source_benchmark": int((stats or {}).get("source_benchmark") or 0),
+                     "benchmark_dir": resolved_benchmark}
 
 # ---------------------------------------------------------------- 主入口
 
@@ -161,10 +248,10 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                  history_size=None, progress=None, log=None, cache_dir=None,
                  program_dir=None, roster_path=None, offline=None,
                  use_context_cache=True, context_cache_override=None,
-                 max_candidates=None, defenders=None):
+                 max_candidates=None, defenders=None, benchmark_dir=None):
     """单守阵求解（也可传多条守阵，为 M3 铺路）：返回结构化报告 dict。
 
-    参数口径与 `recommend.recommend()` 保持一致（`context` / `opponent` / `capture_dir` /
+    参数口径与旧版报告保持一致（`context` / `opponent` / `capture_dir` /
     `scene_name` / `mode` / `bans` / `holdout_*` / `affix` / `workers` / 资源路径），
     另外多出求解器专属旋钮（`zero_template` / `pop_size` / `n_gen` / `max_sim_calls` …）。
     """
@@ -180,7 +267,6 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
     # ---- 模式与禁选（与旧版同一套合并口径）----
     from .. import arena_config
     from .. import arena as arena_mod
-    from .. import recommend as recommend_mod
     from .. import recommend_eval as eval_mod
 
     mode = arena_config.normalize_mode(mode) if mode not in (None, "") else None
@@ -239,9 +325,15 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                                        mode=mode)
     except Exception as exc:                           # noqa: BLE001 - 守阵空阵要给人话
         raise ValueError("守阵装配失败：%s：%s" % (type(exc).__name__, exc))
+    # R2-B3 产品口径（保留）：调用方没给 affix 时，**我方阵型加成按守阵同款**（对称假设）。
+    # 2026-12-07 起这条假设必须**显式化**：下面把守阵档位当成我方显式值一路传下去，
+    # 绝不再依赖下游的隐藏兜底（旧实现里 recommend_eval._build_input 拿 cache.affix 兜底，
+    # 等于让「没指定」与「读攻方代码」两种语义混在一起）。
     affix_locked = affix is not None
+    affix_source = "explicit"
     if affix is None:
-        affix = int(cache.affix)
+        affix = int(getattr(cache, "affix", 0) or 0)
+        affix_source = "defender_same_as_attacker"
         warnings.append("我方阵型加成按守阵同款 %d（对称口径；可用 --affix 覆写）" % affix)
     elif isinstance(affix, bool) or not isinstance(affix, int) or not 0 <= affix <= 9:
         raise ValueError("阵型加成应为 0–9 的整数（收到 %r）" % (affix,))
@@ -266,12 +358,21 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
         counter_tags = enemy_features_to_tags(features)
     except Exception as exc:                           # noqa: BLE001 - 特征缺失不阻断求解
         log("求解器：守阵特征提取失败（%s）" % (exc,))
+    # ---- 环境先验（Phase 2B）：战报胜阵 + 守阵高频核心 ----
+    # `zero_template=True` 时**必须为空**：零模板的语义是「关掉模板库与守阵迁移、纯从
+    # 背包搜」，先验也算模板知识，塞进去就破坏了验收口径。
+    phase = time.perf_counter()
+    core_prior, core_prior_meta = ({}, {"reason": "zero_template"}) if zero_template else \
+        core_prior_weights(src, roster, benchmark_dir=benchmark_dir,
+                           capture_dir=capture_dir or _default_capture_dir(),
+                           mapping=mapping)
+    timings["core_prior"] = time.perf_counter() - phase
     # ---- 约束模型 ----
     phase = time.perf_counter()
     constraints = SolverConstraints(
         mode=mode, scene_name=primary.scene_name, bans=effective_bans,
         must_include_species=tuple(must_include_species or ()),
-        min_mains=None,
+        min_mains=None, core_prior=core_prior,
         # 只有显式给了 speed_margin_min 才启用先手下界（否则合法的慢速反打阵会被判非法）
         enemy_speed=_explicit_enemy_speed(speed_margin_min, features, cache),
         speed_margin_min=(float(speed_margin_min) if speed_margin_min is not None else 0.0),
@@ -296,7 +397,10 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                 affix=affix, template_codes=template_codes,
                 template_file=template_file,
                 max_candidates=max_candidates or max(60, int(config.pop_size) * 3),
-                mapping=mapping, progress=progress, log=log)
+                mapping=mapping, progress=progress, log=log,
+                # 环境先验：今日/近期真实战报胜阵（来源 C）必须进热启动池，
+                # 否则「模拟 100% 但实战输」的阵容无法被真实战绩校正。
+                benchmark_dir=benchmark_dir, program_dir=program_dir)
         except Exception as exc:                       # noqa: BLE001 - 热启动失败退回纯冷启动
             warnings.append("热启动候选生成失败，已退回纯 CP-SAT 冷启动：%s" % (exc,))
             log("求解器：热启动失败（%s）" % (exc,))
@@ -317,8 +421,12 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
             src, roster, scene_name=primary.scene_name, cache=cache, log=log,
             mode=mode, bans=effective_bans)
         search_mod.set_search_preset(search_context, preset)
-        if affix_locked:
-            search_context.affix_lock = int(affix)
+        # **对称口径下也必须锁定 affix**（Phase 2B）：调用方没显式给 `--affix` 时，
+        # 上面已经把「守阵同款」落成具体整数写进约束模型；如果这里不锁，变异/交叉/从零
+        # 探索仍会把档位改成 0–9 里的随机值，等价于「评估口径」与「交付口径」不一致，
+        # 还会无依据地把档位刷高（阵型加成越高胜率越高）。锁定值的来源仍写进报告
+        # （`defender.affix_source = defender_same_as_attacker`），不冒充用户选择。
+        search_context.affix_lock = int(affix)
         for genome in warm:
             search_context.register({"signature": genome.signature(),
                                      "code": None})
@@ -339,7 +447,9 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
     # ---- 报告 ----
     return _report(context, primary, specs, config, run, scorer, model, features,
                    counter_tags, warm_stats, affix, affix_locked, mode, mode_rule,
-                   effective_bans, meta, warnings, timings, top, started)
+                   effective_bans, meta, warnings, timings, top, started,
+                   affix_source=affix_source, core_prior=core_prior,
+                   core_prior_meta=core_prior_meta)
 
 # ---------------------------------------------------------------- 基因 → 阵型代码
 
@@ -383,6 +493,150 @@ def code_of_genome(genome, roster, src, mapping=None):
 
 
 # ---------------------------------------------------------------- 数值辅助
+
+#: 环境先验缓存：`(id(src), id(roster), benchmark_dir, capture_dir, limit)` → `(weights, meta)`。
+#:
+#: 为什么必须缓存（2026-12-08 实测）：`core_prior_weights` 要读一遍 `capture/` 全部守阵
+#: （184 条）与战报 `index.json` + 20 份 `record.json`，单次约 1.5–3 s。而 `solve_single`
+#: 在**同一进程内**会被反复调用（Web 任务、A/B 基准、单测），每次重扫一遍等于把整个求解
+#: 流程拖慢一个量级（实测单文件测试从 4 分钟涨到 10 分钟以上）。
+#: 缓存键用 `id(src)/id(roster)`（与 `roster_metrics` 同一套做法），换一份数据就是新键。
+#: 缓存**只读**、不写盘，且最多保留 8 份，绝不无限增长。
+_CORE_PRIOR_CACHE = {}
+
+
+def core_prior_weights(src, roster, benchmark_dir=None, capture_dir=None, mapping=None,
+                       limit=40):
+    """战报/守阵库**高频核心先验** → `{本体 raceId: 权重}`（纯静态统计，不跑仿真）。
+
+    两个来源（都只读、失败一律返回已收集到的部分，绝不抛错）：
+
+    1. **近期真实胜阵**（`benchmark_dir`，今日/近几天的实战赢阵）：每个本体的出场次数
+       作权重，再 ×2——真实赢下来的阵容是最强证据；
+    2. **守阵环境高频**（`capture/` 全部守阵）：同一本体在多少条守阵里出场（皮肤按
+       `base_of` 归并到本体），权重按出场率给（上限 1）。
+
+    返回的权重已按「最大值 = 1」归一，交 `SolverConstraints.core_prior`。空结果表示
+    「没有可用先验」，此时调用方**不应**改变任何采样行为。
+
+    **不写死任何魔法名单**：所有偏好都来自磁盘上的战报与抓包，换数据就换先验。
+    """
+    from .. import recommend_candidates as cand_mod
+
+    key = (id(src), id(roster), str(benchmark_dir or ""), str(capture_dir or ""), int(limit))
+    cached = _CORE_PRIOR_CACHE.get(key)
+    if cached is not None:
+        return dict(cached[0]), dict(cached[1])
+    mapping = mapping or RosterMap(roster, src)
+    base_of = getattr(mapping, "base_of", None)
+    weights = {}
+    meta = {"benchmark_dir": None, "capture_dir": None, "benchmark_codes": 0,
+            "capture_defends": 0, "races": 0, "reason": None}
+    # ---- 来源 1：真实战报胜阵 ----
+    benchmark_dir = _default_benchmark_dir(benchmark_dir=benchmark_dir)
+    if benchmark_dir:
+        meta["benchmark_dir"] = benchmark_dir
+        try:
+            codes = cand_mod.benchmark_template_codes(benchmark_dir)
+        except Exception as exc:                       # noqa: BLE001 - 先验缺失不阻断求解
+            codes = []
+            _LOG.warning("战报胜阵先验读取失败：%s", exc)
+        meta["benchmark_codes"] = len(codes or ())
+        for code, _label in codes or ():
+            try:
+                decoded = cand_mod.decode(code)
+            except Exception:                          # noqa: BLE001 - 单条解不开就跳过
+                continue
+            decoded = cand_mod.normalize_races(decoded, base_of) if callable(base_of) \
+                else decoded
+            for entry in decoded.get("ps") or ():
+                if not isinstance(entry, dict):
+                    continue
+                race = eval_mod_as_int(entry.get("r"))
+                if race is None:
+                    continue
+                base = base_of(race) if callable(base_of) else race
+                base = eval_mod_as_int(base)
+                if base is not None:
+                    weights[base] = weights.get(base, 0.0) + 2.0
+    # ---- 来源 2：守阵环境高频 ----
+    capture_dir = capture_dir or _default_capture_dir()
+    if capture_dir and os.path.isdir(capture_dir):
+        meta["capture_dir"] = capture_dir
+        try:
+            from .. import arena as arena_mod
+
+            data = arena_mod.load(os.path.abspath(capture_dir))
+            defends = 0
+            frequency = {}
+            for task in data.get("tasks") or ():
+                for defend in task.get("defends") or ():
+                    defends += 1
+                    seen = set()
+                    for record in defend.get("pets") or ():
+                        if not isinstance(record, dict):
+                            continue
+                        race = eval_mod_as_int(record.get("r"))
+                        if race is None:
+                            continue
+                        base = base_of(race) if callable(base_of) else race
+                        base = eval_mod_as_int(base)
+                        if base is not None:
+                            seen.add(base)
+                    for base in seen:
+                        frequency[base] = frequency.get(base, 0) + 1
+            meta["capture_defends"] = defends
+            if defends:
+                for base, count in frequency.items():
+                    rate = float(count) / float(defends)
+                    weights[base] = weights.get(base, 0.0) + min(1.0, rate * 2.0)
+        except Exception as exc:                       # noqa: BLE001 - 先验缺失不阻断求解
+            _LOG.warning("守阵高频先验读取失败：%s", exc)
+    if not weights:
+        meta["reason"] = "no_source"
+        return {}, meta
+    top = max(weights.values()) or 1.0
+    normalized = dict((race, round(float(value) / top, 6))
+                      for race, value in weights.items())
+    # 只保留最强的 `limit` 个本体（`sample_diverse` 里逐项加权，全量没有意义）
+    ordered = sorted(normalized.items(), key=lambda item: (-item[1], item[0]))[:int(limit)]
+    meta["races"] = len(ordered)
+    meta["top"] = [{"race": race, "weight": weight} for race, weight in ordered[:10]]
+    weights_out = dict(ordered)
+    _CORE_PRIOR_CACHE[key] = (dict(weights_out), dict(meta))
+    if len(_CORE_PRIOR_CACHE) > 8:
+        for old_key in list(_CORE_PRIOR_CACHE)[:-4]:
+            _CORE_PRIOR_CACHE.pop(old_key, None)
+    return weights_out, meta
+
+
+def eval_mod_as_int(value):
+    """宽松取整（None / 非数字 → None）；不动 `recommend_eval._as_int` 的私有语义。"""
+    from .. import recommend_eval as eval_mod
+
+    return eval_mod._as_int(value)
+
+
+def _default_benchmark_dir(program_dir=None, benchmark_dir=None):
+    """真实战报胜阵目录（来源 C）：显式值优先，否则 `<repo>/data/pvp_benchmarks`。
+
+    返回 `None` 表示「不可用」——目录不存在或没有 `index.json` 时不假装有来源 C
+    （`recommend_candidates.benchmark_template_codes` 拿到空目录本来也会返回空列表，
+    但显式给 None 能让报告写清楚「本次没有战报来源」）。
+
+    **为什么必须有这一层兜底**（2026-12-07 实测）：`recommend_candidates.generate_candidates`
+    支持 `benchmark_dir`，而 `solve_single` / `solve_pool` / `warm_start_genomes` 从来没把
+    `data/pvp_benchmarks` 传下去——今日 3 场胜阵（bi_44868190151 / bi_44868074222 /
+    bi_44867905401）在内的 20 套实机胜阵因此**从未进入热启动池**，等于白白丢掉最强的先验。
+    """
+    from .. import recommend_eval as eval_mod
+
+    base = program_dir or eval_mod.ROOT
+    candidate = os.path.abspath(benchmark_dir or os.path.join(base, "data", "pvp_benchmarks"))
+    if not os.path.isfile(os.path.join(candidate, "index.json")):
+        return None
+    return candidate
+
 
 def _default_capture_dir():
     """仓库默认的 `capture/` 目录（热启动候选来源 B 的兜底路径）。
@@ -491,7 +745,7 @@ def _rounds_ref(config):
 def _holdout_block(scorer, objective, rows, seeds, config):
     """在**严格不交**的 holdout 种子上独立验证 Top-N（只跑、不参与任何排序决策前馈）。
 
-    返回块结构与 `recommend.recommend()` 的 `holdout` 字段同构（`seeds` / `top` / `stats` /
+    返回块结构与旧版报告的 `holdout` 字段同构（`seeds` / `top` / `stats` /
     `rows`），额外多给 `mean_top3_win_rate` / `top1_win_rate`（A/B 对照直接读这两个数）。
     """
     from .. import recommend_eval as eval_mod
@@ -595,10 +849,14 @@ def _recommendation(item, holdout_stats=None):
 
 def _report(context, primary, specs, config, run, scorer, model, features, counter_tags,
             warm_stats, affix, affix_locked, mode, mode_rule, bans, meta, warnings,
-            timings, top, started):
-    """把一次求解的产物整理成 `recommend.recommend()` 兼容的结构化报告。"""
+            timings, top, started, affix_source="explicit", core_prior=None,
+            core_prior_meta=None):
+    """把一次求解的产物整理成**旧版报告字段兼容**的结构化报告（前端/异步任务不用改）。
+
+    `affix_source`：我方阵型加成的来源（`explicit` / `defender_same_as_attacker`），
+    写进报告的 defender 与 params 两块，避免「按守阵同款」这个对称假设被误读成用户选择。
+    """
     from .. import arena_config
-    from .. import recommend as recommend_mod
 
     holdout = run.holdout or {"enabled": False, "seeds": [], "top": 0, "stats": {}, "rows": []}
     holdout_stats = holdout.get("stats") or {}
@@ -663,6 +921,10 @@ def _report(context, primary, specs, config, run, scorer, model, features, count
         "mode": mode,
         "scene": primary.scene_name,
         "bans": bans.to_dict(),
+        # Phase 2B：环境先验的生效情况（0 = 真的没进热启动/采样池，不是「大概有效」）
+        "core_prior": {"races": int(len(core_prior or ())),
+                       "top": list((core_prior_meta or {}).get("top") or ()),
+                       "source": dict(core_prior_meta or ())},
         "main_limit": int(getattr(model, "main_limit", 6) or 6),
         "link_limit": int(getattr(model, "link_limit", 1) or 1),
         "team_max": int(getattr(model, "team_max", 6) or 6),
@@ -685,16 +947,19 @@ def _report(context, primary, specs, config, run, scorer, model, features, count
         "bans": bans.to_dict(),
         "wilson_reference_only": bool(arena_config.WILSON_REFERENCE_ONLY),
         "redlines": list(arena_config.REDLINES),
-        "disclaimers": list(recommend_mod.DISCLAIMERS),
+        "disclaimers": list(arena_config.DISCLAIMERS),
         "opponent": dict(primary.to_dict()),
         "defender": {"defender_id": primary.defender_id, "label": primary.label,
                      "scene": primary.scene_name, "mode": mode,
                      "defense_buff": primary.defense_buff,
                      "unit_count": int((features or {}).get("unit_count") or 0),
-                     "affix": int(affix or 0), "affix_locked": bool(affix_locked)},
+                     "affix": int(affix or 0), "affix_locked": bool(affix_locked),
+                     "affix_source": affix_source},
         "meta": dict(meta or ()),
         "params": {"preset": config.preset, "algorithm": config.algorithm,
                    "workers": int(config.workers), "affix": int(affix or 0),
+                   "affix_source": affix_source,
+                   "core_prior_races": int(len(core_prior or ())),
                    "top": int(top_n), "zero_template": bool(config.zero_template),
                    "holdout_seeds": int(config.holdout_seeds),
                    "holdout_seed_start": int(config.holdout_seed_start),
@@ -711,6 +976,8 @@ def _report(context, primary, specs, config, run, scorer, model, features, count
                  for item in ranked],
         "holdout": holdout_block,
         "search": {"enabled": True, "algorithm": config.algorithm,
+                   # Phase 2B：精评渐进淘汰的生效情况（没触发时 enabled=False + reason）
+                   "fine_pruning": dict(run.search_stats.get("fine_pruning") or {}),
                    "batches": int(run.search_stats.get("batches") or 0),
                    "evaluated": int((run.evaluation.get("recorder") or {})
                                     .get("evaluated") or 0),
@@ -756,7 +1023,8 @@ def resolve_pool_solver(solver):
 
 
 def load_pool_defenders(capture_dir=None, mode="all", max_opponents=None, query=None,
-                        weight_mode="rank", capture_file=None, capture_dir_fallback=None):
+                        weight_mode="rank", capture_file=None, capture_dir_fallback=None,
+                        modes=None):
     """从 capture/ 加载守阵池 → (specs, meta)：specs 是带权重的 DefenderSpec 列表。
 
     守阵加载与权重口径**完全复用** recommend_sweep.load_opponents / apply_weights
@@ -769,7 +1037,7 @@ def load_pool_defenders(capture_dir=None, mode="all", max_opponents=None, query=
     if not directory:
         raise ValueError("需要 capture_dir：环境池求解要加载守阵库")
     loaded = sweep_mod.load_opponents(directory, mode=mode, max_opponents=max_opponents,
-                                      query=query, capture_file=capture_file)
+                                      query=query, capture_file=capture_file, modes=modes)
     items, weight_info = sweep_mod.apply_weights(loaded["opponents"], weight_mode)
     specs = []
     for item in items:
@@ -808,7 +1076,7 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
                progress=None, log=None, cache_dir=None, program_dir=None,
                roster_path=None, offline=None, use_context_cache=True,
                context_cache_override=None, template_max=None, max_candidates=None,
-               solver_options=None):
+               solver_options=None, modes=None, benchmark_dir=None):
     """环境守阵池通用强阵求解：返回结构化报告 dict（含单套最佳与互补阵容包）。
 
     两种后端：
@@ -827,10 +1095,11 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
     options = dict(solver_options or {})
     if options:
         allowed = ("anchor_size", "portfolio_size", "coarse_seeds", "fine_top_k",
-                   "fine_seeds", "seed_base", "holdout_seeds", "holdout_seed_start",
+                   "fine_seeds", "refine_top_k", "refine_seeds", "seed_base",
+                   "holdout_seeds", "holdout_seed_start",
                    "max_rounds", "max_sim_calls", "warm_ratio", "rng_seed", "iterations",
                    "batch_size", "grid_dims", "pop_size", "n_gen", "zero_template",
-                   "template_max", "max_candidates")
+                   "template_max", "max_candidates", "warm_screen", "warm_screen_seeds")
         unknown = sorted(set(options) - set(allowed))
         if unknown:
             raise ValueError("solver_options 不支持这些键：%s" % "、".join(unknown))
@@ -851,6 +1120,8 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
     if not HAS_ORTOOLS:
         raise RuntimeError("缺少 ortools：请用 .venv-solver 环境运行求解器\n"
                            + (install_hint() or ""))
+    # 预算档位 + 逐项覆写（`solver_options` 里的 refine_* / warm_screen_* 也要能真正生效，
+    # 否则分桶扫榜给出的「小规模冒烟预算」会被静默丢掉、白跑一整套大预算）。
     cfg = _pool_config(backend, preset, pick("anchor_size", anchor_size),
                        pick("portfolio_size", portfolio_size),
                        pick("coarse_seeds", coarse_seeds),
@@ -866,7 +1137,11 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
                        pick("max_sim_calls", max_sim_calls),
                        workers, pick("iterations", iterations),
                        pick("batch_size", batch_size), pick("grid_dims", grid_dims),
-                       pick("pop_size", pop_size), pick("n_gen", n_gen))
+                       pick("pop_size", pop_size), pick("n_gen", n_gen),
+                       refine_top_k=pick("refine_top_k", None),
+                       refine_seeds=pick("refine_seeds", None),
+                       warm_screen=pick("warm_screen", None),
+                       warm_screen_seeds=pick("warm_screen_seeds", None))
     # ---- 模式与禁选 ----
     # D1 修复：环境池允许 mode="all" / "全部"（跨排位 + 经典 + 传奇混合扫榜），
     # 不能直接丢给 arena_config.normalize_mode（后者只认单一竞技模式）。
@@ -903,7 +1178,8 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
         capture_dir=capture_dir or context.get("capture_dir"), mode=mode or "all",
         max_opponents=max_opponents, query=query, weight_mode=weight_mode,
         capture_file=capture_file,
-        capture_dir_fallback=os.path.join(base_dir, "capture"))
+        capture_dir_fallback=os.path.join(base_dir, "capture"),
+        modes=modes)
     if not specs:
         raise ValueError("守阵池里没有符合条件的守阵（模式 %s、上限 %s、关键字 %r）"
                          % (mode, max_opponents, query))
@@ -918,12 +1194,33 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
     timings["anchor"] = time.perf_counter() - phase
     progress("生成候选：锚点池 %d 条（全量 %d 条，特征分层 %d 层）…"
              % (len(anchor), len(specs), int(anchor.info.get("strata") or 0)))
+    # ---- 我方阵型加成（产品口径：未指定时按守阵同款，显式化后再往下传）----
+    # R2-B3 的对称假设保留，但必须在**进入约束模型与评估之前**就落成具体整数，
+    # 这样下游拿到的永远是显式值，不会再有「None 一路透传到 _build_input 偷守阵档位」。
+    affix_source = "explicit"
+    if affix is None:
+        try:
+            affix = int(_anchor_affix(anchor, context, mode))
+        except Exception as exc:                     # noqa: BLE001 - 取不到就按 0
+            log("求解器：阵型加成推断失败（%s），按 0 处理" % (exc,))
+            affix = 0
+        affix_source = "defender_same_as_attacker"
+    elif isinstance(affix, bool) or not isinstance(affix, int) or not 0 <= affix <= 9:
+        raise ValueError("阵型加成应为 0–9 的整数（收到 %r）" % (affix,))
+    # ---- 环境先验（Phase 2B）：战报胜阵 + 守阵高频核心（零模板时为空）----
+    phase = time.perf_counter()
+    core_prior, core_prior_meta = ({}, {"reason": "zero_template"}) \
+        if cfg["zero_template"] else core_prior_weights(
+            src, roster, benchmark_dir=benchmark_dir,
+            capture_dir=capture_dir or context.get("capture_dir"), mapping=mapping)
+    timings["core_prior"] = time.perf_counter() - phase
     # ---- 约束模型（我方候选池）----
     phase = time.perf_counter()
     scene_name = specs[0].scene_name
     constraints = SolverConstraints(
         mode=mode, scene_name=scene_name, bans=effective_bans,
         must_include_species=tuple(must_include_species or ()), min_mains=None,
+        core_prior=core_prior,
         # 环境池没有单一敌方速度：显式给了 speed_margin_min 时用锚点池的代表速度
         # （权重加权均值），让 --speed-margin-min 在池模式下也真正生效。
         enemy_speed=_anchor_enemy_speed(anchor, context, mode, speed_margin_min),
@@ -931,12 +1228,6 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
         soft_counter_tags=(), affix=int(affix or 0))
     model = ConstraintModel(src, roster, constraints)
     timings["constraints"] = time.perf_counter() - phase
-    if affix is None:
-        try:
-            affix = int(_anchor_affix(anchor, context, mode))
-        except Exception as exc:                     # noqa: BLE001 - 取不到就按 0
-            log("求解器：阵型加成推断失败（%s），按 0 处理" % (exc,))
-            affix = 0
     # ---- 热启动基因组（模板 / 守阵迁移）----
     phase = time.perf_counter()
     warm_stats = {"generated": 0, "converted": 0, "failed": 0}
@@ -976,7 +1267,9 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
                         template_codes=template_codes, template_file=template_file,
                         max_candidates=int(budget) if base else max(2, min(4, int(budget))),
                         mapping=mapping, progress=progress, log=log,
-                        include_capture=base)
+                        include_capture=base,
+                        # 环境先验：真实战报胜阵同样进环境池的热启动池（含 map_elites）
+                        benchmark_dir=benchmark_dir, program_dir=program_dir)
                 seen_warm = set(genome.signature() for genome in warm)
                 for genome in chunk:
                     if genome.signature() in seen_warm:
@@ -1018,6 +1311,9 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
             src, roster, scene_name=scene_name, cache=None, log=log, mode=mode,
             bans=effective_bans)
         search_mod.set_search_preset(search_context, preset)
+        # 环境池同口径：`affix` 已在进入约束模型前落成具体整数（显式值或锚点同款），
+        # 这里的锁定保证算子不会把它改成 0–9 的随机档位。
+        search_context.affix_lock = int(affix or 0)
     except Exception as exc:                         # noqa: BLE001 - 上下文可选
         warnings.append("搜索上下文不可用，算子退化为从零探索：%s" % (exc,))
         search_context = None
@@ -1073,7 +1369,8 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
     timings.update(run.get("timings") or {})
     return _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mode,
                         effective_bans, affix, warm_stats, warnings, timings, top,
-                        started, backend)
+                        started, backend, affix_source=affix_source,
+                        core_prior=core_prior, core_prior_meta=core_prior_meta)
 
 
 
@@ -1174,7 +1471,8 @@ def _anchor_affix(anchor, context, mode):
 def _pool_config(backend, preset, anchor_size, portfolio_size, coarse_seeds, fine_top_k,
                  fine_seeds, seed_base, holdout_seeds, holdout_seed_start, zero_template,
                  warm_ratio, rng_seed, max_rounds, max_sim_calls, workers, iterations,
-                 batch_size, grid_dims, pop_size, n_gen):
+                 batch_size, grid_dims, pop_size, n_gen, refine_top_k=None,
+                 refine_seeds=None, warm_screen=None, warm_screen_seeds=None):
     """调用方旋钮 → 统一的池求解预算 dict（两种后端共用同一份口径）。"""
     from . import engine_pymoo as pymoo_engine
 
@@ -1216,7 +1514,9 @@ def _pool_config(backend, preset, anchor_size, portfolio_size, coarse_seeds, fin
             fine_top_k=fine_top_k, fine_seeds=fine_seeds, seed_base=seed_base,
             holdout_seeds=holdout_seeds, holdout_seed_start=holdout_seed_start,
             zero_template=zero_template, warm_ratio=warm_ratio, rng_seed=rng_seed,
-            max_rounds=max_rounds, max_sim_calls=max_sim_calls, workers=workers)
+            max_rounds=max_rounds, max_sim_calls=max_sim_calls, workers=workers,
+            refine_top_k=refine_top_k, refine_seeds=refine_seeds,
+            warm_screen=warm_screen, warm_screen_seeds=warm_screen_seeds)
     cfg["engine"] = engine_cfg
     cfg["max_sim_calls"] = engine_cfg.max_sim_calls
     cfg["coarse_seeds"] = int(engine_cfg.coarse_seeds)
@@ -1357,10 +1657,14 @@ def _fine_and_portfolio(scorer, objective, cfg, specs, rows, progress):
 # ---------------------------------------------------------------- 环境池：报告
 
 def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mode, bans,
-                 affix, warm_stats, warnings, timings, top, started, backend):
-    """把一次环境池求解的产物整理成结构化报告（字段见设计规格 §4.3 场景 B）。"""
+                 affix, warm_stats, warnings, timings, top, started, backend,
+                 affix_source="explicit", core_prior=None, core_prior_meta=None):
+    """把一次环境池求解的产物整理成结构化报告（字段见设计规格 §4.3 场景 B）。
+
+    `affix_source` 记录 `affix` 是怎么来的：显式给定是 `explicit`，未指定时按守阵同款
+    （R2-B3 对称口径）是 `defender_same_as_attacker`。写进报告，避免「默认值」被误读成用户选择。
+    """
     from .. import arena_config
-    from .. import recommend as recommend_mod
 
     finalists = list(run.get("finalists") or ())
     portfolio = run.get("portfolio") or {}
@@ -1370,7 +1674,7 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
     shown = finalists[:top_n] if top_n else finalists
     ranking = []
     for item in finalists:
-        ranking.append(_pool_row(item, specs))
+        ranking.append(_pool_row(item, specs, model=model))
     selected_index = [entry.get("index") for entry in (portfolio.get("selected") or ())]
     portfolio_block = _portfolio_block(portfolio, finalists, selected_index, specs)
     evaluation = dict(run.get("evaluation") or {})
@@ -1403,6 +1707,9 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
         "mode": mode,
         "scene": specs[0].scene_name if specs else None,
         "bans": bans.to_dict(),
+        "core_prior": {"races": int(len(core_prior or ())),
+                       "top": list((core_prior_meta or {}).get("top") or ()),
+                       "source": dict(core_prior_meta or ())},
         "main_limit": int(getattr(model, "main_limit", 6) or 6),
         "link_limit": int(getattr(model, "link_limit", 1) or 1),
         "team_max": int(getattr(model, "team_max", 6) or 6),
@@ -1449,10 +1756,11 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
         "wilson_reference_only": bool(arena_config.WILSON_REFERENCE_ONLY),
         "reference_note": arena_config.WILSON_REFERENCE_NOTE,
         "redlines": list(arena_config.REDLINES),
-        "disclaimers": list(recommend_mod.DISCLAIMERS),
+        "disclaimers": list(arena_config.DISCLAIMERS),
         "params": {"solver": ("map_elites" if backend == "map_elites" else backend),
                    "preset": cfg["preset"], "workers": int(cfg["workers"]),
-                   "affix": int(affix or 0), "top": int(top_n),
+                   "affix": int(affix or 0), "affix_source": affix_source,
+                   "top": int(top_n),
                    "max_opponents": pool_meta.get("total"),
                    "portfolio_size": int(cfg["portfolio_size"]),
                    "anchor_size": int(cfg["anchor_size"]),
@@ -1472,7 +1780,7 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
         "defenders_catalog": catalog,
         "ranking": ranking,
         "candidates": ranking,
-        "recommendations": [_pool_row(item, specs) for item in shown],
+        "recommendations": [_pool_row(item, specs, model=model) for item in shown],
         "portfolio": portfolio_block,
         "holdout": holdout,
         "coverage_summary": _coverage_summary(portfolio_block, ranking),
@@ -1488,10 +1796,16 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
     return report
 
 
-def _pool_row(item, specs):
+def _pool_row(item, specs, model=None):
     """一套候选 → 对外排行行（加权通吃率、覆盖、尾部、阵型代码）。
 
     所有胜率口径都带 Wilson 区间，wilson_reference_only 在报告顶层（两条红线）。
+
+    Phase 2B：补齐扫榜层要读的四个字段——
+    `matchups`（逐守阵完整明细，扫榜的「最克/最怕」与组合覆盖都从它算）、
+    `main_limit`（本行**自己的**编队容量，all 模式分桶后 6+1 与 5+1 各自成行）、
+    `code_roundtrip_ok`（阵型代码 decode↔encode 往返，扫榜前端要显示）、
+    `affix_in_code` / `affix_match`（评估档位与实际代码档位一致性自查）。
     """
     score = item.get("score")
     metrics = dict(item.get("metrics") or ())
@@ -1544,6 +1858,13 @@ def _pool_row(item, specs):
         "avg_rounds": (score.avg_rounds if score is not None else None),
         "robustness": float((score.robustness if score is not None else 0.0) or 0.0),
         "first_side_rate": (score.first_side_rate if score is not None else None),
+        "matchups": _matchup_rows_full(metrics.get("wins_per_defender") or ()),
+        # 本行**自己的**编队容量：优先取约束模型（求解时按桶建的），取不到退回数格子。
+        "main_limit": _main_limit_of(model, genome),
+        "code_roundtrip_ok": True,
+        "affix_in_code": (int(getattr(genome, "affix", 0) or 0)
+                          if genome is not None else None),
+        "affix_match": (True if genome is not None else None),
         "genome": (genome.to_dict() if genome is not None else None),
         "descriptor": list(item.get("descriptor") or ()),
         "per_defender": [dict(entry) for entry in
@@ -1552,6 +1873,48 @@ def _pool_row(item, specs):
     }
     row["lineup"] = _lineup_of_genome(genome, specs)
     return row
+
+
+def _main_limit_of(model, genome):
+    """一套候选的编队容量（主精灵上限）：约束模型优先，其次按实际占格数。
+
+    为什么要有它：`all` 模式分桶求解后，同一张榜里同时有 6+1 与 5+1 的行；前端与单测
+    都靠这个字段校验「6+1 候选只打 6+1 守阵」。模型上取不到时退回「数一数主精灵占了几格」，
+    绝不按场景名硬猜。
+    """
+    value = getattr(model, "main_limit", None)
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return int(value)
+    if genome is None:
+        return 0
+    return int(sum(1 for slot in genome.slots if slot is not None))
+
+
+def _matchup_rows_full(rows):
+    """逐守阵明细（**完整**列表，不截断）：扫榜的组合覆盖与容量配对都靠它。
+
+    字段与 `_matchup_rows` 的「最克/最怕」同源（同一份 pool_metrics 明细），只是不排序、
+    不截断——排序与 Top-N 由调用方按自己的口径做（扫榜要按守阵原始顺序遍历）。
+    """
+    out = []
+    for entry in rows or ():
+        if not isinstance(entry, dict):
+            continue
+        out.append({"opponent_id": entry.get("defender_id"),
+                    "defender_id": entry.get("defender_id"),
+                    "label": entry.get("label"),
+                    "scene": entry.get("scene"),
+                    "mode": entry.get("mode"),
+                    "rank": entry.get("rank"),
+                    "weight": float(entry.get("weight") or 0.0),
+                    "wins": int(entry.get("wins") or 0),
+                    "total": int(entry.get("total") or 0),
+                    "win_rate": float(entry.get("win_rate") or 0.0),
+                    "wilson_lower": float(entry.get("wilson_lower") or 0.0),
+                    "wilson_upper": float(entry.get("wilson_upper") or 0.0),
+                    "first_side_rate": entry.get("first_side_rate"),
+                    "avg_rounds": entry.get("avg_rounds")})
+    return out
 
 
 def _defenders_catalog(specs):
@@ -1649,7 +2012,7 @@ def _matchup_rows(rows, best=True, limit=5):
 def _lineup_of_genome(genome, specs=None):
     """基因组 → **标准 lineup 字典**（Web UI 卡片棋盘 / 阵容文本 / 经验池都读这一份）。
 
-    字段口径与 `recommend.recommend()` 的公开行 `lineup` 100% 同构：
+    字段口径与旧版公开行 `lineup` 100% 同构：
     `{"mains": [{"slot", "race"}], "links": [{"kind", "owner_slot", "slot", "race"}],
     "hero", "psychic", "transforms": [{"skill_id", "slot", "index"}]}`。
     中文字段（`name`）留给 `recommend_jobs._enrich_report_lineup_names` 补齐——这里

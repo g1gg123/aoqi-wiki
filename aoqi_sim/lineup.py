@@ -1836,6 +1836,70 @@ def _counts_for_speed(unit):
 ENTRY_PREFIXES = ("词条:", "星神:", "星灵:", "元魂:")
 
 
+# ---------------------------------------------------------------- 阵型加成档位（affix）解析
+#
+# 口径（2026-12-07）：阵型代码（AQ…LEGEND）**顶层**的 a 就是阵型加成档位 addpi（0–9）。
+# 攻击方的档位绝不能默认偷用守阵的 addpi，所以三个入口统一走下面这套优先级：
+#
+#   1) 调用方**显式**给出的档位（affix 参数或 left_spec["affix"]）；
+#   2) 否则攻方阵型代码顶层的合法 a；
+#   3) 否则 0（无加成）。
+#
+# 「显式」必须按**键是否存在**判定，不能拿「值等于 0」当没给：_side_of 会补默认 0，
+# 那样会把「用户手选 0 档」误判成「没给」而回头去读代码。
+AFFIX_SOURCES = ("explicit", "code", "default")
+
+
+def affix_from_formation(formation):
+    """阵型代码**解码结果**的顶层 a → 0–9 的 int；缺失/非法返回 None（不抛）。
+
+    只接受 type(value) is int（bool 是 int 的子类，必须挡掉）且 0–9。
+    供已经解好码的调用方（推荐器候选、求解器基因）复用，避免把同一段代码再解一遍。
+    """
+    if not isinstance(formation, dict):
+        return None
+    value = formation.get("a")
+    if type(value) is not int or not 0 <= value <= 9:
+        return None
+    return value
+
+
+def affix_from_code(code):
+    """阵型代码顶层 a → 0–9 的 int；没有、非法或解码失败一律 None（**不抛异常**）。"""
+    if not isinstance(code, str) or not code.strip():
+        return None
+    try:
+        decoded = decode(code)
+    except Exception:                                  # noqa: BLE001 - 解码失败只当「读不到档位」
+        return None
+    return affix_from_formation(decoded)
+
+
+def resolve_left_affix(explicit=None, code=None, formation=None):
+    """攻方阵型加成 → (档位 0–9, 来源 'explicit'/'code'/'default')。
+
+    优先级严格为「显式 > 攻方阵型代码顶层 a > 0」。explicit 可以是 int，也可以是
+    left_spec["affix"]；非法显式值（bool、越界、非整数）**不静默吞掉**——那属于调用方
+    漏了校验，这里直接抛 LineupError，避免又变回「悄悄按 0 算」。
+    formation 已给出时不再解析 code（避免把同一段代码解两遍）。
+    """
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, int) or not 0 <= explicit <= 9:
+            raise LineupError("阵型加成应为 0–9 的整数（收到 %r）" % (explicit,))
+        return int(explicit), "explicit"
+    from_code = affix_from_formation(formation) if formation is not None else affix_from_code(code)
+    if from_code is not None:
+        return from_code, "code"
+    return 0, "default"
+
+
+def explicit_affix(spec):
+    """left_spec 里**显式**写了 affix 就返回它，没写返回 None（按「键存在」判定，不看值）。"""
+    if isinstance(spec, dict) and "affix" in spec:
+        return spec.get("affix")
+    return None
+
+
 def _hero_id(side):
     return _int_or_none((((side.get("formation") or {}).get("sc") or {}).get("h") or {}).get("i"))
 
@@ -2441,7 +2505,13 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
             warning = "对手元能技 %s 未建模" % skill_id
         if warning not in warnings:
             warnings.append(warning)
-    left = spec if spec is not None else {"affix": 0, "scene_plugins_off": [], "scene_plugins_add": []}
+    # 攻方阵型加成（2026-12-07）：优先级严格为「显式 > 攻方阵型代码顶层 a > 0」。
+    # 旧实现只看 left_spec['affix']、left_spec 为 None 时写死 0，**完全不读阵型代码的 a**，
+    # 导致校准/复盘时攻方档位永远是 0。这里先按「键是否存在」判显式，再回落到代码。
+    left_affix, left_affix_source = resolve_left_affix(
+        explicit=explicit_affix(left_spec), formation=None, code=code)
+    left = dict(spec) if spec is not None else {"scene_plugins_off": [], "scene_plugins_add": []}
+    left["affix"] = left_affix
     right = {"affix": extra["affix"], "scene_plugins_off": [], "scene_plugins_add": []}
     scene, scene_warnings = _scene_for(scene_name, presets, left, right, plugins)
     warnings = scene_warnings + relation_warnings + warnings
@@ -2517,6 +2587,7 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
         # 排位赛：防守方（阵营 1）的防御之力来源记录；未建模的 id 只记记录 + 警告，不进 sources.unmodeled
         sources["defense_buff"] = {"1": defense_buff_record}
     sources["left_spec"] = {"affix": left.get("affix", 0),
+                            "affix_source": left_affix_source,
                             "scene_plugins_off": list(left.get("scene_plugins_off") or []),
                             "scene_plugins_add": list(left.get("scene_plugins_add") or []),
                             "extras": sorted((left.get("extras") or {}).keys()),

@@ -11,7 +11,6 @@ from aoqi_client import formation_code as fc
 from aoqi_sim import arena
 from aoqi_sim import arena_config as ac
 from aoqi_sim import lineup
-from aoqi_sim import recommend
 from aoqi_sim import recommend_candidates as cand_mod
 from aoqi_sim import recommend_eval as ev
 from aoqi_sim import recommend_search as search_mod
@@ -321,33 +320,47 @@ def test_defense_buff_only_in_ranked(ctx, classic_opponent):
 
 # ---------------------------------------------------------------- 推荐端到端
 
-def test_recommend_legend_bans_end_to_end(ctx):
-    report = recommend.recommend(
-        context=ctx, capture_dir=CAPTURE, mode="arena_legend",
-        banned_species=[7532], banned_heroes=[307605], use_saved_bans=False,
-        preset="fast", max_candidates=2, coarse_seeds=1, fine_top_k=1, fine_seeds=1,
-        enable_search=False, workers=1, top=1, verify=True)
-    assert report["ok"] is True
-    assert report["mode"] == "arena_legend" and report["scene"] == "传奇竞技场"
-    assert report["bans"]["banned_species"] == [7532]
-    assert report["bans"]["banned_heroes"] == [307605]
+def test_solver_legend_bans_end_to_end(ctx, legend_opponent):
+    """2026-12-07：端到端走新求解器（旧版 recommend() 已删除），**传奇 5+1** 禁选口径。
+
+    2026-12-08（Phase 2B）：原用例传的是 `task="paiwei", mode="ranked"`——排位赛是 **6+1**，
+    而断言却要求 `len(mains) <= 5`，两者自相矛盾（求解器按 ranked 规则合法地给出了 6 主，
+    测试却按传奇上限判它失败）。现在改用 `legend_opponent` 从 `capture/` 里挑一条**传奇竞技场**
+    守阵、按 `mode="arena_legend"`（5+1）求解，`<= 5` 才是这条用例真正要锁的口径。
+    """
+    from aoqi_sim.solver import runner as runner_mod
+
+    report = runner_mod.solve_single(
+        context=ctx, opponent=legend_opponent["opponent"], scene_name="传奇竞技场",
+        mode="arena_legend", preset="fast", workers=1, top=1, max_sim_calls=40,
+        pop_size=6, n_gen=1, coarse_seeds=1, fine_top_k=1, fine_seeds=1,
+        refine_top_k=1, refine_seeds=0,
+        banned_species=(7532,), banned_heroes=(307605,))
+    assert len(report["recommendations"]) >= 1, report.get("warnings")
+    assert report["redlines"]
     assert report["wilson_reference_only"] is True
     assert "模拟参考，不承诺真实胜率" in report["redlines"]
     assert "星灵/星神/养成方案不随阵型代码自动同步" in report["redlines"]
-    assert report["top"], report.get("warnings")
-    for row in report["top"]:
+    for row in report["recommendations"]:
         assert len(row["lineup"]["mains"]) <= 5
-        assert row["lineup"]["hero"] != 307605
-        assert row["code_roundtrip_ok"]
+        if row["lineup"].get("hero") is not None:
+            assert row["lineup"]["hero"] != 307605
         fc.decode(row["formation_code"])
-    assert report["export"]["roundtrip_ok"] == len(report["export"]["items"])
 
 
 # ---------------------------------------------------------------- CLI 参数
 
-def test_recommend_cli_mode_and_bans_arguments():
-    from tools import recommend_attack
-    args = recommend_attack.build_parser().parse_args(
+def test_solve_pvp_cli_mode_and_bans_arguments():
+    """旧 tools/recommend_attack.py 已删除，禁选参数现在归 tools/solve_pvp.py。"""
+    import sys as _sys
+
+    here = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))), "tools")
+    if here not in _sys.path:
+        _sys.path.insert(0, here)
+    import solve_pvp
+
+    args = solve_pvp.build_parser().parse_args(
         ["--mode", "legend", "--ban-species", "7532", "7433", "--ban-heroes", "307605",
          "--ban-psychics", "807648", "--no-saved-bans"])
     assert args.mode == "legend"

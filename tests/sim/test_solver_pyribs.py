@@ -504,10 +504,9 @@ def test_pyribs_end_to_end_archive_and_legal(ctx):
     assert float(archive["qd_score"]) > 0.0
     assert 0.0 <= float(archive["coverage"]) <= 1.0
     from aoqi_sim import arena_config
-    from aoqi_sim import recommend as recommend_mod
 
     assert report["redlines"] == list(arena_config.REDLINES)
-    assert report["disclaimers"] == list(recommend_mod.DISCLAIMERS)
+    assert report["disclaimers"] == list(arena_config.DISCLAIMERS)
     assert report["wilson_reference_only"] is True
     for key in ("sim_calls", "cache_hits", "shm_enabled", "solver_backend"):
         assert key in report["evaluation"]
@@ -866,7 +865,6 @@ def test_pyribs_portfolio_size_accepts_five():
 def test_recommend_sweep_solver_integration(ctx):
     """sweep(..., solver="map_elites") 返回结构兼容旧版（顶层键齐全）。"""
     from aoqi_sim import arena_config
-    from aoqi_sim import recommend as recommend_mod
     from aoqi_sim import recommend_sweep as sweep_mod
 
     result = sweep_mod.sweep(
@@ -882,7 +880,7 @@ def test_recommend_sweep_solver_integration(ctx):
         assert key in result, "sweep 结果缺字段 %s" % key
     assert result["solver_backend"] == "map_elites"
     assert result["redlines"] == list(arena_config.REDLINES)
-    assert result["disclaimers"] == list(recommend_mod.DISCLAIMERS)
+    assert result["disclaimers"] == list(arena_config.DISCLAIMERS)
     assert result["wilson_reference_only"] is True
     assert result["weight_label"] == sweep_mod.WEIGHT_LABELS["rank"]
     assert result["ranking"] and result["ranking"][0]["formation_code"]
@@ -892,12 +890,11 @@ def test_recommend_sweep_solver_integration(ctx):
 
 
 def test_sweep_solver_alias_resolution():
-    """solver=None / legacy → 旧逻辑；池别名归一；非法值抛 SweepError。"""
+    """2026-12-07：legacy 后端已删除，空值/NULL 落到默认 pymoo；池别名归一仍保留。"""
     from aoqi_sim import recommend_sweep as sweep_mod
 
-    assert sweep_mod.resolve_sweep_solver(None) == sweep_mod.SOLVER_LEGACY
-    assert sweep_mod.resolve_sweep_solver("legacy") == sweep_mod.SOLVER_LEGACY
-    assert sweep_mod.resolve_sweep_solver("") == sweep_mod.SOLVER_LEGACY
+    assert sweep_mod.resolve_sweep_solver(None) == sweep_mod.DEFAULT_SOLVER
+    assert sweep_mod.resolve_sweep_solver("") == sweep_mod.DEFAULT_SOLVER
     assert sweep_mod.resolve_sweep_solver("map_elites") == "map_elites"
     assert sweep_mod.resolve_sweep_solver("pyribs") == "map_elites"
     assert sweep_mod.resolve_sweep_solver("pymoo_ga") == "pymoo_ga"
@@ -942,17 +939,27 @@ def test_cli_target_pool_smoke(tmp_path):
 @need_ribs
 @need_resources
 def test_cli_pool_rejects_single_only_backend():
-    """--target pool --solver legacy 明确拒绝（不是假装能跑）。"""
+    """`--solver legacy` 已从 CLI 白名单彻底移除：argparse 直接拒绝（SystemExit 2）。
+
+    2026-12-07 旧版局部搜索整体删除后，`tools/solve_pvp.py` 的 `--solver` 只列新求解器；
+    传 legacy 会在**解析阶段**就被 argparse 拒掉（退出码 2），而不是跑到 main 里再返回 1。
+    这里同时接受「解析期 SystemExit(2)」与「main 返回 1/2」两种落点，锁住的是**语义**：
+    绝不静默接受 legacy 并假装能跑。
+    """
     here = os.path.join(ROOT, "tools")
     if here not in sys.path:
         sys.path.insert(0, here)
     import solve_pvp
 
     stream = io.StringIO()
-    with contextlib.redirect_stdout(stream):
-        code = solve_pvp.main(["--target", "pool", "--solver", "legacy"])
-    assert code == 1
-    assert "环境池" in stream.getvalue()
+    with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
+        try:
+            code = solve_pvp.main(["--target", "pool", "--solver", "legacy"])
+        except SystemExit as exc:
+            code = int(exc.code or 0)
+    assert code in (1, 2), "legacy 不应被接受（退出码 %r）" % (code,)
+    text = stream.getvalue()
+    assert ("环境池" in text) or ("invalid choice" in text) or ("legacy" in text), text
 
 
 @need_ribs

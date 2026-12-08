@@ -11,9 +11,6 @@
     # 零模板冷启动（关掉模板库与守阵迁移，纯 CP-SAT + pymoo 从背包搜）
     python tools/solve_pvp.py --zero-template --preset standard
 
-    # 回到旧版启发式搜索（与 recommend_attack.py 完全等价）
-    python tools/solve_pvp.py --solver legacy --preset fast
-
 输出：守阵摘要、求解器/预算/仿真场次（同预算审计）、Top-N 合法阵型表（胜率、Wilson 95%
 区间、稳健性、先手率、AQ…LEGEND 代码）、holdout 独立验证，以及**两条强制红线声明**。
 
@@ -31,18 +28,16 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from aoqi_sim import arena_config                                # noqa: E402
-from aoqi_sim import recommend_candidates as cand_mod            # noqa: E402
-from aoqi_sim import recommend_eval as ev                        # noqa: E402
 from aoqi_sim.solver import dependency_report, install_hint       # noqa: E402
 from aoqi_sim.solver import engine_pymoo, runner                  # noqa: E402
 
-#: 支持的求解器后端（`map_elites` / `pyribs` / `pymoo` 走环境池求解；`legacy` 走旧版启发式）
-SOLVERS = ("map_elites", "pyribs", "pymoo", "pymoo_nsga2", "pymoo_ga", "legacy")
+#: 支持的求解器后端（旧版局部搜索已移除，全部走 aoqi_sim.solver）
+SOLVERS = ("map_elites", "pyribs", "pymoo", "pymoo_nsga2", "pymoo_ga")
 #: 目标类型：single（单守阵破阵）/ pool（环境守阵池通用强阵 + 互补阵容包）
 TARGETS = ("single", "pool")
 
 #: 单守阵（--target single）认的后端（环境池专属的 map_elites / pyribs 在这里没有意义）
-SINGLE_SOLVERS = ("pymoo", "pymoo_nsga2", "pymoo_ga", "legacy")
+SINGLE_SOLVERS = ("pymoo", "pymoo_nsga2", "pymoo_ga")
 
 #: 环境池（--target pool）认的后端
 POOL_SOLVERS = ("map_elites", "pyribs", "pymoo", "pymoo_nsga2", "pymoo_ga")
@@ -82,7 +77,7 @@ def build_parser():
     solver = parser.add_argument_group("求解器与预算")
     solver.add_argument("--solver", default=None, choices=list(SOLVERS),
                         help="求解器后端：single 默认 pymoo（NSGA-II）；pool 默认 map_elites"
-                             "（pyribs MAP-Elites）；也认 pyribs / pymoo_ga / legacy（旧版启发式）")
+                             "（pyribs MAP-Elites）；也认 pyribs / pymoo_ga")
     solver.add_argument("--preset", default="standard",
                         choices=list(engine_pymoo.PRESET_NAMES),
                         help="预算档位（默认 standard）")
@@ -104,10 +99,25 @@ def build_parser():
                         help="本人常用阵型代码文件（每行一个 AQ…LEGEND）")
     solver.add_argument("--user-codes", nargs="*", default=None,
                         help="直接给阵型代码（可多个）")
+    solver.add_argument("--benchmark-dir", default=None, metavar="DIR",
+                        help="真实战报胜阵目录（默认 <仓库>/data/pvp_benchmarks；"
+                             "今日与近期实战赢阵会进入热启动池）")
+    solver.add_argument("--no-benchmark", dest="no_benchmark", action="store_true",
+                        default=False,
+                        help="不读战报胜阵与守阵高频先验（纯模板 + 守阵迁移）")
+    # 扫榜口径的两个别名：与 --user-codes / --weight-mode 共用同一个 dest，
+    # 前端脚本与既有单测不必改参数名。
+    solver.add_argument("--codes", action="append", default=None,
+                        help="直接给阵型代码（可重复；与 --user-codes 等价，每项可用逗号分隔多个）")
+    solver.add_argument("--weight", dest="weight", default="rank",
+                        choices=["rank", "power", "uniform"],
+                        help="守阵权重口径：rank（1/√名次，默认）/ power（守阵战力）/ uniform（均权）")
 
     rules = parser.add_argument_group("约束")
-    rules.add_argument("--mode", default=None,
-                       help="模式：arena_classic / arena_legend / ranked（也认别名）")
+    # --mode 默认 all：与 sweep／前端「不限模式」同口径；传给求解器前再归一化
+    # （all → None，legend → arena_legend），绝不把 all 直接丢给 normalize_mode。
+    rules.add_argument("--mode", default="all",
+                       help="模式：all（默认，不限）/ arena_classic / arena_legend / ranked（也认别名）")
     rules.add_argument("--must-include", nargs="*", default=None, type=int,
                        help="必带精灵/本体 raceId（皮肤自动归并到本体）")
     rules.add_argument("--speed-margin-min", type=float, default=None,
@@ -118,6 +128,9 @@ def build_parser():
                        help="禁用英雄技 ID")
     rules.add_argument("--ban-psychics", nargs="*", default=None, type=int,
                        help="禁用通灵技 ID")
+    rules.add_argument("--no-saved-bans", dest="no_saved_bans", action="store_true",
+                       default=False,
+                       help="不合并按模式持久化的禁用名单（默认合并，与扫榜一致）")
 
     validation = parser.add_argument_group("验证与输出")
     validation.add_argument("--holdout-seeds", type=int, default=0,
@@ -148,9 +161,12 @@ def build_parser():
                                  "记录追加到该目录的 index.jsonl，运行摘要落 runs/<job_id>.json）")
 
     pool = parser.add_argument_group("环境守阵池（--target pool）")
-    pool.add_argument("--weight-mode", default="rank",
+    # --weight-mode 与 --weight 是同一个口径的两个拼法（前者沿用 solve_pool 的字段名，
+    # 后者是扫榜脚本的习惯写法）；两者都没给时默认 rank。
+    pool.add_argument("--weight-mode", dest="weight_mode", default=None,
                       choices=["rank", "power", "uniform"],
-                      help="守阵权重口径：rank（1/√名次，默认）/ power（守阵战力）/ uniform（均权）")
+                      help="守阵权重口径：rank（1/√名次，默认）/ power（守阵战力）/ uniform（均权）；"
+                           "与 --weight 等价")
     pool.add_argument("--anchor-size", type=int, default=None,
                       help="锚点守阵池规模（分层抽样，默认按档位 12/18/20）")
     pool.add_argument("--portfolio-size", type=int, default=3,
@@ -165,24 +181,8 @@ def build_parser():
                       help="MAP-Elites 进化代数（仅 map_elites/pyribs）")
     pool.add_argument("--batch-size", type=int, default=None,
                       help="每代候选批大小（仅 map_elites/pyribs）")
-
-    # ---- 旧版后端（--solver legacy）的预算覆盖（与 recommend_attack.py 同名同义）----
-    legacy_group = parser.add_argument_group("旧版后端预算（--solver legacy）")
-    legacy_group.add_argument("--max-candidates", type=int, default=None,
-                              help="候选上限（默认按档位；仅 legacy 生效）")
-    legacy_group.add_argument("--coarse-seeds", type=int, default=None,
-                              help="粗筛种子数（仅 legacy 生效）")
-    legacy_group.add_argument("--fine-top-k", type=int, default=None,
-                              help="进入精评的套数（仅 legacy 生效）")
-    legacy_group.add_argument("--fine-seeds", type=int, default=None,
-                              help="精评累计种子数（仅 legacy 生效）")
-    legacy_group.add_argument("--no-search", action="store_true",
-                              help="关闭局部搜索，回归纯模板库基线（仅 legacy 生效）")
-    legacy_group.add_argument("--search-rounds", type=int, default=None,
-                              help="局部搜索轮数（仅 legacy 生效）")
-    legacy_group.add_argument("--search-elites", type=int, default=None,
-                              help="每轮参战精英数（仅 legacy 生效）")
     return parser
+
 
 def load_opponent(path):
     """读 --opponent-json：守阵消息、采集守阵或 opponent dict 都能用。"""
@@ -206,13 +206,68 @@ def solver_overrides(args):
     return dict((key, value) for key, value in mapping.items() if value is not None)
 
 
+def weight_mode_of(args):
+    """权重口径：--weight-mode（solve_pool 字段名）优先，其次 --weight，最后默认 rank。"""
+    return str(getattr(args, "weight_mode", None) or getattr(args, "weight", None) or "rank")
+
+
+def codes_of(args):
+    """命令行阵型代码 → 去重保序的代码列表。
+
+    两个来源合并：--user-codes（nargs=*，空格分隔）与 --codes（可重复，每项允许逗号
+    分隔多个）。空项与重复项一律丢掉（同一套阵不需要注两次）。
+    """
+    out = []
+    for chunk in list(args.user_codes or ()) + list(args.codes or ()):
+        for part in str(chunk or "").replace("\n", ",").replace("，", ",").split(","):
+            text = part.strip()
+            if text and text not in out:
+                out.append(text)
+    return out
+
+
+def resolve_mode(args):
+    """命令行 --mode → 求解器认的规范模式（"all" → None）。
+
+    all 是「不限模式」的 CLI 口径；求解器里 None 才是「不限制」，因此这里显式换算，
+    不把 all 直接丢给 arena_config.normalize_mode（它只认三套竞技模式，收到 all 会抛
+    ModeRuleError）。发生在两处：单守阵选阵与禁选合并。
+    """
+    text = str(getattr(args, "mode", "") or "").strip()
+    if not text or text.lower() in ("all", "全部", "所有", "*"):
+        return None
+    return arena_config.normalize_mode(text)
+
+
+def effective_bans(args):
+    """命令行显式禁选 + 按模式持久化禁选 → 生效禁选（--no-saved-bans 时只用显式值）。
+
+    与 recommend_sweep.sweep() 的合并口径一致：运行时覆写 > 持久化文件 > 空名单，
+    再与显式三个 --ban-* 取并集。all 模式没有可持久化的模式键，只保留显式禁选。
+    """
+    explicit = arena_config.BanList(args.ban_species, args.ban_heroes, args.ban_psychics)
+    mode = resolve_mode(args)
+    if mode is None or getattr(args, "no_saved_bans", False):
+        return explicit
+    return arena_config.get_mode_bans(mode).merged(explicit)
+
+
 def workers_of(args):
-    """Worker 数：显式给值照用，否则按档位自动取（与旧版 `auto_workers` 同口径）。"""
+    """Worker 数：显式给值照用，否则按档位自动取。
+
+    口径（与旧版 auto_workers 相同）：默认 min(核数 − 1, 16)；fast 档候选少，
+    冷加载反而更划算，因此封顶 8。
+    """
     if args.jobs is not None:
         return max(1, int(args.jobs))
-    from aoqi_sim import recommend as recommend_mod
-
-    return recommend_mod.auto_workers(args.preset, None)
+    try:
+        count = os.cpu_count() or 1
+    except NotImplementedError:
+        count = 1
+    workers = max(1, min(int(count) - 1, 16))
+    if args.preset == "fast":
+        workers = min(workers, 8)
+    return max(1, workers)
 
 
 # ---------------------------------------------------------------- 终端展示
@@ -241,32 +296,15 @@ def _fmt_optional(value, template="%.2f"):
 
 
 def _detect_backend(report):
-    """报告属于哪个后端 → `(后端名, 算法名, 是否 pymoo)`。
+    """报告属于哪个后端 → `(后端名, 算法名)`。
 
-    新求解器报告有 `evaluation.solver_backend="pymoo"`；旧版报告没有这个键，但有
-    `search.enabled` / `fine_selection`，据此判成 `legacy`。**不硬编码假设**：先看显式字段。
+    新求解器报告一定有 `evaluation.solver_backend`；取不到时退回报告 `params.solver`
+    （CLI 自己传下去的），再取不到按 pymoo 记。**不硬编码假设**：先看显式字段。
     """
     evaluation = report.get("evaluation") or {}
-    backend = evaluation.get("solver_backend")
-    if backend:
-        return str(backend), str(evaluation.get("algorithm") or "-"), True
-    search = report.get("search") or {}
-    return "legacy", ("search" if search.get("enabled") else "template"), False
-
-
-def _legacy_sims(report):
-    """旧版报告的仿真场次估算（`evaluation.coarse/fine/refine` 三段相加）。"""
-    evaluation = report.get("evaluation") or {}
-    coarse = evaluation.get("coarse") or {}
-    fine = evaluation.get("fine") or {}
-    refine = evaluation.get("refine") or {}
-    coarse_seeds = len(coarse.get("seeds") or ())
-    fine_seeds = len(fine.get("seeds") or ())
-    refine_seeds = len(refine.get("seeds") or ())
-    total = int(coarse.get("evaluated") or 0) * coarse_seeds
-    total += int(fine.get("top_k") or 0) * max(0, fine_seeds - coarse_seeds)
-    total += int(refine.get("top_k") or 0) * max(0, refine_seeds - fine_seeds)
-    return total
+    params = report.get("params") or {}
+    backend = evaluation.get("solver_backend") or params.get("solver") or "pymoo"
+    return str(backend), str(evaluation.get("algorithm") or "-")
 
 
 def _defender_text(report):
@@ -285,12 +323,12 @@ def _defender_text(report):
 def format_report(report, top=10):
     """结构化报告 → 终端文本（含两条强制红线，原样出现）。
 
-    同时支持**新旧两套报告结构**：新求解器有 `defender` / `recommendations` /
-    `evaluation.solver_backend`，旧版有 `opponent` / `top` / `evaluation.coarse…`。
-    两条路径都走同一份渲染，`--solver legacy` 也能看到该有的字段。
+    只渲染新求解器的报告结构：`defender` / `recommendations` /
+    `evaluation.solver_backend`（旧版报告的 `opponent` / `evaluation.coarse…` 随旧版
+    局部搜索一起移除，不再有第二套渲染分支）。
     """
     lines = []
-    backend, algorithm, is_pymoo = _detect_backend(report)
+    backend, algorithm = _detect_backend(report)
     params = report.get("params") or {}
     evaluation = report.get("evaluation") or {}
     name, units, buff = _defender_text(report)
@@ -300,37 +338,29 @@ def format_report(report, top=10):
     lines.append("守阵：%s  场景：%s  防御之力：%s  单位数：%s"
                  % (name, report.get("scene") or "?",
                     buff if buff is not None else "无", units))
-    if is_pymoo:
-        budget = evaluation.get("budget") or {}
-        lines.append("预算档位：%s  Worker：%s  种群/代数：%s/%s  零模板：%s"
-                     % (params.get("preset"), params.get("workers"),
-                        budget.get("pop_size"), budget.get("n_gen"),
-                        "是" if params.get("zero_template") else "否"))
-        lines.append("仿真场次：%s（缓存复用 %s，上限 %s）  共享内存：%s  总耗时：%ss"
-                     % (evaluation.get("sim_calls"), evaluation.get("cache_hits"),
-                        evaluation.get("max_sim_calls") if evaluation.get("max_sim_calls")
-                        is not None else "无",
-                        "开" if evaluation.get("shm_enabled") else "关",
-                        report.get("seconds")))
-        screen = evaluation.get("warm_screen") or {}
-        if screen.get("enabled"):
-            lines.append("热启动粗筛：评估 %s 套 / 共 %s 套（预算 %s 场，最好胜率 %s）"
-                         % (screen.get("evaluated"), screen.get("candidates"),
-                            screen.get("budget"), _fmt_rate(screen.get("best_win_rate"))))
-        warm = report.get("warm_start") or {}
-        lines.append("热启动：候选 %s 套，转基因组 %s 套（失败 %s）"
-                     % (warm.get("generated"), warm.get("converted"), warm.get("failed")))
-    else:
-        lines.append("预算档位：%s  Worker：%s  局部搜索：%s"
-                     % (params.get("preset"), params.get("workers"),
-                        "开（%s 轮）" % params.get("search", {}).get("rounds_run")
-                        if (params.get("search") or {}).get("enabled") else "关"))
-        lines.append("仿真场次约 %s  总耗时：%ss"
-                     % (_legacy_sims(report), report.get("timings", {}).get("total")))
+    budget = evaluation.get("budget") or {}
+    lines.append("预算档位：%s  Worker：%s  种群/代数：%s/%s  零模板：%s"
+                 % (params.get("preset"), params.get("workers"),
+                    budget.get("pop_size"), budget.get("n_gen"),
+                    "是" if params.get("zero_template") else "否"))
+    lines.append("仿真场次：%s（缓存复用 %s，上限 %s）  共享内存：%s  总耗时：%ss"
+                 % (evaluation.get("sim_calls"), evaluation.get("cache_hits"),
+                    evaluation.get("max_sim_calls") if evaluation.get("max_sim_calls")
+                    is not None else "无",
+                    "开" if evaluation.get("shm_enabled") else "关",
+                    report.get("seconds")))
+    screen = evaluation.get("warm_screen") or {}
+    if screen.get("enabled"):
+        lines.append("热启动粗筛：评估 %s 套 / 共 %s 套（预算 %s 场，最好胜率 %s）"
+                     % (screen.get("evaluated"), screen.get("candidates"),
+                        screen.get("budget"), _fmt_rate(screen.get("best_win_rate"))))
+    warm = report.get("warm_start") or {}
+    lines.append("热启动：候选 %s 套，转基因组 %s 套（失败 %s）"
+                 % (warm.get("generated"), warm.get("converted"), warm.get("failed")))
     for text in report.get("warnings") or ():
         lines.append("⚠ %s" % text)
     lines.append("")
-    source = report.get("recommendations") if is_pymoo else report.get("top")
+    source = report.get("recommendations") or report.get("top")
     rows = list(source or ())[:max(1, int(top or 10))]
     if not rows:
         lines.append("（没有搜出任何合法候选）")
@@ -366,8 +396,6 @@ def format_report(report, top=10):
                         holdout.get("seed_end") or (max(seeds) if seeds else "?"),
                         len(seeds)))
         detail = holdout.get("rows") or ()
-        if not detail and is_pymoo is False:
-            detail = []
         for row in detail[:max(1, int(top or 10))]:
             lines.append("  #%-3s %-8s %-16s %2d/%2d 场  %s"
                          % (row.get("rank"), _fmt_rate(row.get("win_rate")),
@@ -542,9 +570,6 @@ def _pool_format_report(report, top=10):
 
 def main_pool(args, progress):
     """--target pool 主流程：环境守阵池通用强阵 + 互补阵容包。"""
-    if args.solver == "legacy":
-        _log("solver=legacy 只用于 --target single；环境池请用 map_elites / pyribs / pymoo")
-        return 1
     solver = args.solver or "map_elites"
     if solver not in POOL_SOLVERS:
         _log("环境池后端不支持 %s（可选：%s）" % (solver, "、".join(POOL_SOLVERS)))
@@ -561,18 +586,25 @@ def main_pool(args, progress):
         options["iterations"] = int(args.iterations)
     if args.batch_size is not None:
         options["batch_size"] = int(args.batch_size)
+    # 池模式的 mode 口径：all 原样传（solve_pool 自己认 all/None 为「不限模式」），
+    # 其余先归一化成三套规范键；禁选同样走 effective_bans()（显式 + 持久化并集）。
+    pool_mode = args.mode or "all"
+    if str(pool_mode).strip().lower() not in ("all", "全部", "所有", "*"):
+        pool_mode = arena_config.normalize_mode(pool_mode)
     kwargs = {
         "capture_dir": args.capture_dir, "capture_file": args.capture_file,
-        "mode": args.mode or "all", "weight_mode": args.weight_mode,
+        "mode": pool_mode, "weight_mode": weight_mode_of(args),
         "max_opponents": args.max_opponents, "query": args.query,
         "solver": solver, "preset": args.preset, "workers": workers_of(args),
         "anchor_size": args.anchor_size, "portfolio_size": args.portfolio_size,
         "must_include_species": tuple(args.must_include or ()),
         "speed_margin_min": args.speed_margin_min, "affix": args.affix,
+        "benchmark_dir": benchmark_dir_of(args),
+        "bans": effective_bans(args),
         "banned_species": tuple(args.ban_species or ()),
         "banned_heroes": tuple(args.ban_heroes or ()),
         "banned_psychics": tuple(args.ban_psychics or ()),
-        "template_codes": tuple(args.user_codes or ()),
+        "template_codes": tuple(codes_of(args)),
         "template_file": args.templates,
         "zero_template": bool(args.zero_template),
         "holdout_seeds": args.holdout_seeds,
@@ -611,20 +643,41 @@ def _finish_pool(args, report, solver=None):
         _log("结构化报告已写入：%s" % os.path.abspath(args.json_out))
     return 0 if report.get("ok") else 2
 
+def benchmark_dir_of(args):
+    """战报胜阵目录：`--no-benchmark` 时显式 None（关掉来源 C 与环境先验）。
+
+    未给 `--benchmark-dir` 时返回 None，交由求解器的 `_default_benchmark_dir()` 按
+    「<仓库>/data/pvp_benchmarks 且 index.json 存在」兜底——CLI 不再硬编码仓库路径，
+    换个工作目录或换台机器也能正常工作。
+    """
+    if getattr(args, "no_benchmark", False):
+        return None
+    return getattr(args, "benchmark_dir", None)
+
+
 def _solve_kwargs(args, opponent):
-    """CLI 参数 → `solve_single` / `recommend.recommend` 共用关键字。"""
+    """CLI 参数 → `solve_single`（单守阵）/ `solve_pool`（环境池）共用关键字。
+
+    禁选用 `effective_bans()`：显式 --ban-* 与按模式持久化名单取并集（`--no-saved-bans`
+    时只保留显式值）；模式用 `resolve_mode()`：`all` 换算成 None，绝不把 all 交给
+    `normalize_mode`。
+    """
+    bans = effective_bans(args)
+    codes = codes_of(args)
     return {
         "opponent": opponent, "scene_name": args.scene,
         "capture_dir": args.capture_dir, "capture_file": args.capture_file,
         "capture_index": args.capture_index, "task": args.task,
-        "uid": args.uid, "name": args.name, "mode": args.mode,
+        "uid": args.uid, "name": args.name, "mode": resolve_mode(args),
+        "bans": bans,
         "banned_species": tuple(args.ban_species or ()),
         "banned_heroes": tuple(args.ban_heroes or ()),
         "banned_psychics": tuple(args.ban_psychics or ()),
         "must_include_species": tuple(args.must_include or ()),
         "speed_margin_min": args.speed_margin_min,
-        "affix": args.affix, "template_codes": tuple(args.user_codes or ()),
+        "affix": args.affix, "template_codes": tuple(codes),
         "template_file": args.templates,
+        "benchmark_dir": benchmark_dir_of(args),
         "holdout_seeds": args.holdout_seeds,
         "holdout_seed_start": args.holdout_seed_start,
         "top": args.top, "workers": workers_of(args), "preset": args.preset,
@@ -654,35 +707,6 @@ def _run_pymoo(args, opponent, progress):
         _log("求解失败：%s：%s" % (type(exc).__name__, exc))
         return 1
     return _finish(args, report, solver=args.solver or "pymoo")
-
-
-def _run_legacy(args, opponent, progress):
-    """走旧版 `recommend.recommend`（与 `recommend_attack.py` 完全等价）。
-
-    `--solver legacy` 时 `--pop-size/--n-gen/--max-sim-calls` 这些 pymoo 旋钮**不适用**，
-    改用同名同义的旧版预算参数（`--max-candidates/--coarse-seeds/--fine-top-k/--fine-seeds/`
-    `--no-search/--search-rounds/--search-elites`），保证「两条命令能给出同一份结果」。
-    """
-    from aoqi_sim import recommend as recommend_mod
-
-    kwargs = _solve_kwargs(args, opponent)
-    kwargs.update({
-        "max_candidates": args.max_candidates,
-        "coarse_seeds": args.coarse_seeds,
-        "fine_top_k": args.fine_top_k,
-        "fine_seeds": args.fine_seeds,
-        "enable_search": not bool(args.no_search),
-        "search_rounds": args.search_rounds,
-        "search_elites": args.search_elites,
-    })
-    try:
-        report = recommend_mod.recommend(solver="legacy", progress=progress, **kwargs)
-    except Exception as exc:                              # noqa: BLE001 - 给人话而不是栈
-        if os.environ.get("SOLVE_PVP_DEBUG"):
-            raise
-        _log("求解失败：%s：%s" % (type(exc).__name__, exc))
-        return 1
-    return _finish(args, report, solver="legacy")
 
 
 def _record_experience(args, report, target, solver):
@@ -735,7 +759,7 @@ def _finish(args, report, solver=None):
 
 
 def main(argv=None):
-    """CLI 入口：解析参数 → 分派到 pymoo / legacy 后端 → 打印 + 可选写 JSON。"""
+    """CLI 入口：解析参数 → 分派到单守阵 / 环境池后端 → 打印 + 可选写 JSON。"""
     args = build_parser().parse_args(argv)
     progress = (lambda text: None) if args.quiet else _log
     if args.solver is not None and args.solver not in SOLVERS:
@@ -746,7 +770,7 @@ def main(argv=None):
         # M2 交付的是 `--target single`（单守阵破阵）。两条路径共用同一套 `solve_single` 口径。
         return main_pool(args, progress)
     if args.solver in ("map_elites", "pyribs"):
-        _log("solver=%s 只用于 --target pool（环境守阵池通用强阵）；单守阵破阵请用 pymoo / legacy"
+        _log("solver=%s 只用于 --target pool（环境守阵池通用强阵）；单守阵破阵请用 pymoo"
              % args.solver)
         return 1
     opponent = None
@@ -756,8 +780,6 @@ def main(argv=None):
         except (OSError, ValueError) as exc:
             _log("对手 JSON 读取失败：%s" % exc)
             return 1
-    if args.solver == "legacy":
-        return _run_legacy(args, opponent, progress)
     return _run_pymoo(args, opponent, progress)
 
 

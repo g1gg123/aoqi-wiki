@@ -136,6 +136,13 @@ def robustness_of(stats, team_size=6, max_rounds_ref=20.0):
     rounds_value = (max(0.0, 1.0 - float(rounds) / ref)
                     if isinstance(rounds, (int, float)) and not isinstance(rounds, bool)
                     else 0.0)
+    # **权重口径不变**（0.50 / 0.30 / 0.20，锁在 `test_robustness_range_and_weights`）：
+    # `robustness` 是展示给用户的「稳健性」单一数值，改权重会让同一套阵容的历史稳健性
+    # 与新结果不可比。
+    #
+    # Phase 2B 的「饱和局区分度」改在**排序键**里做（`recommend_eval.sort_key` 的
+    # `speed_margin` 一级）：今日 51% 的求解出现 p=1.00 饱和时，排名靠 sort_key 决出，
+    # 那里加上速度裕度就够，不需要动这个展示口径。
     return (0.50 * first_value + 0.30 * max(0.0, alive_value)
             + 0.20 * min(1.0, rounds_value))
 
@@ -468,7 +475,7 @@ class SimulatorScorer(object):
             # 只反映第 1 条守阵，环境池模式下稳健性指标被单条守阵绑架。
             # 三条分量缺失（None）时不补值——拿不到先手证据就是没有证据，不拿 0.5 冒充。
             if len(per_defender) > 1:
-                for name in ("first_side_rate", "worst_alive", "avg_rounds"):
+                for name in ("first_side_rate", "worst_alive", "avg_rounds", "speed_margin"):
                     if name in weighted:
                         stats_merged[name] = round(float(merged.get(name) or 0.0), 9)
                     else:

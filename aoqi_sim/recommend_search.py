@@ -1,19 +1,21 @@
 # -*- coding: utf-8 -*-
-"""Phase 2：启发式局部搜索与对策优化（在 Phase 1 模板库候选之上做定向变异）。
+"""搜索领域工具箱：阵容骨架助手 + 对策标签 + 守阵特征 + 可变异算子（供新求解器复用）。
 
-做四件事
---------
-1. **三个搜索算子**（每步变异都先过轻量合法性预筛 + 规范代码去重，100% 合法才送评估）：
-   - position_swap：9 宫格站位微调（同排换位 / 跨排换位 / 移至空格；同步维护 links 携带与
-     transforms 目标格指向），并按守阵特征做定向启发式（敌方高威胁横排 / 首位对位、
-     bi=24 强敌限制下「极限战斗力最高 2 位」的分散）；
-   - counter_sub：单卡对策替换（保留核心骨架，替换 1–2 个灵活位；对策池由离线技能/词条文本自动标注）；
-   - skill_switch：技能与属性切换（英雄技 sc.h、通灵技 sc.p、元素/赋能技目标格 sc.ts、
-     幻元技自选属性下标 i）；
-2. **精英交叉** crossover：两个高分父代的站位骨架 / 灵活位 / 技能配置融合；
-3. **对策池**：扫描 output/roster.json（按本体归并皮肤取最强实例）+ 官方技能表与词条表文本，
-   自动标注 dispel / immunity / anti_stealth / shield_break / flex_meta 并缓存一次；
-4. **遥测**：每个算子的 generated / valid / deduped / rejected、有效候选数、耗时与对策池摘要。
+2026-12-07：旧版「局部搜索 / 爬山」主体（三档搜索预算表、难度自适应模式、按轮提案与
+遥测、阵型加成敏感度统计、`recommend()` 专用的候选筛选）已整体删除。本模块现在只保留
+**被新求解器真正调用**的部分：
+
+- 阵容骨架助手：`plan_of` / `main_slots` / `main_race_of` / `occupied_slots` /
+  `start_units` / `row_totals` / `strongest_row`；
+- 对策标签：`skill_texts` / `match_tags` / `build_counter_pool` / `counter_priorities`；
+- 守阵特征：`enemy_features`（`solver.runner` 用它算守阵机制、速度口径与对策标签）；
+- `SearchContext`：`candidate_of`（合法性预筛 + 规范代码去重，唯一出口）、领域算子
+  （`position_swap_plans` / `counter_sub_plans` / `skill_switch_plans` / `crossover_plans` /
+  `affix_switch_plans` / `speed_boost_plans` / `hero_guard_plans`），以及 `register` /
+  `set_search_preset` 两个入口。
+
+调用方：`aoqi_sim.solver.runner`（建上下文 + 注册热启动）、`aoqi_sim.solver.operators`
+（领域交叉与领域变异）、`aoqi_sim.solver.constraints`（对策标签与速度口径）。
 
 口径（与引擎逐格一致）
 ----------------------
@@ -28,9 +30,9 @@
 - 我方极限战斗力取背包 power_max（与 inputs._assemble 写进单位 power_max 的同一来源）；
   守方单位若缺 power_max，按图鉴口径 power_max.dictionary_power_max 补（与 fill_power_max 同源）。
 
-红线（与 Phase 1 同一套，不新增口径）
--------------------------------------
-搜索只产出**合法阵型代码**，不参与胜率承诺；排序仍由 recommend_eval 的
+红线（与求解器同一套，不新增口径）
+----------------------------------
+本模块只产出**合法阵型代码**，不参与胜率承诺；排序由 `aoqi_sim.solver.scorer` 的
 「Wilson 95% 置信下界 − 三项稳定性惩罚」决定。
 """
 import copy
@@ -58,43 +60,12 @@ OPERATOR_LABELS = {"position_swap": "站位微调", "counter_sub": "对策替换
                    "skill_switch": "技能切换", "crossover": "精英交叉",
                    "affix_switch": "阵型加成切换"}
 
-#: 三档搜索预算：rounds = 局部搜索轮数；elites = 每轮参战精英数；
-#: operators = 该档每轮各算子**总**配额（跨精英合计，不是每个精英各一份）。
-#: R2-B3：affix_switch 的配额刻意压得很小——fast 档本身只有 18 候选 + 3 种子粗筛，
-#: 一股脑塞进几十个 affix 变体会把原本的好候选挤出精评（Round 2 探针 A 的教训）。
-#: fast 只给 1 个精英试 2 档、standard 2 个、deep 4 个，总计新增评估量 < 5% 候选数。
-SEARCH_PRESETS = {
-    # 2026-12-03（B-4）：新增 speed_boost（抢先手换人）与 hero_guard（英雄技授予者护位）。
-    # 两者都是**条件触发型**算子（后手才出 / 授予者在前排才出），多数守阵下产出 0 套，
-    # 因此给出的配额很小，对 fast 档耗时的实际影响可忽略；standard/deep 各给 4–6 套。
-    # R2-REC-2（2026-12-05）：fast 档 `counter_sub` 从 0 提到 2 —— 只用这 2 个配额做**定向**
-    # 替换：优先把「我方拥有 + 阶位 >= 7 + 守阵库高频出场」但精英阵没带的核心本体换进来
-    # （见 `SearchContext.priority_cores`）。实测 2 套候选只增加约 1–2 s，远小于它带来的
-    # 覆盖度收益（否则高价值新核心永远进不了 fast 档的候选池）。
-    "fast": {"rounds": 1, "elites": 4,
-             "operators": {"position_swap": 8, "counter_sub": 2, "skill_switch": 0,
-                           "crossover": 0, "affix_switch": 1,
-                           "speed_boost": 2, "hero_guard": 2}},
-    "standard": {"rounds": 1, "elites": 8,
-                 "operators": {"position_swap": 16, "counter_sub": 12, "skill_switch": 10,
-                               "crossover": 0, "affix_switch": 4,
-                               "speed_boost": 6, "hero_guard": 4}},
-    "deep": {"rounds": 3, "elites": 10,
-             "operators": {"position_swap": 18, "counter_sub": 14, "skill_switch": 12,
-                           "crossover": 10, "affix_switch": 6,
-                           "speed_boost": 6, "hero_guard": 6}},
-}
-
-#: REC-3-4（2026-12-05）：`affix_switch` 在 fast 档也要覆盖**前 2 名精英**，
-#: 每个精英试「关键档位」（按 `affix_order` 排序后的前 N 档），并在报告里给出
-#: `affix_sensitivity`（同阵容不同档位的胜率极差），证明这一维度真的被评估过。
-AFFIX_ELITES = {"fast": 2, "standard": 2, "deep": 4}
-
-#: 每个精英试几档（fast 档只有 1 个运营商配额，所以这里只是「关键档位」上限）。
-AFFIX_LEVELS_PER_ELITE = {"fast": 2, "standard": 2, "deep": 2}
-
 #: 合法阵型加成档位（官方 `FormationAffixAttributeConfig` 的 0–9；只读静态表，绝不编造编号）。
-AFFIX_RANGE = tuple(range(10))
+#:
+#: 2026-12-07：原公开常量 `AFFIX_RANGE` 与旧版搜索预算（`SEARCH_PRESETS` /
+#: `AFFIX_ELITES` / `AFFIX_LEVELS_PER_ELITE`）一并删除；保留的 affix 算子仍需要这份
+#: 官方档位表，因此改用私有名（数值与 `solver/genome.py` 的 AFFIX_RANGE 完全一致）。
+_LEGAL_AFFIX_LEVELS = tuple(range(10))
 
 #: 对策标签（顺序即兜底优先级）
 #:
@@ -178,30 +149,6 @@ def _number(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def _candidate_speed_risk(value):
-    """候选/行 → `speed_risk`（优先 `stats.speed_risk`，退化到 `speed_margin` 现算）。
-
-    与 `recommend_eval.SPEED_SAFE_MARGIN` / `SPEED_RISK_BORDERLINE` 同源：这里只借用
-    `speed_risk_of` 这一个纯函数，不复制阈值常量，保证「saturated 模式只给 borderline
-    精英出抢先手变体」的判据与排序/报告完全一致。
-    """
-    if not isinstance(value, dict):
-        return None
-    risk = value.get("speed_risk")
-    if risk:
-        return risk
-    stats = value.get("stats") or {}
-    if stats.get("speed_risk"):
-        return stats["speed_risk"]
-    margin = stats.get("speed_margin")
-    if margin is None:
-        margin = value.get("speed_margin")
-    if isinstance(margin, bool) or not isinstance(margin, (int, float)):
-        return None
-    from .recommend_eval import speed_risk_of
-
-    return speed_risk_of(float(margin))
-
 
 #: M1（R2-B3）：复合属性查表键的解析直接复用 `combat_math.first_element_part`，
 #: 不在本模块维护第二份实现——两处判据一旦漂移，搜索期属性排序与引擎克制结算就会不同源。
@@ -224,158 +171,6 @@ def element_key(value):
         return ""
     part = first_element_part(text)
     return str(part or "").strip()
-
-
-#: R3-2（2026-12-05）：难度自适应搜索模式。
-#:
-#: 背景：fast 档原来对任何守阵都用同一套配额（skill_switch=0 / crossover=0 / counter_sub=2），
-#: 遇到高难守阵（如排位榜 1 NessAyy 的 buff_id=26 繁花成阵）时最高模拟胜率只有 0.30、
-#: Top1 holdout 0%；而饱和守阵（squeeas / bmz易，全员 100%）又会白跑一堆冗余换人。
-#: 现在按粗筛结果分三档：
-#:
-#: - hard：最高胜率 < ADAPTIVE_HARD_WIN_RATE（0.50）→ fast 档激活轻量定向
-#:   skill_switch(4) / crossover(2)，counter_sub 从 2 提到 4（多出来的 2 个配额只用于
-#:   针对敌方机制与场景 buff_id 的克制标签）；第 1 轮严格提升才触发第 2 轮爬山；
-#: - saturated：粗筛早停已触发且「全胜且干净」候选 >= ADAPTIVE_SATURATED_ALL_WIN（4）
-#:   → 精简配额：跳过冗余换人（counter_sub/skill_switch/crossover/hero_guard = 0），
-#:   只保留 position_swap 提存活/降回合、affix_switch 探敏感度、以及**仅对
-#:   speed_risk == "borderline" 的精英**触发 speed_boost；
-#: - normal：其余情形，沿用当前标准配额（逐字段零行为变化）。
-ADAPTIVE_MODES = ("hard", "normal", "saturated")
-ADAPTIVE_HARD_WIN_RATE = 0.50
-ADAPTIVE_SATURATED_ALL_WIN = 4
-ADAPTIVE_HARD_OVERRIDES = {"skill_switch": 4, "crossover": 2, "counter_sub": 4}
-ADAPTIVE_SATURATED_OVERRIDES = {"counter_sub": 0, "skill_switch": 0, "crossover": 0,
-                                "hero_guard": 0, "speed_boost": 2}
-#: hard 模式第 1 轮后严格提升才允许第 2 轮（fast 档上限 2 轮，不提升立刻停）。
-ADAPTIVE_HARD_MAX_ROUNDS = 2
-#: hard 模式第 2 轮的配额缩放系数。
-#:
-#: **实测定案：保持 1.0（不缩额）**。2026-12-05 在排位榜 1 `NessAyy`（`buff_id=26`）上
-#: 做过 A/B：第 2 轮半额（`0.5`）虽然把局部搜索从 31.4 s 压到 23.2 s、总耗时 107.3 → 101.3 s，
-#: 但 Top1 holdout 从 **40% 掉回 0%**（`top=[0.083, 0.083, 0.083, 0.0, 0.3, 0.1]`），
-#: 与关闭自适应（0%）持平——说明破阵提升完全来自第 2 轮的**全额**定向变异。
-#: 因此这里保留 1.0，第 2 轮沿用第 1 轮配额；「不提升即停」仍是硬护栏（不提升不会跑第 2 轮）。
-ADAPTIVE_HARD_ROUND2_SCALE = 1.0
-
-
-def adaptive_mode_of(rows, coarse_info=None, preset="fast"):
-    """当前评估结果 → `(模式, 证据 dict)`；纯函数、确定性。
-
-    判据顺序（先饱和后困难）：
-
-    1. `saturated`：粗筛早停触发 且 全胜且干净候选 >= `ADAPTIVE_SATURATED_ALL_WIN`；
-    2. `hard`：最高模拟胜率 < `ADAPTIVE_HARD_WIN_RATE`；
-    3. `normal`：其余。
-
-    证据里带阈值与实际读数，报告与单测都能直接复核「为什么判成这一档」。
-    """
-    info = coarse_info or {}
-    rates = []
-    for row in rows or ():
-        stats = (row or {}).get("stats") or {}
-        if not stats.get("valid"):
-            continue
-        value = stats.get("win_rate")
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            rates.append(float(value))
-    best = max(rates) if rates else 0.0
-    all_win = int(info.get("coarse_all_win") or 0)
-    early = bool(info.get("coarse_early_stop_triggered"))
-    evidence = {"preset": preset, "best_win_rate": best,
-                "coarse_all_win": all_win,
-                "coarse_early_stop_triggered": early,
-                "hard_threshold": ADAPTIVE_HARD_WIN_RATE,
-                "saturated_all_win_threshold": ADAPTIVE_SATURATED_ALL_WIN,
-                "rule": ("早停触发且全胜候选 >= %d 判 saturated；否则最高胜率 < %.2f 判 hard；"
-                         "其余 normal" % (ADAPTIVE_SATURATED_ALL_WIN, ADAPTIVE_HARD_WIN_RATE))}
-    if early and all_win >= ADAPTIVE_SATURATED_ALL_WIN:
-        return "saturated", evidence
-    if best < ADAPTIVE_HARD_WIN_RATE - 1e-9:
-        return "hard", evidence
-    return "normal", evidence
-
-
-def adaptive_budget(mode, preset="fast", search_params=None):
-    """模式 → `(算子配额覆写 dict, 轮数上限)`。
-
-    只对 `fast` 档应用覆写：standard/deep 本来就有 skill_switch/crossover 配额，再改会破坏
-    既有预算口径（任务书也只要求 fast 档激活）。其它档返回空覆写与原轮数，行为零变化。
-    """
-    params = search_params or {}
-    rounds = int(params.get("rounds") or 1)
-    if str(preset) != "fast":
-        return {}, rounds
-    if mode == "hard":
-        return dict(ADAPTIVE_HARD_OVERRIDES), max(rounds, ADAPTIVE_HARD_MAX_ROUNDS)
-    if mode == "saturated":
-        return dict(ADAPTIVE_SATURATED_OVERRIDES), max(1, rounds)
-    return {}, rounds
-
-
-def merge_search_budget(base, overrides=None):
-    """算子配额合并：以基础预算为底，覆写只改指定键（其它算子配额原样保留）。"""
-    merged = dict(base or {})
-    for key, value in (overrides or {}).items():
-        if key in OPERATORS:
-            merged[key] = int(value)
-    return merged
-
-
-def round_budget(budget, round_index, scale=ADAPTIVE_HARD_ROUND2_SCALE):
-    """某一轮的**实际**算子配额：第 0 轮原样；第 1 轮起按 `scale` 缩小（至少 1 个）。
-
-    R3-2「第 2 轮爬山精修」：第 1 轮已经做过全局定向探索，第 2 轮只在前 1 轮最优附近再推一把。
-    只对**原本配额 > 0** 的算子保留「至少 1」——原本被关掉的算子（例如 saturated 模式的
-    counter_sub=0）绝不会因为缩额而被重新打开。
-    """
-    budget = dict(budget or {})
-    if int(round_index or 0) <= 0:
-        return budget
-    scale = float(scale or 0.0)
-    if scale <= 0.0 or scale >= 1.0:
-        return budget
-    out = {}
-    for key, value in budget.items():
-        try:
-            quota = int(value)
-        except (TypeError, ValueError):
-            out[key] = value
-            continue
-        if quota <= 0:
-            out[key] = 0
-            continue
-        out[key] = max(1, int(math.ceil(quota * scale)))
-    return out
-
-
-def search_preset(name="standard", **overrides):
-    """三档搜索预算 + 单项覆写 → dict（非法档位抛 ValueError，中文原因）。"""
-    if name not in SEARCH_PRESETS:
-        raise ValueError("搜索预算档位只能是：%s（收到 %r）" % ("、".join(SEARCH_PRESETS), name))
-    preset = copy.deepcopy(SEARCH_PRESETS[name])
-    preset["preset"] = name
-    rounds = overrides.get("rounds")
-    if rounds is not None:
-        if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 0:
-            raise ValueError("搜索轮数应为非负整数（收到 %r）" % (rounds,))
-        preset["rounds"] = rounds
-    elites = overrides.get("elites")
-    if elites is not None:
-        if isinstance(elites, bool) or not isinstance(elites, int) or elites < 1:
-            raise ValueError("每轮精英数应为正整数（收到 %r）" % (elites,))
-        preset["elites"] = elites
-    operators = overrides.get("operators")
-    if operators:
-        merged = dict(preset["operators"])
-        for key, value in operators.items():
-            if key not in OPERATORS:
-                raise ValueError("未知搜索算子 %r（可选：%s）" % (key, "、".join(OPERATORS)))
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError("%s 的配额应为非负整数（收到 %r）" % (key, value))
-            merged[key] = value
-        preset["operators"] = merged
-    return preset
 
 
 # ---------------------------------------------------------------- 阵容骨架助手（纯函数）
@@ -703,26 +498,16 @@ class SearchContext(object):
         self.affix_lock = None
         self.seen_signatures = set()
         self.seen_codes = set()
-        self.affix_variants = []
         self.stats = dict((op, {"generated": 0, "valid": 0, "deduped": 0, "rejected": 0})
                           for op in OPERATORS)
         self.generated = 0
         self.valid = 0
         self.deduped = 0
         self.rejected = 0
-        self.seconds = 0.0
-        self.rounds = 0
-        self.per_round = []
-        self.notes = []
+        #: 预算档位名（`set_search_preset` 写入；`counter_sub_plans` 按 fast 档决定定向配额）。
+        #: 旧版爬山的轮数 / 每轮遥测（rounds / per_round / seconds / notes / adaptive_* /
+        #: real_guidance）只服务于已删除的 `propose` 与 `summary`，这里一并去掉。
         self.search_preset_name = None
-        # R3-2：难度自适应模式（由 recommend() 在粗筛后写入；None = 未启用自适应）
-        self.adaptive_mode = None
-        self.adaptive_evidence = {}
-        # R3-2（saturated）：speed_boost 只对 speed_risk == "borderline" 的精英触发
-        self.speed_boost_only_borderline = False
-        # R3-3：真实战报引导——{code: {"real_wins", "real_losses", "guided"}}
-        self.real_guidance = {}
-        self.real_guided_parents = []
 
     # ---- 基础信息 ------------------------------------------------------
     def _owned_powers(self):
@@ -1242,7 +1027,8 @@ class SearchContext(object):
         used = set(self.base_of(item["race"]) for item in start_units(plan))
         flexible.sort(key=lambda slot: (self.power_of(main_race_of(plan, slot) or 0), slot))
         proposals = []
-        core_quota = min(int(limit), CORE_SUB_QUOTA) if self.preset_name() == "fast" else 0
+        core_quota = (min(int(limit), CORE_SUB_QUOTA)
+                      if self._preset_name() == "fast" else 0)
         for base, name, count in self.priority_cores():
             if core_quota <= 0:
                 break
@@ -1544,15 +1330,16 @@ class SearchContext(object):
         - **显式锁定尊重**：`lock` 不为 None（用户 --affix K / 调用方写死档位）时一律返回 []，
           绝不擅自改用户指定的档位；
         - `current` 是父候选当前的档位（缺省按 0）；
-        - `order` 是候选档位顺序（缺省 AFFIX_RANGE 去掉当前档），已按「对守阵属性的克制收益」排好序，
+        - `order` 是候选档位顺序（缺省全部官方档位去掉当前档），已按「对守阵属性的克制收益」排好序，
           由调用方（propose）从 SearchContext 的守阵特征算出来，保证确定性；
         - 只产出**合法档位**（0–9，官方 FormationAffixAttributeConfig 口径），绝不编造编号。
         """
         if limit <= 0 or lock is not None:
             return []
         current = 0 if current is None else int(current)
-        candidates = [int(value) for value in (order if order is not None else AFFIX_RANGE)
-                      if int(value) in AFFIX_RANGE and int(value) != current]
+        candidates = [int(value)
+                      for value in (order if order is not None else _LEGAL_AFFIX_LEVELS)
+                      if int(value) in _LEGAL_AFFIX_LEVELS and int(value) != current]
         out = []
         for affix in candidates[:max(0, int(limit))]:
             out.append((copy.deepcopy(plan), "阵型加成 %d→%d" % (current, affix), affix))
@@ -1564,7 +1351,7 @@ class SearchContext(object):
         口径与 `_attribute_order` 同源（读 `restraint.coeffs` 的属性克制系数 × 官方
         `formation_affixes` 的加成描述）：攻击向档位（超物攻/超魔攻/暴击/破击）在己方属性
         克制守阵属性时优先，防御向档位（超防/防暴/格挡/闪避/命中/抵抗）在守阵属性克制己方时优先；
-        没有任何克制信息时退化成纯档位升序（`AFFIX_RANGE`），不引入随机性。
+        没有任何克制信息时退化成纯档位升序（`_LEGAL_AFFIX_LEVELS`），不引入随机性。
         """
         coeffs = ((self.src.get("restraint") or {}).get("coeffs") or {})
         enemy_elements = [element_key(item) for item in (self.enemy.get("elements") or {})]
@@ -1580,7 +1367,7 @@ class SearchContext(object):
         # 3 双防 / 5 防暴 / 9 格挡 / 7 闪避 偏守，6 命中+抵抗 视守方是否有闪避/护盾，0 无加成排最后。
         score = {}
         aggro = attack >= defense
-        for affix in AFFIX_RANGE:
+        for affix in _LEGAL_AFFIX_LEVELS:
             value = 0.0
             if affix in (1, 2, 4, 8):
                 value += 2.0 if aggro else 0.5
@@ -1592,7 +1379,7 @@ class SearchContext(object):
                 value += 0.0
             score[affix] = round(value, 6)
         # 当前生效档位本身没有意义（要探索的是「别的档」）：调用方会把它从顺序里剔掉
-        return sorted(AFFIX_RANGE, key=lambda affix: (-score.get(affix, 0.0), affix))
+        return sorted(_LEGAL_AFFIX_LEVELS, key=lambda affix: (-score.get(affix, 0.0), affix))
 
     def _own_elements(self, plan):
         """我方阵容的属性集合（按图鉴 attributes 首成分，缺省为空）——只用于 affix 顺序估算。"""
@@ -1607,259 +1394,24 @@ class SearchContext(object):
             out = [element_key(item) for item in (self.enemy.get("elements") or {})][:1]
         return [item for item in out if item]
 
-    # ---- 一轮提案 ------------------------------------------------------
-    def _affix_switch_round(self, plans, quota, sink):
-        """affix_switch 的每轮执行：只给排序最靠前的少数精英派生档位变体（防挤爆粗筛）。
+    # ---- 档位名（上下文元信息）-----------------------------------------
+    def _preset_name(self):
+        """当前搜索档位名（`set_search_preset` 写入；缺省按 standard 口径）。
 
-        返回 (produced, parents)；`self.affix_variants` 记下每一条「1→2 档」变体，
-        供报告统计「最终推荐里出现了几条由 affix 搜索产出的变体」。
+        2026-12-07：旧版爬山专用的公开方法 `preset_name()` 与搜索预算表一起删除；
+        保留的 `counter_sub_plans` 仍要按 fast 档决定「定向核心替换」配额，故改为私有读取。
         """
-        if quota <= 0 or not plans:
-            return 0, 0
-        limit = int(AFFIX_ELITES.get(self.preset_name(), AFFIX_ELITES["standard"]))
-        produced = 0
-        parents = 0
-        for candidate, plan in plans[:max(1, limit)]:
-            if produced >= quota:
-                break
-            current = candidate.get("affix")
-            current = 0 if current is None else int(current)
-            order = [value for value in self.affix_order(plan) if value != current]
-            moves = self.affix_switch_plans(plan, quota - produced, current=current,
-                                            lock=self.affix_lock, order=order)
-            got = 0
-            for moved, note, affix in moves:
-                built = self.candidate_of(moved, "affix_switch", candidate, note, affix=affix)
-                if built is None:
-                    continue
-                sink.append(built)
-                self.affix_variants.append({"code": built["code"], "affix": affix,
-                                            "from": current, "parent_code": candidate.get("code"),
-                                            "label": built.get("label")})
-                got += 1
-                produced += 1
-                if produced >= quota:
-                    break
-            if got:
-                parents += 1
-        return produced, parents
-
-    def preset_name(self):
-        """当前搜索档位名（预算里的 `preset`；缺省按 standard 口径）。"""
         return str(getattr(self, "search_preset_name", None) or "standard")
 
-    def _round_robin(self, streams, quota, operator, sink=None):
-        """轮转消费多个精英的方案流：每个精英轮流出 1 套，直到配额用满或全部流枯竭。
-
-        Phase 2 复审修复点：旧实现把整份剩余配额一次塞给第一套精英，search_elites>1 时
-        多精英池会退化成「只变异 Elite #1」（独立探针实测 8 套变异 100% 同一父代）。
-        现在先给每个精英各生成一份候选池，再按精英顺序轮流取，保证只要某个精英还能产出，
-        就不会被别的精英挤掉配额。
-        """
-        produced = 0
-        parents = set()
-        streams = [(candidate, list(plans)) for candidate, plans in streams]
-        while produced < quota and any(plans for _candidate, plans in streams):
-            progressed = False
-            for candidate, plans in streams:
-                if not plans:
-                    continue
-                if produced >= quota:
-                    break
-                moved, note = plans.pop(0)
-                progressed = True
-                built = self.candidate_of(moved, operator, candidate, note)
-                if built is not None:
-                    if sink is not None:
-                        sink.append(built)
-                    parents.add(str(candidate.get("code") or candidate.get("label")))
-                    produced += 1
-            if not progressed:
-                break
-        return produced, len(parents)
-
-    def propose(self, elites, round_index=0, budget=None):
-        """对精英集合做一轮变异，返回合法去重后的新候选（按算子配额，多精英轮转）。
-
-    R3-2：`speed_boost_only_borderline=True`（saturated 模式）时只对临界先手的精英出抢先手
-    变体；R3-3：父代命中「同守阵实战败阵」时记进 `real_guided_parents`（可审计）。
-        """
-        budget = dict(budget or {})
-        candidates = []
-        plans = []
-        # 精英行上的 speed_risk 与真实战报标记（candidate 本身不带 stats，所以先按 code 建表）
-        speed_risks = {}
-        for row in elites or ():
-            candidate = row.get("candidate") or row
-            plan = plan_of(candidate.get("lineup"))
-            code = candidate.get("code")
-            if code:
-                speed_risks[code] = (_candidate_speed_risk(row)
-                                     or _candidate_speed_risk(candidate))
-                guidance = self.real_guidance.get(code) or {}
-                if guidance.get("guided") and code not in self.real_guided_parents:
-                    self.real_guided_parents.append(code)
-            if plan.get("mains"):
-                plans.append((candidate, plan))
-        for operator in OPERATORS:
-            quota = int(budget.get(operator) or 0)
-            if quota <= 0 or not plans:
-                continue
-            produced = 0
-            parents = 0
-            if operator == "position_swap":
-                streams = [(candidate, self.position_swap_plans(plan, quota))
-                           for candidate, plan in plans]
-                produced, parents = self._round_robin(streams, quota, operator, candidates)
-            elif operator == "counter_sub":
-                streams = [(candidate, self.counter_sub_plans(plan, quota))
-                           for candidate, plan in plans]
-                produced, parents = self._round_robin(streams, quota, operator, candidates)
-            elif operator == "skill_switch":
-                streams = [(candidate, self.skill_switch_plans(plan, quota))
-                           for candidate, plan in plans]
-                produced, parents = self._round_robin(streams, quota, operator, candidates)
-            elif operator == "crossover":
-                streams = []
-                for index, (first_candidate, first_plan) in enumerate(plans):
-                    moves = []
-                    for second_candidate, second_plan in plans[index + 1:]:
-                        for moved, note in self.crossover_plans(first_plan, second_plan,
-                                                                quota):
-                            moves.append((moved, "%s×%s %s"
-                                          % (first_candidate.get("label") or "A",
-                                             second_candidate.get("label") or "B", note)))
-                    if moves:
-                        streams.append((first_candidate, moves))
-                produced, parents = self._round_robin(streams, quota, operator, candidates)
-            elif operator == "speed_boost":
-                eligible = plans
-                if self.speed_boost_only_borderline:
-                    eligible = [(candidate, plan) for candidate, plan in plans
-                                if speed_risks.get(candidate.get("code")) == "borderline"]
-                    self.notes.append("抢先手换人：saturated 模式只对 borderline 精英触发"
-                                      "（候选 %d / 合格 %d）" % (len(plans), len(eligible)))
-                streams = [(candidate, self.speed_boost_plans(plan, quota))
-                           for candidate, plan in eligible]
-                produced, parents = self._round_robin(streams, quota, operator, candidates)
-            elif operator == "hero_guard":
-                streams = [(candidate, self.hero_guard_plans(plan, quota))
-                           for candidate, plan in plans]
-                produced, parents = self._round_robin(streams, quota, operator, candidates)
-            elif operator == "affix_switch":
-                produced, parents = self._affix_switch_round(plans, quota, candidates)
-            # 遥测里记下「本轮该算子实际由几个不同精英产出过候选」
-            self.per_round.append({"round": round_index, "operator": operator,
-                                   "produced": produced, "parents": parents})
-            if operator == "affix_switch" and produced:
-                self.notes.append("阵型加成切换产出 %d 套（精英 %d）" % (produced, parents))
-            elif operator == "speed_boost" and produced:
-                self.notes.append("抢先手换人产出 %d 套（精英 %d）" % (produced, parents))
-            elif operator == "hero_guard" and produced:
-                self.notes.append("英雄技授予者护位产出 %d 套（精英 %d）" % (produced, parents))
-        self.rounds = max(self.rounds, round_index + 1)
-        return candidates
-
-    # ---- 遥测 ----------------------------------------------------------
-    def summary(self, seconds=None):
-        """报告用摘要：每算子 generated/valid/deduped/rejected + 总计 + 对策池/守阵特征。"""
-        if seconds is not None:
-            self.seconds = float(seconds)
-        operators = {}
-        for operator in OPERATORS:
-            stats = dict(self.stats.get(operator) or {})
-            for key in ("generated", "valid", "deduped", "rejected"):
-                stats.setdefault(key, 0)
-            stats["label"] = OPERATOR_LABELS.get(operator, operator)
-            operators[operator] = stats
-        return {"enabled": True, "rounds": self.rounds, "operators": operators,
-                "total_generated": self.generated, "total_valid": self.valid,
-                "total_deduped": self.deduped, "total_rejected": self.rejected,
-                "search_seconds": round(self.seconds, 3),
-                "counter_pool_summary": dict(self.pool.get("summary") or {}),
-                "counter_priorities": list(self.counter_priorities),
-                "enemy_features": dict((key, self.enemy.get(key)) for key in
-                                       ("defense_buff", "unit_count", "row_threat",
-                                        "depth_front", "rows", "elements", "tags",
-                                        "strongest_row")),
-                "mode": self.mode, "bans": self.bans.to_dict(),
-                "main_limit": self.main_limit, "link_limit": self.link_limit,
-                "per_round": list(self.per_round),
-                # R2-B3：affix 搜索遥测（只加不减；默认关闭时计数恒 0）
-                "affix_search": {"enabled": self.affix_lock is None,
-                                 "locked_affix": self.affix_lock,
-                                 "variants": len(self.affix_variants)},
-                "affix_variants": [dict(item) for item in self.affix_variants],
-                # R2-REC-2：fast 档定向核心替换的优先名单（守阵高频 + 高阶 + 我方拥有），
-                # 与 `core_sub` 的实际产出一起构成「新核心进没进搜索」的可审计证据
-                "priority_cores": [{"race": race, "name": name, "count": count}
-                                   for race, name, count in self.priority_cores()],
-                "core_sub_quota": CORE_SUB_QUOTA if self.preset_name() == "fast" else 0,
-                # R3-2：难度自适应模式的判定证据（None = 未启用 adaptive_search）
-                "adaptive_mode": self.adaptive_mode,
-                "adaptive_evidence": dict(self.adaptive_evidence),
-                "speed_boost_only_borderline": bool(self.speed_boost_only_borderline),
-                # R3-3：真实战报引导——父代命中「同守阵实战败阵」的 code 列表
-                "real_guided_parents": list(self.real_guided_parents),
-                "real_guidance": dict((code, dict(item)) for code, item in
-                                      (self.real_guidance or {}).items())}
-
-
-def affix_sensitivity(rows, variants=None, min_levels=2):
-    """同阵容不同阵型加成的**胜率极差**（REC-3-4，报告用；只读已评估结果）。
-
-    `rows` 是评估后的行（含 `stats.win_rate` 与 `candidate.affix`）；`variants` 是
-    `SearchContext.affix_variants`（每条带 `parent_code`/`affix`）。按**父代代码**分组：
-    同一父代下至少有 `min_levels` 个不同档位被评估过时，极差 = max(win_rate) − min(win_rate)。
-
-    返回 `{"levels": 组数, "max_gap": 极差, "groups": [...], "note": 中文说明}`；
-    没有足够样本时 `max_gap` 为 None（报告如实写「未测出」）。
-    """
-    by_parent = {}
-    meta = {}
-    for item in variants or ():
-        code = item.get("code")
-        if code:
-            meta[code] = (item.get("parent_code"), item.get("affix"))
-    for row in rows or ():
-        stats = row.get("stats") or {}
-        if not stats.get("valid"):
-            continue
-        code = row.get("code")
-        affix = row.get("affix")
-        parent = (row.get("parent_code") or (meta.get(code) or (None, None))[0]
-                  or row.get("signature") or code)
-        if affix is None:
-            continue
-        bucket = by_parent.setdefault(str(parent), {})
-        bucket[int(affix)] = float(stats.get("win_rate") or 0.0)
-    groups = []
-    for parent in sorted(by_parent):
-        levels = by_parent[parent]
-        if len(levels) < int(min_levels or 2):
-            continue
-        rates = sorted(levels.values())
-        groups.append({"parent": parent, "levels": sorted(levels),
-                       "rates": [levels[key] for key in sorted(levels)],
-                       "gap": rates[-1] - rates[0]})
-    gaps = [item["gap"] for item in groups]
-    out = {"levels": len(groups), "max_gap": (max(gaps) if gaps else None),
-           "groups": groups}
-    if gaps:
-        out["note"] = ("同一阵容换阵型加成后胜率极差 %.1f%%（%d 组样本）"
-                       % (100.0 * max(gaps), len(gaps)))
-    else:
-        out["note"] = "本次没有评到「同一阵容 ≥%d 个不同档位」，档位敏感度未测出" \
-                       % int(min_levels or 2)
-    return out
 
 def set_search_preset(context, preset):
-    """把预算档位名记到搜索上下文（affix_switch 的精英上限按档位取）。"""
+    """把预算档位名记到搜索上下文（`solver.runner` 与单测共用的公开入口，签名不变）。
+
+    新求解器只用它把预算档位名带进领域算子上下文；旧版爬山按档位决定每轮精英数与
+    配额上限的逻辑已随 `propose` / `summary` 一起删除。
+    """
     if context is not None:
         context.search_preset_name = str(preset or "standard")
     return context
 
 
-def propose_round(context, elites, round_index=0, budget=None):
-    """便捷入口：一轮提案（recommend 与单测共用同一条代码路径）。"""
-    return context.propose(elites, round_index=round_index, budget=budget)

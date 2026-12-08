@@ -64,6 +64,18 @@ EXPLORE_MUTATION_RATE = 0.30
 #: 「从零探索」一次最多换掉几只主力（大跨度，但别把好骨架全丢掉）
 EXPLORE_MAX_SWAP = 3
 
+#: 从零探索「换谁上场」时，环境先验（战报胜阵 + 守阵高频核心）的抽样偏置幅度。
+#:
+#: 权重 = `1 + EXPLORE_PRIOR_WEIGHT × prior(0~1)`，因此先验最高的本体被抽中的概率
+#: 约为「零先验」的 1.6 倍——**保留随机性**（低先验仍有机会），只做适度倾斜。
+EXPLORE_PRIOR_WEIGHT = 0.6
+
+#: 未锁定档位时，从零探索允许「上探」到参照档位之上多少级（防无依据刷高胜率）。
+#:
+#: 阵型加成档位越高，我方越强；模拟里没有任何依据支持「凭空升到 9 档」，
+#: 因此有模型侧参照（`constraints.affix`，通常是「与守阵同款」）时只留 2 级探索余量。
+AFFIX_EXPLORE_BAND = 2
+
 
 # ---------------------------------------------------------------- 基因组编解码
 
@@ -320,8 +332,22 @@ class LineupCrossover(Crossover):
             hero_skill_id=(rng.choice(heroes) if heroes else None),
             psychic_skill_id=(rng.choice(psychics) if psychics else None),
             transforms=tuple(donor.transforms),
-            affix=(int(other.affix) if rng.random() < 0.5 else int(donor.affix)),
+            affix=self._affix_of(donor, other, rng),
             link_slots=tuple(link_slots)).canonical()
+
+    def _affix_of(self, donor, other, rng):
+        """骨架重组时的阵型加成：**锁定优先**，未锁定时从两个父代里随机继承一档。
+
+        **P0 修复（2026-12-07）**：旧实现无条件在 `donor.affix` / `other.affix` 之间
+        随机取，完全不看 `search_context.affix_lock`——用户 `--affix K` 指定的档位会被
+        交叉操作悄悄改掉，等价于「显式档位在进化阶段被随机覆盖」。现在锁定生效时**严格
+        返回锁定值**，只有未锁定时才走父代随机继承（保持结构多样性）。
+        """
+        lock = getattr(self.search_context, "affix_lock", None)
+        if lock is not None:
+            return max(0, min(AFFIX_RANGE[-1], int(lock)))
+        return int(other.affix) if rng.random() < 0.5 else int(donor.affix)
+
 
     def _domain(self, first, second):
         """领域交叉：复用 `SearchContext.crossover_plans`（没有上下文时返回 None）。"""
@@ -566,7 +592,7 @@ class LineupMutation(Mutation):
             return None
         count = min(len(occupied), len(fresh), rng.randint(1, EXPLORE_MAX_SWAP))
         targets = rng.sample(occupied, count)
-        picks = rng.sample(fresh, count)
+        picks = self._prior_picks(fresh, count, rng)
         replaced_slots = set(int(slot) for slot in targets)
         swapped_out = set(int(slots[slot]) for slot in targets if slots[slot] is not None)
         for slot, base in zip(targets, picks):
@@ -590,13 +616,66 @@ class LineupMutation(Mutation):
             hero_skill_id=genome.hero_skill_id,
             psychic_skill_id=genome.psychic_skill_id,
             transforms=genome.transforms,
-            affix=(int(rng.choice(AFFIX_RANGE)) if rng.random() < 0.3
-                  else int(genome.affix or 0)))
+            affix=self._affix_for(genome, rng))
         try:
             return self.model.repair(candidate, seed=rng.randrange(1 << 20)).canonical()
         except Exception as exc:                       # noqa: BLE001 - 探索失败不算错
             self.log("求解器：从零探索修复失败（%s）" % (exc,))
             return None
+
+    def _prior_picks(self, fresh, count, rng):
+        """从「当前不在场上」的本体里抽 `count` 个用来替换主力。
+
+        **环境先验偏置**（Phase 2B）：`model.constraints.core_prior` 给的是
+        「战报胜阵 + 守阵环境里高频且我方拥有」的本体权重（已归一化到 0~1）。这里用
+        `1 + prior × EXP LORE_PRIOR_WEIGHT` 作抽样权重，**保留随机性**：
+        高先验的本体更容易被抽中，但低先验的仍有机会——多样性不能被先验吃掉。
+
+        没有先验（空 dict / 模型不提供）时退化成 `rng.sample`，与旧行为逐位相同。
+        """
+        items = [int(base) for base in (fresh or ())]
+        if count <= 0 or not items:
+            return []
+        prior = _core_prior_of(self.model)
+        if not prior:
+            return rng.sample(items, count)
+        weights = [1.0 + EXPLORE_PRIOR_WEIGHT * float(prior.get(base, 0.0))
+                   for base in items]
+        picked = []
+        pool = list(items)
+        pool_weights = list(weights)
+        for _ in range(min(int(count), len(pool))):
+            chosen = rng.choices(pool, weights=pool_weights, k=1)[0]
+            index = pool.index(chosen)
+            picked.append(chosen)
+            pool.pop(index)
+            pool_weights.pop(index)
+        return picked
+
+    def _affix_for(self, genome, rng):
+        """从零探索时的阵型加成：**锁定优先**，未锁定时才按 30% 概率随机换档。
+
+        **P0 修复（2026-12-07）**：旧实现无条件按 30% 概率改成 `rng.choice(0..9)`，
+        完全不看 `search_context.affix_lock`。于是用户 `--affix 6`（或调用方按「与守阵
+        同款」显式锁定档位）时，从零探索产出的子代仍会飘到 0–9 任意档位——既违背用户
+        指定，也会**凭空刷高**胜率（我方加成档位越高越强，模拟里没有任何依据）。
+
+        口径：
+
+        1. `search_context.affix_lock is not None` → **严格锁定**该值；
+        2. 没锁时允许 30% 概率换档（保留探索多样性，单测
+           `test_lineup_mutation_affix_switch_really_changes_affix` 依赖这一点）；
+        3. 未锁但模型自带档位（`model.constraints.affix`）时，换档上界不超过它 +2
+           （`AFFIX_EXPLORE_BAND`），禁止无依据一路飘到 9 虚刷胜率。
+        """
+        lock = getattr(self.search_context, "affix_lock", None)
+        if lock is not None:
+            return max(0, min(AFFIX_RANGE[-1], int(lock)))
+        current = int(getattr(genome, "affix", 0) or 0)
+        if rng.random() >= 0.3:
+            return current
+        band = _affix_band(self.model, current)
+        return int(rng.randrange(band[0], band[1] + 1))
 
     def _pool_bases(self):
         """背包里可上场的本体（按战力降序，取候选池前 60%）。"""
@@ -604,6 +683,45 @@ class LineupMutation(Mutation):
         ordered = sorted(pool, key=lambda item: (-float(item.power or 0.0), item.base_race_id))
         limit = max(1, int(round(len(ordered) * 0.6)))
         return [int(item.base_race_id) for item in ordered[:limit]]
+
+
+def _core_prior_of(model):
+    """模型的 `constraints.core_prior` → `{int 本体: float 权重}`（缺失时返回空）。"""
+    constraints = getattr(model, "constraints", None)
+    raw = getattr(constraints, "core_prior", None)
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    out = {}
+    for key, value in raw.items():
+        try:
+            race = int(key)
+            weight = float(value)
+        except (TypeError, ValueError):
+            continue
+        if weight > 0:
+            out[race] = weight
+    return out
+
+
+
+def _affix_band(model, current):
+    """从零探索允许的档位区间 `(lo, hi)`：围绕当前档位、且有模型侧参照时设上界。
+
+    没有模型参照（`model.constraints.affix` 取不到）时退回全局合法区间，
+    与旧行为一致；有参照时上界 = `max(current, 参照) + AFFIX_EXPLORE_BAND`，
+    下界不设额外限制（低档位只会更弱，不影响刷分风险）。
+    """
+    lo, hi = int(AFFIX_RANGE[0]), int(AFFIX_RANGE[-1])
+    reference = None
+    constraints = getattr(model, "constraints", None)
+    value = getattr(constraints, "affix", None)
+    if isinstance(value, int) and not isinstance(value, bool):
+        reference = int(value)
+    if reference is None:
+        return lo, hi
+    hi = max(lo, min(hi, max(current, reference) + AFFIX_EXPLORE_BAND))
+    return lo, hi
+
 
 
 # ---------------------------------------------------------------- 合法性判定（本体口径）

@@ -180,31 +180,33 @@ eq("默认请求体不含任何 M4 字段（逐字节向后兼容）",
 eq("默认扫榜请求体不含任何 M4 字段",
   Object.keys(D.sweepBody({ mode: "all", bans: {} })).join(","),
   "mode,weight_mode,max_candidates,seeds,top_k,bans");
-const m4body = D.recommendBody({ mode: "ranked", bans: {}, solver: "pymoo",
+const m4body = D.recommendBody({ mode: "ranked", bans: {}, solver: "pymoo_ga",
   mustInclude: "7788, 7789 7790", speedMargin: "80", zeroTemplate: true,
   collectExperience: true });
-eq("推荐请求带求解器后端", m4body.solver, "pymoo");
+eq("推荐请求带求解器后端", m4body.solver, "pymoo_ga");
 eq("推荐请求带必带精灵", m4body.must_include_species, [7788, 7789, 7790]);
 eq("推荐请求带先手速度余量", m4body.speed_margin_min, 80);
 eq("推荐请求带零模板开关", m4body.zero_template, true);
 eq("推荐请求带经验池开关", m4body.collect_experience, true);
-check("legacy 不写 solver 键",
-  !("solver" in D.recommendBody({ mode: "ranked", bans: {}, solver: "legacy" })));
+check("默认求解器 pymoo 不写 solver 键",
+  !("solver" in D.recommendBody({ mode: "ranked", bans: {}, solver: "pymoo" })));
+check("不给 solver 时也不写 solver 键",
+  !("solver" in D.recommendBody({ mode: "ranked", bans: {} })));
 check("经验池开关显式 false 也写进请求体",
   D.recommendBody({ mode: "ranked", bans: {}, collectExperience: false })
     .collect_experience === false);
 check("经验池开关未设置时不写键",
   !("collect_experience" in D.recommendBody({ mode: "ranked", bans: {} })));
-// M4-4②：`undefined` 与「没设置」等价（页面在默认 legacy 状态就传 undefined），
-// 保证默认请求体与旧版逐字节一致；显式 true/false 仍照常写键。
+// M4-4②：`undefined` 与「没设置」等价（页面在开关没被手动改过时就传 undefined），
+// 默认请求体不多发 collect_experience；显式 true/false 仍照常写键。
 check("undefined 经验池开关不写键",
   !("collect_experience" in D.recommendBody({ mode: "ranked", bans: {},
     collectExperience: undefined })));
-check("legacy + 显式 true 仍写键",
+check("显式 true 仍写键",
   D.recommendBody({ mode: "ranked", bans: {}, collectExperience: true })
     .collect_experience === true);
-check("legacy + 显式 false 仍写键",
-  D.recommendBody({ mode: "ranked", bans: {}, solver: "legacy", collectExperience: false })
+check("默认后端 + 显式 false 仍写键",
+  D.recommendBody({ mode: "ranked", bans: {}, solver: "pymoo", collectExperience: false })
     .collect_experience === false);
 check("扫榜 undefined 经验池开关不写键",
   !("collect_experience" in D.sweepBody({ mode: "all", bans: {},
@@ -219,25 +221,33 @@ const m4sweep = D.sweepBody({ mode: "all", bans: {}, solver: "map_elites",
 eq("扫榜请求带求解器后端", m4sweep.solver, "map_elites");
 eq("扫榜请求带互补阵容包套数", m4sweep.portfolio_size, 6);
 eq("扫榜请求带锚点池规模", m4sweep.anchor_size, 20);
+check("扫榜默认后端 pymoo 不写 solver 键",
+  !("solver" in D.sweepBody({ mode: "all", bans: {}, solver: "pymoo" })));
 check("互补阵容包默认 3 不写键",
   !("portfolio_size" in D.sweepBody({ mode: "all", bans: {} })));
 check("锚点池越界不写键",
   !("anchor_size" in D.sweepBody({ mode: "all", bans: {}, anchorSize: 3 })));
 
 const solverPayload = { python: { version: "3.10.9" }, solvers: [
-  { solver: "legacy", available: true }, { solver: "pymoo", available: false },
-  { solver: "map_elites", available: true }] };
+  { solver: "pymoo", available: false }, { solver: "map_elites", available: true }] };
 const state = D.solverState(solverPayload);
-eq("legacy 永远可用", state.isAvailable("legacy"), true);
 eq("缺依赖后端不可用", state.isAvailable("pymoo"), false);
 eq("依赖齐全后端可用", state.isAvailable("map_elites"), true);
+eq("能力表里没有的后端按不可用", state.isAvailable("unknown_backend"), false);
+eq("老服务端没有能力表时按可用宽容处理", D.solverState({}).isAvailable("pymoo"), true);
+eq("能力表为空数组时同样宽容", D.solverState({ solvers: [] }).isAvailable("map_elites"), true);
+eq("默认求解器是 pymoo", D.defaultSolver(), "pymoo");
+check("求解器选项只剩新后端（旧版局部搜索已移除）",
+  D.RECOMMEND_SOLVERS.concat(D.SWEEP_SOLVERS)
+    .every((item) => item.key === "pymoo" || item.key === "pymoo_ga" || item.key === "map_elites"));
 const options = D.solverOptions("single", solverPayload);
-eq("单守阵三个后端", options.length, 3);
-eq("不可用后端文案带提示", options[1].label, "pymoo NSGA-II（多目标帕累托）（需 .venv-solver）");
-eq("扫榜两个后端（legacy + 新后端）", D.solverOptions("sweep", solverPayload).length, 3);
+eq("单守阵两个后端（旧版局部搜索已移除）", options.length, 2);
+eq("单守阵后端顺序", options.map((item) => item.key).join(","), "pymoo,pymoo_ga");
+eq("不可用后端文案带提示", options[0].label, "pymoo NSGA-II（多目标帕累托）（需 .venv-solver）");
+eq("扫榜两个后端（都是新后端）", D.solverOptions("sweep", solverPayload).length, 2);
 eq("扫榜选项里有 map_elites",
   D.solverOptions("sweep", solverPayload).map((item) => item.key).join(","),
-  "legacy,map_elites,pymoo");
+  "map_elites,pymoo");
 
 const badges = D.solverBadges({ evaluation: { solver_backend: "pymoo", algorithm: "nsga2" },
   pareto_front: [{}, {}], archive_summary: { enabled: true, coverage: 0.4, num_elites: 12,

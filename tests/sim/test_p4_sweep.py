@@ -258,20 +258,31 @@ def test_sweep_cancel_event(ctx):
 
 # ---------------------------------------------------------------- CLI
 
-def test_sweep_cli_parser_and_codes():
-    from tools import sweep_attack
-    args = sweep_attack.build_parser().parse_args(
-        ["--mode", "legend", "--weight", "power", "--codes", "AQ1LEGEND,AQ2LEGEND",
-         "--codes", "AQ3LEGEND", "--max-candidates", "3", "--max-opponents", "10",
-         "--seeds", "1", "--jobs", "2", "--ban-species", "7532", "--json", "--out", "x.json"])
+def test_solve_pvp_cli_parser_and_codes():
+    """旧 tools/sweep_attack.py 已删除（2026-12-07），扫榜参数统一归 tools/solve_pvp.py。"""
+    import sys as _sys
+
+    here = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))), "tools")
+    if here not in _sys.path:
+        _sys.path.insert(0, here)
+    import solve_pvp
+
+    args = solve_pvp.build_parser().parse_args(
+        ["--target", "pool", "--mode", "legend", "--weight", "power",
+         "--codes", "AQ1LEGEND,AQ2LEGEND", "--codes", "AQ3LEGEND",
+         "--max-opponents", "10", "--ban-species", "7532", "--json-out", "x.json"])
     assert args.mode == "legend" and args.weight == "power"
-    assert args.max_candidates == 3 and args.max_opponents == 10
-    assert args.seeds == 1 and args.jobs == 2
-    assert sweep_attack.collect_codes(args) == ["AQ1LEGEND", "AQ2LEGEND", "AQ3LEGEND"]
+    assert args.max_opponents == 10
+    assert args.codes == ["AQ1LEGEND,AQ2LEGEND", "AQ3LEGEND"]
+    assert args.ban_species == [7532]
     # 默认值
-    defaults = sweep_attack.build_parser().parse_args([])
+    defaults = solve_pvp.build_parser().parse_args([])
     assert defaults.mode == "all" and defaults.weight == "rank"
-    assert defaults.max_candidates == 5 and defaults.seeds == sw.DEFAULT_SEEDS
+    # 旧版局部搜索的专属参数必须不再存在（防止有人把入口加回来）
+    import pytest as _pytest
+    with _pytest.raises(SystemExit):
+        solve_pvp.build_parser().parse_args(["--max-candidates", "3"])
 
 # ---------------------------------------------------------------- Phase 2：S1 all 模式分桶
 

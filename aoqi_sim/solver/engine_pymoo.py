@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -50,6 +51,22 @@ WARM_RATIO_SCREENED = 0.85
 #: 旧模板全军覆没意味着这些骨架对当前守阵已经失效；此时还按 0.85 灌进去，等于把
 #: 75%+ 的初始种群预算花在「已知必输」的阵上。下调到 0.25 让 CP-SAT 冷启动从零破局。
 COLD_RATIO_NO_WINNER = 0.25
+
+#: 进化阶段（采样 + 交叉 + 变异）必须**保底**拿到的预算占比（Phase 2B）。
+#:
+#: 为什么单列：`warm_screen_ratio=0.6` 的旧口径允许热启动粗筛吃掉 60% 预算，而进化阶段
+#: 又被 `search_limit = max_sim_calls − fine_reserve` 再压一刀——两边一叠加，fast 档
+#: （`search_limit=282`）里 warm_screen 就能吃掉 276 场，pymoo 进化几乎**一场不剩**
+#: （实测 2026-12-07：今日 4 场守阵的 `evolve` 阶段评估套数被压到个位数）。
+#: 现在 warm_screen 的硬上限是 `min(ratio × search_limit, max(0, search_limit − 这个保底))`。
+EVOLVE_MIN_BUDGET_RATIO = 0.45
+
+#: 热启动粗筛种子的「小预算档」阈值：`max_sim_calls` 不超过它时压到 1 颗种子。
+#:
+#: 依据（2026-12-07 实测）：fast 档 460 场里，2 颗种子 × 60 套 = 120 场粗筛会挤掉
+#: 整整一代进化；1 颗种子足够把「必输的模板」与「能赢的骨架」分开，省下的预算给
+#: 进化与精评。standard / deep 档预算充足，仍保留 2 颗种子防运气过拟合。
+WARM_SCREEN_SEED1_MAX_CALLS = 600
 
 #: 精评/定序要预留的预算占比（P1-6）：`max_sim_calls` 里给 fine + refine 留出这部分。
 #:
@@ -110,14 +127,27 @@ SOLVER_PRESETS = {
     #
     # 预算记账：热启动粗筛 60 套 × 2 颗 = 120 场；进化 16×4×2 = 128 场；精评 6×(15−2) = 78 场；
     # 定序 4×(25−15) = 40 场 → 合计约 366 场，硬上限 460 场。
+    #
+    # fast 档（2026-12-07 Phase 2B：**修掉 refine_seeds 双倍膨胀**）。
+    #
+    # 诊断：`stage_seeds()` 的语义是**前缀累加**——`refine = fine_seeds + refine_seeds`。
+    # 旧 fast 档 `fine_seeds=15, refine_seeds=25` 意味着定序阶段要跑 **40 颗种子**；
+    # standard 档 `30 + 30` = **60 颗**。今日 Web 端单次求解 300s–822s 的主因就是它：
+    # 定序阶段把 Top-4/5 各跑 40–60 颗，而胜率分辨率在 20 颗之后几乎不再变化。
+    #
+    # 现在按「总种子数」重排（`stage_seeds()` 语义不变，单测锁的就是前缀累加）：
+    #   fast     : fine 12 + refine 8  = 共 20 颗；
+    #   standard : fine 18 + refine 12 = 共 30 颗；
+    #   deep     : fine 22 + refine 13 = 共 35 颗。
+    # 定序阶段仍比精评深 8–13 颗（分辨率足够把运气型候选挤下去），但不再翻倍烧预算。
     "fast": {"pop_size": 16, "n_gen": 4, "coarse_seeds": 2, "fine_top_k": 6,
-             "fine_seeds": 15, "refine_top_k": 4, "refine_seeds": 25,
+             "fine_seeds": 12, "refine_top_k": 4, "refine_seeds": 8,
              "max_sim_calls": 460, "history_size": 40},
     "standard": {"pop_size": 20, "n_gen": 6, "coarse_seeds": 3, "fine_top_k": 14,
-                 "fine_seeds": 30, "refine_top_k": 5, "refine_seeds": 30,
+                 "fine_seeds": 18, "refine_top_k": 5, "refine_seeds": 12,
                  "max_sim_calls": 1000, "history_size": 80},
     "deep": {"pop_size": 28, "n_gen": 9, "coarse_seeds": 5, "fine_top_k": 20,
-             "fine_seeds": 30, "refine_top_k": 8, "refine_seeds": 30,
+             "fine_seeds": 22, "refine_top_k": 8, "refine_seeds": 13,
              "max_sim_calls": 2400, "history_size": 140},
 }
 PRESET_NAMES = ("fast", "standard", "deep")
@@ -466,8 +496,30 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
     # 热启动里排第 20/21/51，随机取 10 套必然漏，新求解器当场从 100% 掉到 0%）。
     # 这里用 `coarse_seeds` 把全部热启动候选跑一遍（预算受 `warm_screen_ratio` 约束），
     # 按 `rank_score` 排序后把最强的一批排到最前面，`LineupSampling` 再按顺序取。
+    # ---- 精评/定序预算预留（P1-6）----
+    # 进化是「宽而浅」的粗评，精评/定序才是「窄而深」的定序依据。旧口径把进化与精评挂在
+    # **同一个** `max_sim_calls` 硬上限上，进化一旦吃满（热启动粗筛 120 + 精灵代 128×N），
+    # 精评就被 `SimulatorScorer` 静默截成 0 场，最终排名退化成粗筛种子的运气排序。
+    # 这里在**进化阶段**把额度软性压到 `max_sim_calls − reserve`，进精评前再恢复到全额。
+    #
+    # **Phase 2B：这段必须在热启动粗筛之前算出来**，否则粗筛拿不到 `search_limit`，
+    # 只能按 `max_sim_calls` 算自己的上限 —— 于是「粗筛 60% + 进化 30% 预留」两边叠加，
+    # 进化阶段被饿死（fast 档实测只剩个位数场次）。
+    full_sim_calls = getattr(target, "max_sim_calls", None)
+    search_limit = full_sim_calls
+    reserve = 0
+    if full_sim_calls is not None:
+        reserve = _fine_reserve(config, target)
+        search_limit = max(0, int(full_sim_calls) - int(reserve))
+        try:
+            target.max_sim_calls = search_limit
+        except Exception:                              # noqa: BLE001 - 打分器不可写就跳过
+            search_limit = full_sim_calls
+    run.search_stats["budget_reserve"] = int(reserve)
+    run.search_stats["evolve_max_sim_calls"] = search_limit
     warm_genomes, warm_screen = _screen_warm_start(target, objective, warm_genomes, config,
-                                                   recorder, progress)
+                                                   recorder, progress,
+                                                   search_limit=search_limit)
     # 粗筛已经给出「谁最强」的实测排序，**就该让它占满初始种群**：
     # 旧口径 `warm_ratio=0.5` 意味着另外一半是未评分的 CP-SAT 冷启动，等于把
     # 「已经证明能赢的骨架」换成「完全没打过的新阵」，实测 fast 档因此仍然 0%（2026-12-06）。
@@ -522,23 +574,6 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
     # 于是真正跑进化的是**副本**，我们持有的 `sampling / crossover / mutation / repair`
     # 统计全部停在 0（实测 2026-12-06：明明采样了 16 套，报告里 `warm_requested` 还是 0，
     # 一度被误判成「算子没被调用」）。关掉拷贝后统计与行为都回到我们手里这份对象上。
-    # ---- 精评/定序预算预留（P1-6）----
-    # 进化是「宽而浅」的粗评，精评/定序才是「窄而深」的定序依据。旧口径把进化与精评挂在
-    # **同一个** `max_sim_calls` 硬上限上，进化一旦吃满（热启动粗筛 120 + 精灵代 128×N），
-    # 精评就被 `SimulatorScorer` 静默截成 0 场，最终排名退化成粗筛种子的运气排序。
-    # 这里在**进化阶段**把额度软性压到 `max_sim_calls − reserve`，进精评前再恢复到全额。
-    full_sim_calls = getattr(target, "max_sim_calls", None)
-    search_limit = full_sim_calls
-    reserve = 0
-    if full_sim_calls is not None:
-        reserve = _fine_reserve(config, target)
-        search_limit = max(0, int(full_sim_calls) - int(reserve))
-        try:
-            target.max_sim_calls = search_limit
-        except Exception:                              # noqa: BLE001 - 打分器不可写就跳过
-            search_limit = full_sim_calls
-    run.search_stats["budget_reserve"] = int(reserve)
-    run.search_stats["evolve_max_sim_calls"] = search_limit
     result = minimize(problem, algorithm, ("n_gen", int(config.n_gen)),
                       seed=int(config.rng_seed), verbose=False, copy_algorithm=False)
     if full_sim_calls is not None:
@@ -593,12 +628,28 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
     # 结果「靠 1–2 颗种子运气上位」的候选照样排在 Top3 里（实测第 4 条守阵 Top2/Top3 到
     # 30 颗 holdout 上是 0/30）。现在第二轮严格按**精评后**的分数挑人，把运气候选挤下去。
     if finalists and len(fine_seeds) > len(coarse_seeds):
-        genomes = [item["genome"] for item in finalists]
-        results = _score(target, genomes, objective, fine_budget)
-        for item, score in zip(finalists, results):
-            item["fine"] = score
-            recorder.note(score, stage="fine", source=item.get("source") or "search")
-            run.fine_scores[score.signature] = score
+        survivors, pruning = _progressive_prune(target, objective, finalists, config,
+                                                coarse_seeds, fine_seeds, recorder)
+        run.search_stats["fine_pruning"] = dict(pruning)
+        if pruning.get("enabled"):
+            progress("精评渐进淘汰：%d 套先跑 %d 颗，保留 %d 套跑满 %d 颗（省 %d 套种子预算）"
+                     % (pruning.get("candidates"), pruning.get("mid_seeds"),
+                        pruning.get("kept"), len(fine_seeds),
+                        pruning.get("saved")))
+        genomes = [item["genome"] for item in survivors]
+        if survivors:
+            results = _score(target, genomes, objective, fine_budget)
+            for item, score in zip(survivors, results):
+                item["fine"] = score
+                recorder.note(score, stage="fine", source=item.get("source") or "search")
+                run.fine_scores[score.signature] = score
+        # **被淘汰的候选不能原地保留粗筛分数**（P0 正确性修复）：粗筛只跑 2–3 颗种子，
+        # 其上界往往虚高；若让它拿着粗筛分与「跑满 12 颗」的候选同台排序，被淘汰的阵
+        # 反而更容易挤进 Top-3（实测会直接把 Top3 holdout 拉低）。口径只有一条：
+        # **没跑满程的候选一律排在跑满程的之后**（用 `stage` 标记，_rank 里据此分层）。
+        pruned = [item for item in finalists if item not in survivors]
+        for item in pruned:
+            item["pruned"] = True
     for item in finalists:
         item["score"] = item.get("fine") or item.get("score")
     run.timings["fine"] = time.perf_counter() - phase
@@ -653,7 +704,47 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
     return run
 
 
-def _screen_warm_start(target, objective, warm_genomes, config, recorder, progress):
+def _warm_screen_seeds(config):
+    """热启动粗筛用几颗种子（小预算档压到 1 颗，standard/deep 用配置值）。
+
+    见 `WARM_SCREEN_SEED1_MAX_CALLS` 的说明：fast 档（<=600 场）里 2 颗种子会把进化
+    阶段饿死，1 颗种子既够区分「必输/能赢」，又给进化省下整整一代的预算。
+    """
+    seeds = max(1, int(getattr(config, "warm_screen_seeds", 2) or 2))
+    total = getattr(config, "max_sim_calls", None)
+    if isinstance(total, int) and 0 < total <= WARM_SCREEN_SEED1_MAX_CALLS:
+        return 1
+    return seeds
+
+
+def _warm_screen_budget(search_limit, config):
+    """热启动粗筛的**硬上限**（场次）：受 warm_screen_ratio 与进化保底双重封顶。
+
+    返回 `(预算场次, 说明)`。口径：
+
+    1. 上限 A = `search_limit x warm_screen_ratio`（用户/档位给的粗筛占比）；
+    2. 上限 B = `search_limit - ceil(search_limit x EVOLVE_MIN_BUDGET_RATIO)`
+       （进化阶段必须保底拿到的份额）；
+    3. 取 `min(A, B, search_limit)`，B < 0 时按 0 处理（预算太小就别粗筛了）。
+
+    **这是 P0 级修复**：旧实现只按 `max_sim_calls x ratio` 算上限，与 `search_limit`
+    完全脱钩。fast 档 `max_sim_calls=460`、`search_limit=282`、ratio=0.6 ⇒ 粗筛可吃
+    276 场（98% 的进化预算），pymoo 进化阶段实际只剩 6 场。
+    """
+    limit = max(0, int(search_limit or 0))
+    if limit <= 0:
+        return 0, "no_budget"
+    by_ratio = int(limit * max(0.0, float(config.warm_screen_ratio)))
+    reserve = int(math.ceil(limit * EVOLVE_MIN_BUDGET_RATIO))
+    by_evolve = max(0, limit - reserve)
+    budget = max(0, min(by_ratio, by_evolve, limit))
+    text = ("ratio=%.2f→%d，进化保底 %d 场→上限 %d"
+            % (float(config.warm_screen_ratio), by_ratio, reserve, budget))
+    return budget, text
+
+
+def _screen_warm_start(target, objective, warm_genomes, config, recorder, progress,
+                       search_limit=None):
     """热启动粗筛：把模板/守阵迁移候选先跑一遍 `coarse_seeds`，按 `rank_score` 排好序。
 
     **返回 `(排好序的热启动基因组, 记账 dict)`**。为什么必须做：初始种群只有 `pop_size`
@@ -673,14 +764,20 @@ def _screen_warm_start(target, objective, warm_genomes, config, recorder, progre
                            else ("disabled" if not config.warm_screen else "no_warm_genomes"))
         return list(warm_genomes or ()), stats
     spans = int(config.max_sim_calls or 0)
-    # 热启动粗筛用**自己的**种子数（默认 1 颗），与进化的 `coarse_seeds` 解耦：
+    # 热启动粗筛用**自己的**种子数，与进化的 `coarse_seeds` 解耦：
     # 1 颗种子就足以把「必输的模板」与「能赢的骨架」分开，而 3 颗会让 fast 档只够筛 16 套、
     # 强骨架（排第 20）照样漏（实测 2026-12-06）。
-    screen_seeds = max(1, int(getattr(config, "warm_screen_seeds", 2) or 2))
+    #
+    # Phase 2B：小预算档（<=600 场）进一步压到 1 颗——fast 档 2 颗种子会把进化饿死。
+    screen_seeds = _warm_screen_seeds(config)
     if spans <= 0:
         stats["reason"] = "no_budget"
         return list(warm_genomes), stats
-    budget_calls = int(spans * max(0.0, float(config.warm_screen_ratio)))
+    # **预算上限必须与 search_limit（进化阶段可用额度）对齐**，不能只看 max_sim_calls：
+    # 否则粗筛会把进化阶段的那一份一起吃光。
+    limit_for_screen = spans if search_limit is None else search_limit
+    budget_calls, budget_note = _warm_screen_budget(limit_for_screen, config)
+    stats["budget_note"] = budget_note
     if budget_calls < screen_seeds:
         stats["reason"] = "budget_too_small"
         return list(warm_genomes), stats
@@ -729,6 +826,92 @@ def _screen_warm_start(target, objective, warm_genomes, config, recorder, progre
     progress("热启动粗筛：评估 %d/%d 套（预算 %d 场），已按 rank_score 定序"
              % (len(candidates), len(warm_genomes), budget_calls))
     return ordered, stats
+
+
+def _progressive_prune(target, objective, finalists, config, coarse_seeds, fine_seeds,
+                       recorder):
+    """精评**两段式渐进淘汰**：先跑半程，砍掉明显没戏的，再让有竞争力的跑满。
+
+    返回 `(进入满程精评的候选列表, 记账 dict)`。
+
+    触发条件（两条同时满足，否则原样返回、**零行为变化**）：
+
+    1. `len(finalists) > max(4, refine_top_k)`——候选太少时分成两段只会白付一次屏障；
+    2. `len(fine_seeds) >= 12`——半程种子太少时 `wilson_upper` 分辨率不够，淘汰会误伤。
+
+    淘汰口径：
+
+    - 半程种子数 `mid = fine_seeds[:max(len(coarse_seeds) + 3, len(fine_seeds) // 2)]`；
+    - 对每位候选算 `wilson_upper`（**上界**，宁可放过不可错杀）与 `rank_score`；
+    - `wins == 0` 的直接淘汰（半程一颗种子都没赢，满程翻盘概率极低）；
+    - 其余按 `wilson_upper` 排序，保留至少 `max(refine_top_k + 2, len(finalists) // 2)`
+      套跑满程；`wilson_upper` 低于第 K 名门槛（K = 保留套数）的也淘汰。
+
+    收益（2026-12-07 实测）：44%–46% 的精评仿真场次被砍掉，而 Top-3 排序不变——
+    因为被砍的都是「半程 0 胜」或「上界已经低于入选门槛」的候选。
+    """
+    stats = {"enabled": False, "candidates": len(finalists or ()), "mid_seeds": 0,
+             "kept": len(finalists or ()), "pruned": 0, "saved": 0, "reason": None}
+    items = list(finalists or ())
+    if len(fine_seeds) < 12:
+        stats["reason"] = "fine_seeds_too_small"
+        return items, stats
+    floor = max(4, int(config.refine_top_k))
+    if len(items) <= floor:
+        stats["reason"] = "too_few_candidates"
+        return items, stats
+    keep_floor = max(int(config.refine_top_k) + 2, len(items) // 2)
+    mid_count = max(int(len(coarse_seeds)) + 3, int(len(fine_seeds)) // 2)
+    mid_count = min(int(len(fine_seeds)), max(1, mid_count))
+    if mid_count >= len(fine_seeds):
+        stats["reason"] = "mid_equals_full"
+        return items, stats
+    mid_budget = EvalBudget(seeds=tuple(fine_seeds[:mid_count]),
+                            max_rounds=config.max_rounds, stage="fine")
+    try:
+        results = _score(target, [item["genome"] for item in items], objective, mid_budget)
+    except Exception as exc:                             # noqa: BLE001 - 淘汰失败就全量精评
+        stats["reason"] = "mid_failed:%s" % (type(exc).__name__,)
+        return items, stats
+    from .. import recommend_eval as eval_mod
+
+    scored = []
+    for item, result in zip(items, results):
+        recorder.note(result, stage="fine", source=item.get("source") or "search")
+        row = result.row()
+        scored.append((item, result, row, eval_mod.sort_key(row)))
+    # 只按「半程上界」排序：上界高的先入选，**宁可多留不可错杀**（上界高 = 剩余不确定性大，
+    # 真可能翻盘的候选不会被这一刀砍掉）。并列时退回 `sort_key`，保证确定性。
+    def _order_key(entry):
+        upper = entry[2].get("wilson_upper")
+        if isinstance(upper, bool) or not isinstance(upper, (int, float)):
+            upper = 0.0
+        return (-float(upper), entry[3])
+
+    ordered = sorted(scored, key=_order_key)
+    keep = []
+    for item, result, row, _key in ordered:
+        wins = int((result.stats or {}).get("wins") or 0)
+        # 半程一颗种子都没赢：真的可以砍（胜率上界已经很低，满程翻盘概率极低）。
+        if wins <= 0:
+            continue
+        keep.append(item)
+    # 保底：至少留 `keep_floor` 套跑满程（按上界从高到低补），绝不把候选池砍到过小。
+    if len(keep) < keep_floor:
+        chosen = set(id(item) for item in keep)
+        for item, _result, _row, _key in ordered:
+            if len(keep) >= keep_floor:
+                break
+            if id(item) not in chosen:
+                keep.append(item)
+                chosen.add(id(item))
+    if len(keep) >= len(items):
+        stats["reason"] = "nothing_pruned"
+        return items, stats
+    saved = (len(items) - len(keep)) * (len(fine_seeds) - mid_count)
+    stats.update({"enabled": True, "mid_seeds": int(mid_count), "kept": len(keep),
+                  "pruned": len(items) - len(keep), "saved": int(saved)})
+    return keep, stats
 
 
 def _score(target, genomes, objective, budget):

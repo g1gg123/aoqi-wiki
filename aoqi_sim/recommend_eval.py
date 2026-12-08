@@ -412,7 +412,7 @@ def sort_key(row, coarse_stage=False):
     """
     stats = row.get("stats") or {}
     if not stats.get("valid"):
-        return (1, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, str(row.get("signature") or ""))
+        return (1, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, str(row.get("signature") or ""))
     avg_rounds = stats.get("avg_rounds")
     avg_alive = stats.get("avg_alive")
     win_rate = float(stats.get("win_rate") or 0.0)
@@ -437,6 +437,14 @@ def sort_key(row, coarse_stage=False):
     first_rate_key = -_round(first_side_rate, 6) if first_side_rate is not None else 2.0
     worst_alive = stats.get("worst_alive")
     worst_alive_key = -(_round(worst_alive, 6) if worst_alive is not None else -1e9)
+    # Phase 2B（饱和局区分度）：今日 51% 的求解出现 `p=1.00`（wins == total）饱和，
+    # 此时 rank_score / wilson_lower / win_rate 三项**全部并列**，排序只能靠后手。
+    # 在最后一级（signature 之前）插入「速度裕度」优先键：同为 100% 全胜时，
+    # 速度裕度越高 = 先手越稳、越不依赖后手翻盘，是真实的稳健性差异。
+    # 缺 `speed_margin` 时给最差哨兵（不猜），保证有证据的排在没证据的前面。
+    speed_margin = stats.get("speed_margin")
+    speed_key = (-_round(speed_margin, 6) if isinstance(speed_margin, (int, float))
+                 and not isinstance(speed_margin, bool) else 1e9)
     return (0,
             -_round(row.get("rank_score", rank_score(stats))),
             -_round(stats.get("wilson_lower")),
@@ -446,6 +454,7 @@ def sort_key(row, coarse_stage=False):
             worst_alive_key,
             rounds_key,
             -(_round(avg_alive, 6) if avg_alive is not None else -1e9),
+            speed_key,
             elite,
             str(row.get("signature") or ""))
 
@@ -1539,6 +1548,10 @@ def build_input(cache, code, affix=None, mode=None, bans=None):
 def _build_input(cache, code, affix=None, mode=None, bans=None):
     """`build_input` 的实现体（不加记忆化，便于单测直接比对两种口径）。
 
+    攻方阵型加成（2026-12-07 修 bug）：`affix` 为 None 时按**攻方阵型代码顶层 a** 取，取不到才是 0；
+    绝不使用 `cache.affix`（那是**守阵**的 addpi）。守方（right）仍用 `cache.affix`，不受影响。
+    `sources.left_spec.affix_source` 记录这个值的来源（explicit / code / zero）。
+
     唯一有意的差别：`sources.left_spec.unit_roles` 不填（那是给前端预览用的角色表，
     只影响 `sources` 报告字段，不影响战斗）。其余步骤逐步镜像 `pvp_input`：
     我方合法性 → 场景 → 排位防御之力 → `from_formation` → 人数校验 → `fill_initial` → sources。
@@ -1556,7 +1569,14 @@ def _build_input(cache, code, affix=None, mode=None, bans=None):
                           % (_rule.label, _rule.scene, scene_name))
     if scene_name not in lineup_mod.PVP_SCENES:
         raise LineupError("PVP 场景只能是：%s" % "、".join(lineup_mod.PVP_SCENES))
-    left_affix = cache.affix if affix is None else int(affix)
+    # 攻方阵型加成（2026-12-07 修 bug）：优先级严格为「显式 affix > 攻方代码顶层 a > 0」。
+    # 旧实现 affix 为 None 时拿 **cache.affix（守阵档位）** 当攻方档位——攻方绝不能默认偷用
+    # 守阵 addpi；守方仍然用 cache.affix（right 那行不变）。
+    left_affix, left_affix_source = lineup_mod.resolve_left_affix(
+        explicit=None if affix is None else affix, code=code)
+    # 报告口径：这里把「取不到档位、按 0 算」记成 'zero'（评估层旧称），
+    # `lineup.pvp_input` 的同一字段用的是 'default'；两者都表示「代码里没有合法 a」。
+    left_affix_source = "zero" if left_affix_source == "default" else left_affix_source
     relation_warnings = []
     errors = lineup_mod._validate_decoded_formation(src, code, roster, None,
                                                     warnings=relation_warnings, extras=None,
@@ -1608,7 +1628,8 @@ def _build_input(cache, code, affix=None, mode=None, bans=None):
     sources = inp.setdefault("sources", {})
     if defense_buff_record is not None:
         sources["defense_buff"] = {"1": defense_buff_record}
-    sources["left_spec"] = {"affix": left.get("affix", 0), "scene_plugins_off": [],
+    sources["left_spec"] = {"affix": left.get("affix", 0), "affix_source": left_affix_source,
+                            "scene_plugins_off": [],
                             "scene_plugins_add": [], "extras": [], "unit_roles": None,
                             "panel_info": {}}
     merged_power_max = dict(cache.enemy_power_max)
@@ -1947,8 +1968,12 @@ def worker_eval(job):
         raise RuntimeError("Worker 未初始化：请先调用 worker_init(config)")
     cache = _WORKER["cache"]
     inputs = _WORKER["inputs"]
-    affix = job.get("affix")
-    key = (job["code"], cache.affix if affix is None else int(affix))
+    # 攻方档位（2026-12-07）：显式 > 攻方代码 a > 0，**不再**回落到 cache.affix（守阵档位）。
+    # 缓存键用**解析出的生效值**，不再留 None 歧义：同一 Worker 里「没给」与「显式给代码档位」
+    # 现在必然装配出同一份输入，键也必须相同，否则会白装配两遍。
+    effective, _affix_source = lineup_mod.resolve_left_affix(
+        explicit=job.get("affix"), code=job["code"])
+    key = (job["code"], effective)
     started = time.perf_counter()
     seeds = list(job.get("seeds") or ())
     inp = inputs.get(key)
@@ -2008,10 +2033,13 @@ def worker_verify(job):
     code = job["code"]
     affix = job.get("affix")
     started = time.perf_counter()
-    effective = cache.affix if affix is None else int(affix)
+    # 攻方档位（2026-12-07）：显式 > 攻方代码 a > 0；旧实现在 affix 为 None 时偷用 cache.affix，
+    # 会让「完整 pvp_input 口径」与「缓存装配口径」在攻方档位上一起错，复验反而看不出问题。
+    effective, affix_source = lineup_mod.resolve_left_affix(explicit=affix, code=code)
     out = {"index": job["index"], "label": job.get("label"), "pvp_input_ok": False,
            "roundtrip_ok": roundtrip_ok(code), "mismatch": None, "error": None,
-           "affix": effective, "build_seconds": 0.0}
+           "affix": effective, "affix_source": affix_source, "build_seconds": 0.0}
+    # 作为**显式值**传给下游：不让 pvp_input 再走「读代码」的回落，两条口径才严格可比。
     left = {"affix": effective, "scene_plugins_off": [], "scene_plugins_add": []}
     try:
         full_inp, _warnings, _formation = lineup_mod.pvp_input(
@@ -2024,7 +2052,8 @@ def worker_verify(job):
     out["pvp_input_ok"] = True
     try:
         with memoized_registry():
-            cached_inp, _warnings = _build_input(cache, code, affix,
+            # 显式传解析出的生效值（不是原始 affix=None）：让两条口径都按同一个档位装配。
+            cached_inp, _warnings = _build_input(cache, code, effective,
                                                  mode=_WORKER.get("mode"),
                                                  bans=_WORKER.get("bans"))
     except Exception as exc:                          # noqa: BLE001
@@ -2329,9 +2358,20 @@ class JobRunner(object):
 
     @staticmethod
     def _job_memo_key(job):
+        """逐场结果复用的键 = (代码, **生效**攻方档位, 回合上限)。
+
+        2026-12-07：档位键不再留 None 歧义——`affix=None` 与「显式给出代码里的那个档位」
+        装配出的输入逐字段相同（见 `_build_input` 的解析优先级），键也必须相同，否则同一套
+        输入会在 holdout / 基线之间被重复跑一遍。解析失败时退回原值（让真正的报错发生在装配阶段）。
+        """
         affix = job.get("affix")
         limit = job.get("max_rounds")
-        return (job.get("code"), None if affix is None else int(affix),
+        try:
+            effective, _source = lineup_mod.resolve_left_affix(
+                explicit=affix, code=job.get("code"))
+        except Exception:                            # noqa: BLE001 - 非法值交给装配阶段报中文错
+            effective = affix
+        return (job.get("code"), effective,
                 None if limit is None else int(limit))
 
     def _run_memoized_inprocess(self, jobs):

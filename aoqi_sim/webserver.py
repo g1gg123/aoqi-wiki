@@ -37,7 +37,6 @@ from . import arena_jobs
 from . import avatar_jobs
 from . import forms as forms_mod
 from . import model_jobs, model_sync
-from . import recommend as recommend_mod
 from . import recommend_eval as recommend_eval_mod
 from . import recommend_jobs as recommend_jobs_mod
 from . import recommend_sweep as recommend_sweep_mod
@@ -2588,16 +2587,15 @@ def _recommend_solvers():
                   "hint": "求解器包不可用：%s" % (exc,)}
     hint = str(report.get("hint") or "")
     rows = []
+    #: 2026-12-07：旧版局部搜索已移除，能力表只列新求解器后端（kind 恒为 solver）。
     for name, deps, note in (
-            ("legacy", (), "旧版启发式搜索（无需任何额外依赖）"),
             ("pymoo", ("pymoo", "ortools"), "pymoo NSGA-II 多目标进化（单守阵破阵 / 环境池）"),
             ("pymoo_ga", ("pymoo", "ortools"), "pymoo GA 单目标进化（单守阵破阵）"),
             ("map_elites", ("ribs", "ortools"), "pyribs MAP-Elites 质量多样性（环境池互补阵容包）"),
             ("pyribs", ("ribs", "ortools"), "pyribs 的别名（与 map_elites 同一后端）")):
         missing = [item for item in deps if not report.get(item)]
-        rows.append({"solver": name, "available": not missing, "kind": "legacy" if not deps
-                     else "solver", "requires": list(deps), "missing": missing,
-                     "note": note})
+        rows.append({"solver": name, "available": not missing, "kind": "solver",
+                     "requires": list(deps), "missing": missing, "note": note})
     return {
         "ok": True,
         "available": True,
@@ -2608,14 +2606,14 @@ def _recommend_solvers():
         "missing": list(report.get("missing") or ()),
         "hint": hint,
         "solvers": rows,
-        "defaults": {"recommend": "legacy", "sweep": "legacy"},
+        "defaults": {"recommend": recommend_jobs_mod.DEFAULT_SOLVER,
+                     "sweep": recommend_jobs_mod.DEFAULT_SOLVER},
         # 两条红线的原样声明（前端在求解器面板上也照样展示一次）
         "redlines": list(arena_config.REDLINES),
         "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
         "experience": {"default_subdir": os.path.join("data", "pvp_experience"),
-                       "collect_default": "solver" if any(
-                           row["available"] for row in rows if row["solver"] != "legacy")
-                       else "off"},
+                       "collect_default": ("solver" if any(row["available"] for row in rows)
+                                           else "off")},
     }
 
 
@@ -2811,8 +2809,29 @@ def _recommend_job_get(sim, program_dir, job_id):
     return job
 
 
+def _reject_unknown_solver(body, kind):
+    """显式给了不认识的 solver → 400，绝不静默换成默认后端。
+
+    旧版局部搜索（模板扫榜 / 爬山）已整体删除。前端 localStorage 里残留的旧值或旧脚本
+    仍可能把它传上来：这里要给出可读原因（中文），而不是悄悄用 pymoo 跑出另一套结果。
+    """
+    if not isinstance(body, dict):
+        return
+    value = body.get("solver")
+    if value is None or not str(value).strip():
+        return
+    text = str(value).strip().lower()
+    choices = (recommend_jobs_mod.SWEEP_SOLVERS if kind == "sweep"
+               else recommend_jobs_mod.RECOMMEND_SOLVERS)
+    if text in choices:
+        return
+    raise WebDataError("求解器后端 %r 不受支持；旧版局部搜索已移除，请使用 pymoo"
+                       "（可选：%s）" % (value, "、".join(choices)))
+
+
 def _recommend_job_start(sim, body, headers, program_dir, kind):
     _check_local_origin(headers)
+    _reject_unknown_solver(body, kind)
     manager = _recommend_manager(sim, program_dir)
     try:
         if kind == "sweep":

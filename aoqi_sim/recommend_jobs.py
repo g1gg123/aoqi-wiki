@@ -4,7 +4,7 @@
 三块内容
 --------
 1. **单守阵推荐任务**：fast / standard / deep 三档预算、mode、禁选、目标守阵（守阵库 ID、
-   实时守阵对象或自定义守阵 JSON）→ 后台线程跑 recommend.recommend，实时进度与取消；
+   实时守阵对象或自定义守阵 JSON）→ 后台线程跑新求解器 `aoqi_sim.solver.runner.solve_single`，实时进度与取消；
 2. **批量扫榜任务**：mode / weight_mode / 候选代码或模板 Top N / max_opponents / seeds →
    后台线程跑 recommend_sweep.sweep，实时进度与取消；
 3. **养成差异提醒器 analyze_build_gaps()**：读 output/roster.json（或直接给 roster dict），
@@ -25,7 +25,6 @@ import uuid
 from . import arena as arena_mod
 from . import arena_config
 from . import lineup as lineup_mod
-from . import recommend as recommend_mod
 from . import recommend_candidates as cand_mod
 from . import recommend_eval as eval_mod
 from . import recommend_sweep as sweep_mod
@@ -42,25 +41,27 @@ DEFAULT_BUDGET = "standard"
 
 #: 推荐/扫榜结果的强制红线（原样输出）
 REDLINES = list(arena_config.REDLINES)
-DISCLAIMERS = ["模拟参考（Wilson 95% 置信区间 + 相对排序），不承诺真实胜率",
-               arena_config.REDLINE_PROGRESSION]
+#: 强制声明直接取 arena_config 的**唯一来源**（旧版局部搜索删除后不再各写一份）
+DISCLAIMERS = list(arena_config.DISCLAIMERS)
 
 MAX_JOBS = 40                      # 内存里最多保留的任务数（超过丢最老的已结束任务）
 JOB_ID_RE_LEN = 12
 
 #: holdout 种子数上限（Phase 2 / P2-5）：默认 0 = 不做独立验证（不增加线上默认耗时）；
-#: 显式传 1–100 时才跑，起点由 recommend() 的 holdout_seed_start（默认 1000）决定。
+#: 显式传 1–100 时才跑，起点由求解器的 holdout_seed_start（默认 1000）决定。
 HOLDOUT_SEEDS_MAX = 100
 
 # M4（2026-12-06）：求解器后端与经验池
 # ----------------------------------------------------------------
-#: 单守阵推荐认的后端（"legacy" = 旧版启发式，行为 100% 不变；其余走 aoqi_sim.solver.runner）
-RECOMMEND_SOLVERS = ("legacy", "pymoo", "pymoo_nsga2", "pymoo_ga")
-#: 环境池扫榜认的后端（"legacy" = 现有模板扫榜；其余走 solve_pool 的环境池求解）
-SWEEP_SOLVERS = ("legacy", "map_elites", "pyribs", "pymoo")
-#: 只有这些后端会跑「新求解器」，才谈得上自动落盘经验池
+#: 单守阵推荐认的后端（全部走 aoqi_sim.solver.runner；旧版局部搜索已移除）
+RECOMMEND_SOLVERS = ("pymoo", "pymoo_nsga2", "pymoo_ga")
+#: 环境池扫榜认的后端（全部走 solve_pool 的环境池求解）
+SWEEP_SOLVERS = ("map_elites", "pyribs", "pymoo")
+#: 两个入口的默认后端（与前端 web/js/recommend/data.js 的 DEFAULT_SOLVER 同口径）
+DEFAULT_SOLVER = "pymoo"
+#: 会跑「新求解器」的后端——也是跑完会自动落盘经验池的后端
 SOLVER_BACKENDS = ("pymoo", "pymoo_nsga2", "pymoo_ga", "map_elites", "pyribs")
-#: 每个后端需要的求解器依赖（import 名）；legacy 什么都不需要
+#: 每个后端需要的求解器依赖（import 名）
 SOLVER_DEPS = {
     "pymoo": ("pymoo", "ortools"),
     "pymoo_nsga2": ("pymoo", "ortools"),
@@ -204,9 +205,9 @@ def _choice_field(body, name, choices, default):
 
 
 def solver_available(solver):
-    """后端在当前 Python 环境里是否可用（legacy 永远可用）。"""
+    """后端在当前 Python 环境里是否可用（空串按默认后端算）。"""
     text = str(solver or "").strip().lower()
-    if text in ("", "legacy"):
+    if not text:
         return True
     return solver_missing_deps(text) == ()
 
@@ -241,21 +242,24 @@ def solver_hint(solver):
 
 
 def require_solver(solver):
-    """请求的是新求解器但环境缺依赖 → 抛 JobError（HTTP 400，中文提示），绝不崩溃。"""
-    text = str(solver or "").strip().lower()
-    if text in ("", "legacy") or solver_available(text):
-        return text or "legacy"
+    """求解器后端缺依赖 → 抛 JobError（HTTP 400，中文提示），绝不崩溃。
+
+    空串按默认后端 `DEFAULT_SOLVER`（pymoo）算；旧版局部搜索已移除，
+    这里不再有任何「永远可用」的旁路。
+    """
+    text = str(solver or "").strip().lower() or DEFAULT_SOLVER
+    if solver_available(text):
+        return text
     raise JobError(solver_hint(text))
 
 
 def default_collect_experience(solver):
-    """未显式给 collect_experience 时的默认值：新求解器自动落盘，legacy 不落盘。
+    """未显式给 collect_experience 时的默认值：新求解器跑完自动落盘经验池。
 
-    这条默认保证两件事同时成立：
-    1. M4「新求解器跑完自动写经验池」开箱即用；
-    2. 既有 test_p4_jobs_api.py（legacy 后端）**零写盘**，不会往仓库里留任何文件。
+    旧版局部搜索删除后，能选的后端全是新求解器（SOLVER_BACKENDS），所以默认恒为 True；
+    保留 solver 形参只为兼容既有调用点与测试的签名。
     """
-    return str(solver or "").strip().lower() in SOLVER_BACKENDS
+    return True
 
 
 def _collect_field(body, solver):
@@ -287,17 +291,16 @@ def _codes_field(value):
 def validate_recommend_payload(body):
     """POST /api/recommend/jobs 的请求体 → 规范化参数字典。
 
-    Phase 2（P2-5）：新增 `holdout_seeds`（0–100，**默认 0**，仅透传不增加线上默认耗时）、
-    `baseline_codes` / `baseline_file`（人工基线，可选）。越界一律 400（中文原因）。
+    Phase 2（P2-5）：新增 `holdout_seeds`（0–100，**默认 0**，仅透传不增加线上默认耗时），
+    以及人工基线的兼容键位（`baseline_codes` / `baseline_file`，可选）。越界一律 400（中文原因）。
 
     M4（2026-12-06）：新增求解器后端与硬约束字段，**全部带向后兼容默认值**：
 
-    - `solver`：`legacy`（默认，旧版启发式 100% 不变）/ `pymoo` / `pymoo_nsga2` / `pymoo_ga`；
+    - `solver`：`pymoo`（默认）/ `pymoo_nsga2` / `pymoo_ga`（旧版局部搜索已移除）；
     - `must_include_species`：必带精灵本体 raceId 列表（周五新精灵强制入阵）；
     - `speed_margin_min`：先手速度余量下限（None = 不限；-5000~10000）；
     - `zero_template`：零模板冷启动开关（默认 False）；
-    - `collect_experience`：经验池落盘开关。**未传时**：新求解器默认 True（M4 的
-      「跑完自动落盘」），legacy 默认 False（既有纯内存任务零写盘行为不变）。
+    - `collect_experience`：经验池落盘开关。**未传时默认 True**（M4 的「跑完自动落盘」）。
     """
     if body is None:
         body = {}
@@ -306,7 +309,7 @@ def validate_recommend_payload(body):
     mode = _as_mode(body.get("mode"), default=arena_config.MODE_RANKED)
     bans = validate_bans(body)
     budget = validate_budget(body.get("budget"))
-    solver = _choice_field(body, "solver", RECOMMEND_SOLVERS, "legacy")
+    solver = _choice_field(body, "solver", RECOMMEND_SOLVERS, DEFAULT_SOLVER)
     params = {"kind": "recommend", "mode": mode, "budget": budget, "bans": bans,
               "top": _int_field(body, "top", 1, 20, 5),
               "workers": _int_field(body, "workers", 1, 32, None),
@@ -370,8 +373,8 @@ def validate_sweep_payload(body):
                        % ("、".join(sweep_mod.WEIGHT_MODES), body.get("weight_mode")))
     has_explicit_bans = any(body.get(key) is not None for key in
                             ("bans", "banned_species", "banned_heroes", "banned_psychics"))
-    # M4：环境池后端与硬约束（默认 legacy = 现有模板扫榜，行为 100% 不变）
-    solver = _choice_field(body, "solver", SWEEP_SOLVERS, "legacy")
+    # M4：环境池后端与硬约束（默认 pymoo；旧版局部搜索已移除）
+    solver = _choice_field(body, "solver", SWEEP_SOLVERS, DEFAULT_SOLVER)
     return {"kind": "sweep", "mode": mode, "weight_mode": weight,
             # 未显式给禁选时传 None：sweep 内部按 use_saved_bans 决定是否合并持久化配置
             "bans": validate_bans(body) if has_explicit_bans else None,
@@ -772,6 +775,28 @@ def analyze_build_gaps(attacker=None, code=None, opponent=None, roster=None, ros
 
 # ================================================================ 异步任务管理器
 
+#: 旧版专属关键字：默认 runner 转发前必须先摘掉（新求解器不认这些形参）。
+#: `verify` / `use_saved_bans` / `baseline_*` 是人工基线与复验的口径，
+#: `rules_path`（禁选落盘路径）只有旧版候选链读；`benchmark_dir`（真实战报胜阵目录）
+#: **已转正**——新求解器 `solve_single` / `solve_pool` 都读它（Phase 2B），因此不再列在这里。
+LEGACY_ONLY_RUNNER_ARGS = ("verify", "use_saved_bans", "baseline_codes", "baseline_file",
+                           "rules_path")
+
+
+#: 默认单守阵 runner：直接走新求解器 `solve_single`（旧版局部搜索已移除）。
+#:
+#: 为什么包一层：Web 任务的参数表是**新旧两套口径的并集**（见 `LEGACY_ONLY_RUNNER_ARGS`）。
+#: `_run_recommend` 按 `_accepts()` 决定传不传，这里再兜一层「摘掉旧版专属键」——
+#: 保证「Web 任务」与「命令行」走完全同一条求解路径，不会出现两套结果。
+def default_single_runner(**kwargs):
+    """默认单守阵 runner：`aoqi_sim.solver.runner.solve_single(**kwargs)`。"""
+    from .solver import runner as solver_runner
+
+    for key in LEGACY_ONLY_RUNNER_ARGS:
+        kwargs.pop(key, None)
+    return solver_runner.solve_single(**kwargs)
+
+
 def _now():
     return time.time()
 
@@ -800,7 +825,7 @@ class JobManager(object):
         # M4：经验池目录。构造器可选注入（单测重定向到 tmp_path）；None = 任务运行时
         # 按 <program_dir>/data/pvp_experience 现算，**import 时不建目录、不写文件**。
         self.experience_dir = (os.path.abspath(experience_dir) if experience_dir else None)
-        self.runner = runner or recommend_mod.recommend
+        self.runner = runner or default_single_runner
         self.sweep_runner = sweep_runner or sweep_mod.sweep
         self.max_jobs = max_jobs
         self._context = None
@@ -945,7 +970,9 @@ class JobManager(object):
         if opponent is None and params.get("bi") \
                 and params.get("mode") == arena_config.MODE_RANKED and self.capture_dir:
             # 自动挑守阵时也要让显式 bi 生效：先按模式选一条，再把 bi 注入对手规格
-            selected = recommend_mod.select_opponent(
+            from .solver.runner import select_opponent
+
+            selected = select_opponent(
                 self.capture_dir, capture_file=(params.get("capture") or {}).get("file"),
                 mode=params["mode"])
             opponent = dict(selected["opponent"], defense_buff=params["bi"])
@@ -959,24 +986,21 @@ class JobManager(object):
                 meta = dict(meta or {}, scene=mode_scene)
         budget = params["budget"]
         bans = params["bans"]
-        solver = params.get("solver") or "legacy"
+        solver = params.get("solver") or DEFAULT_SOLVER
         phases = [("加载资源", 5), ("生成候选", 15), ("粗筛", 35), ("搜索", 55), ("精评", 75),
                   ("定序", 85), ("独立验证", 90), ("人工基线", 94), ("复验", 97)]
-        # M4：新求解器（pymoo / pyribs）在同样的 5%~55% 段里会吐出更细的阶段词。
-        # 这些词**追加**在原有 9 个之后，不改变旧阶段的百分比，也不改变匹配优先级之外的语义：
-        # 一个进度文本按列表顺序取第一个命中的关键词，因此「锚点」这类新词只影响新后端。
+        # M4：新求解器（pymoo / pyribs）在同样的 5%~65% 段里会吐出更细的阶段词。
+        # 这些词**追加**在原有 9 个之后，不改变原有阶段的百分比，也不改变匹配优先级：
+        # 一个进度文本按列表顺序取第一个命中的关键词，因此「锚点」这类新词只在新后端出现。
         m4_phases = [("锚点", 20), ("进化", 45), ("帕累托", 50), ("网格", 52),
                      ("互补", 70), ("组合", 80)]
         solver_phases = phases + m4_phases
-        # 没命中任何阶段词时的兜底百分比：旧版继续用 5（口径锁定），新求解器用 12
-        # （它一上来就会吐「加载资源/生成候选」，兜底只在极端情况下生效）。
-        solver_phase_words = any(backend in str(params.get("solver") or "").lower()
-                                 for backend in SOLVER_BACKENDS)
         self._update(job, total=len(phases) + 1,
                      message="开始推荐（%s / %s）…" % (budget, solver))
 
-        # M4：新求解器按阶段词推算；旧版沿用原「命中与否」口径（不命中就是 5%，既有测试锁住了）。
-        fallback_percent = 12.0 if solver_phase_words else 5.0
+        # 没命中任何阶段词时的兜底百分比：新求解器一上来就会吐「加载资源/生成候选」，
+        # 兜底只在极端情况下生效，所以取 12 而不是 5。
+        fallback_percent = 12.0
 
         def progress(text):
             if job["_cancel"].is_set():
@@ -999,37 +1023,56 @@ class JobManager(object):
         kwargs = {"context": context, "mode": params["mode"], "bans": bans,
                   "opponent": opponent, "scene_name": scene,
                   "preset": budget, "workers": params.get("workers"),
-                  "top": params.get("top") or 5, "verify": bool(params.get("verify", True)),
+                  "top": params.get("top") or 5,
                   "affix": params.get("affix"), "progress": progress,
-                  "use_saved_bans": True,
-                  # Phase 2（P2-5）：holdout 与人工基线默认不启用，显式给了才透传。
-                  # B-3（2026-12-03）：holdout_seeds == 0 时不再静默——报告会加一条
-                  # 「未启用独立种子 holdout 复核」的 warning（见 recommend.py 报告组装）。
-                  "holdout_seeds": int(params.get("holdout_seeds") or 0),
+                  # Phase 2（P2-5）：holdout 默认不启用，显式给了才透传。
+                  # B-3（2026-12-03）：holdout_seeds == 0 时不再静默——报告里会有
+                  # 「未启用独立种子 holdout 复核」的说明块（新求解器 holdout 为 null）。
+                  "holdout_seeds": int(params.get("holdout_seeds") or 0)}
+        # 旧版专属键（verify / use_saved_bans / baseline_* / rules_path / benchmark_dir）：
+        # 默认 runner 是新求解器，不认识它们；只有目标 runner 真认（或带 **kwargs）时才传，
+        # 保证「既有测试注入只认部分参数的桩 runner」不会因多传一个键而 TypeError。
+        compat = {"verify": bool(params.get("verify", True)), "use_saved_bans": True,
                   "baseline_codes": list(params.get("baseline_codes") or ()),
                   "baseline_file": params.get("baseline_file") or None}
         if self.rules_path:
-            kwargs["rules_path"] = self.rules_path
+            compat["rules_path"] = self.rules_path
+        if self.benchmark_dir:
+            # B-1（2026-12-03）/ Phase 2B：本机真实战报胜阵目录（候选来源 C）。
+            # 旧版候选链读它，新求解器（`solve_single` / `solve_pool`）同样读它——
+            # 今日与近期真实胜阵因此在 Web 任务里也能进入热启动池。
+            compat["benchmark_dir"] = self.benchmark_dir
+        for key, value in compat.items():
+            if _accepts(self.runner, key):
+                kwargs[key] = value
         if self.capture_dir:
             # 即使守阵是显式给的，capture_dir 仍是候选模板库（守阵迁移）的来源，必须继续传
             kwargs["capture_dir"] = self.capture_dir
-        if self.benchmark_dir:
-            # B-1（2026-12-03）：本机真实战报胜阵自动参与候选（来源 C）。
-            kwargs["benchmark_dir"] = self.benchmark_dir
-        # M4：新求解器字段只在**真的启用**或目标 runner 认它时才传 ——
-        # 既有测试向 JobManager 注入只认旧参数的桩 runner，多传一个键就是 TypeError。
-        solver = params.get("solver") or "legacy"
-        if solver != "legacy":
+        # M4：新求解器字段只在**真的启用**或目标 runner 认它时才传（同一条兼容规则）。
+        #
+        # `solver` 也必须过 `_accepts`：只认旧参数的桩 runner（`test_job_manager_old_mock_
+        # `runner_not_broken` 那种）收到没声明过的关键字会直接 TypeError，把一个与求解器
+        # 无关的回归测试打成「任务失败」。
+        if _accepts(self.runner, "solver"):
             kwargs["solver"] = solver
         m4_fields = {
             "must_include_species": tuple(params.get("must_include_species") or ()),
             "speed_margin_min": params.get("speed_margin_min"),
             "zero_template": params.get("zero_template"),
         }
-        kwargs.update(_adaptive_kwargs(self.runner, m4_fields))
-        _apply_zero_template(self.runner, kwargs, m4_fields.get("zero_template"), solver)
+        # 目标 runner 不认识的新字段（零模板等）要**如实进 warnings**，不能只写日志。
+        # 传递方式：临时把列表塞进 kwargs，`_apply_zero_template` / `_adaptive_kwargs`
+        # 往里追加，调用前再摘掉——绝不把内部键透给真实的 runner（那才是 TypeError 的源头）。
+        skipped = []
+        kwargs["_skipped_warnings"] = skipped
+        kwargs.update(_adaptive_kwargs(self.runner, m4_fields, skipped=skipped))
+        _apply_zero_template(self.runner, kwargs, m4_fields.get("zero_template"),
+                             skipped=skipped)
+        kwargs.pop("_skipped_warnings", None)
         report = self.runner(**kwargs)
-        _note_skipped_constraints(report, solver, m4_fields, self.runner)
+        _ensure_compat_report_keys(report)
+        if skipped:
+            report["warnings"] = list(report.get("warnings") or ()) + skipped
         if job["_cancel"].is_set():
             raise _Cancelled()
         report["mode"] = report.get("mode") or params["mode"]
@@ -1037,7 +1080,7 @@ class JobManager(object):
         report["redlines"] = list(REDLINES)
         report["disclaimers"] = list(DISCLAIMERS)
         report["job_meta"] = meta
-        # 补齐候选阵容里每只精灵的展示名（recommend.py 的 lineup_of_code 只带 slot/race）
+        # 补齐候选阵容里每只精灵的展示名（候选行 lineup 只带 slot/race，名称由图鉴补）
         _enrich_report_lineup_names(report, context)
         # 养成差异提醒：给全部 Top 候选各算一份（缺口对比目标守阵 / 背包同水准）
         gaps = {}
@@ -1084,8 +1127,8 @@ class JobManager(object):
             if job["_cancel"].is_set():
                 return
             # M4：新求解器（map_elites / pymoo）的池求解在 running 段里细分出
-            # 锚点 / 网格 / 进化 / 帕累托 / 互补 / 组合 六个阶段词——原来一律写「评估中」，
-            # 前端进度条会长时间卡在同一个百分比。旧版扫榜根本不会吐这些词，行为不变。
+            # 锚点 / 网格 / 进化 / 帕累托 / 互补 / 组合 六个阶段词——不细分的话前端进度条
+            # 会长时间卡在「评估中」同一个百分比。
             phase_labels = {"loading": "加载资源", "candidates": "生成候选",
                             "running": "评估中", "done": "完成", "cancelled": "已取消"}
             stage_labels = {"锚点": "锚点池", "网格": "网格进化", "进化": "进化",
@@ -1120,9 +1163,8 @@ class JobManager(object):
                   "progress_cb": progress,
                   "cancel_check": lambda: job["_cancel"].is_set()}
         # M4：环境池后端与互补阵容包（同样只在真的启用 / 目标 runner 认它时才传）
-        solver = params.get("solver") or "legacy"
-        if solver != "legacy":
-            kwargs["solver"] = solver
+        solver = params.get("solver") or DEFAULT_SOLVER
+        kwargs["solver"] = solver
         m4_fields = {
             "must_include_species": tuple(params.get("must_include_species") or ()),
             "speed_margin_min": params.get("speed_margin_min"),
@@ -1131,9 +1173,12 @@ class JobManager(object):
             "zero_template": params.get("zero_template"),
         }
         kwargs.update(_adaptive_kwargs(self.sweep_runner, m4_fields))
-        _apply_zero_template(self.sweep_runner, kwargs, m4_fields.get("zero_template"), solver)
+        _apply_zero_template(self.sweep_runner, kwargs, m4_fields.get("zero_template"))
+        # Phase 2B：环境池同样吃战报胜阵先验（sweep 只认关键字时才传，桩 runner 不会 TypeError）
+        if self.benchmark_dir and _accepts(self.sweep_runner, "benchmark_dir"):
+            kwargs["benchmark_dir"] = self.benchmark_dir
         result = self.sweep_runner(**kwargs)
-        _note_skipped_constraints(result, solver, m4_fields, self.sweep_runner)
+        _ensure_compat_report_keys(result)
         if job["_cancel"].is_set():
             result["cancelled"] = True
         result["wilson_reference_only"] = arena_config.WILSON_REFERENCE_ONLY
@@ -1260,22 +1305,20 @@ def _accepts(func, name):
     return False
 
 
-def _apply_zero_template(func, kwargs, value, solver):
+def _apply_zero_template(func, kwargs, value, skipped=None):
     """M4-1：把「零模板冷启动」**准确**送到目标 runner（三种签名都要生效）。
 
-    背景：`recommend.recommend()` / `recommend_sweep.sweep()` 的原签名里没有
-    `zero_template`（只认 `solver_options`），旧实现把它丢进 `_adaptive_kwargs` 后被
-    `_accepts` 判成「不认识」直接跳过——Web UI 勾了「零模板冷启动」在 pymoo / map_elites
-    下完全无效且毫无提示。现在按目标 runner 的真实签名分三种情况处理：
+    背景：`recommend_sweep.sweep()` 的原签名里没有 `zero_template`（只认 `solver_options`），
+    旧实现把它丢进 `_adaptive_kwargs` 后被 `_accepts` 判成「不认识」直接跳过——Web UI
+    勾了「零模板冷启动」在 pymoo / map_elites 下完全无效且毫无提示。现在按目标 runner
+    的真实签名分三种情况处理：
 
     1. 直接接受 `zero_template` 形参（或带 `**kwargs`）→ 原样传；
-    2. 接受 `solver_options`（真 `recommend` / `sweep`）→ 合并进 `solver_options`；
-    3. 两者都不认（旧签名的桩 runner）→ 什么都不传，由
-       `_note_skipped_constraints` 在报告里写「本次未应用」，绝不抛 `TypeError`。
-
-    `solver == "legacy"` 时不走新求解器，即便 runner 认这个键也不传（保持旧请求逐位不变）。
+    2. 接受 `solver_options`（扫榜入口 `sweep`）→ 合并进 `solver_options`；
+    3. 两者都不认（只认旧参数的桩 runner）→ 什么都不传并记一条 warning（不静默丢意图），
+       绝不抛 `TypeError`。
     """
-    if not value or str(solver or "").strip().lower() in ("", "legacy"):
+    if not value:
         return kwargs
     if kwargs.get("zero_template") is True:
         return kwargs                                    # _adaptive_kwargs 已经直传过了
@@ -1287,12 +1330,18 @@ def _apply_zero_template(func, kwargs, value, solver):
         options["zero_template"] = True
         kwargs["solver_options"] = options
         return kwargs
-    _LOG.warning("推荐任务：目标 runner 既不认 zero_template 也不认 solver_options，"
-                 "本次零模板冷启动未生效（值 %r）", value)
+    text = ("零模板冷启动未生效：目标 runner 既不认 zero_template 也不认 solver_options"
+            "（值 %r）" % (value,))
+    _LOG.warning("推荐任务：%s", text)
+    # 必须同时落到任务报告的 warnings 里：`_LOG` 只进日志，用户在 Web UI 上看不到
+    # 「勾了但没生效」，等于静默丢意图（M4-1 明确要求不静默）。
+    bucket = skipped if isinstance(skipped, list) else kwargs.get("_skipped_warnings")
+    if isinstance(bucket, list) and text not in bucket:
+        bucket.append(text)
     return kwargs
 
 
-def _adaptive_kwargs(func, candidates):
+def _adaptive_kwargs(func, candidates, skipped=None):
     """M4：只在「真的启用」或「目标 runner 认这个键」时才把新参数传下去。
 
     为什么需要它：`tests/sim/test_p4_jobs_api.py` 会向 `JobManager(runner=..., sweep_runner=...)`
@@ -1310,37 +1359,41 @@ def _adaptive_kwargs(func, candidates):
         if _accepts(func, key):
             out[key] = value
         else:
-            _LOG.warning("推荐任务：目标 runner 不认关键字 %s，本次未透传（值 %r）", key, value)
+            text = "目标 runner 不认关键字 %s，本次未透传（值 %r）" % (key, value)
+            _LOG.warning("推荐任务：%s", text)
+            if isinstance(skipped, list) and text not in skipped:
+                skipped.append(text)
     return out
 
 
-#: M4 字段 → 中文名（跳过时写进报告 warning，绝不静默吞掉用户意图）
-_M4_FIELD_LABELS = {"must_include_species": "必带精灵", "speed_margin_min": "先手速度余量",
-                    "zero_template": "零模板冷启动", "portfolio_size": "互补阵容包套数",
-                    "anchor_size": "锚点池规模"}
+#: 旧版报告一定有、前端/经验池会直接读的兼容键（键一定存在，缺省填 None / 空结构）。
+#:
+#: 新求解器不产出人工基线（`baselines`）与回放复验（`verify`），也不写候选统计对象
+#: （`candidates`，旧版是 dict、推荐列表在 `top`/`rows`）。这里显式补齐同样的形状，
+#: 前端「有字段就画、没有就跳过」与经验池的字段读取都不用改，也绝不会读到 KeyError。
+COMPAT_REPORT_KEYS = {
+    "baselines": None, "verify": None, "candidates": {}, "baseline_codes": [],
+    "holdout": None, "warnings": [], "timings": {}, "export": [],
+    "disclaimers": list(DISCLAIMERS), "redlines": list(REDLINES),
+    "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
+    "reference_note": arena_config.WILSON_REFERENCE_NOTE,
+}
 
 
-def _note_skipped_constraints(report, solver, candidates, func):
-    """旧版后端不认识的新字段 → 在报告里写明「本次未生效」（与 recommend.py 同口径）。"""
-    if solver != "legacy" or not isinstance(report, dict):
-        return
-    notes = []
-    for key, value in (candidates or {}).items():
-        if value is None or value is False or value == () or value == []:
+def _ensure_compat_report_keys(report):
+    """补齐旧版报告的兼容键（只补缺，不覆盖求解器已经写好的真实值）。返回同一个 dict。"""
+    if not isinstance(report, dict):
+        return report
+    for key, value in COMPAT_REPORT_KEYS.items():
+        if key in report:
             continue
-        # M4-1：`zero_template` 现在可以通过 `solver_options` 送进真 runner，所以判定
-        # 「这个字段会不会生效」时必须把 `solver_options` 这条路径也算进去——否则真
-        # `recommend.recommend` 明明支持（内部折进 solver_options）却被误报成「未应用」。
-        if not (_accepts(func, key)
-                or (key == "zero_template" and _accepts(func, "solver_options"))):
-            notes.append("%s（%s）只在 solver=pymoo 时生效；本次使用旧版后端，该约束未应用"
-                         % (_M4_FIELD_LABELS.get(key, key), value))
-    if not notes:
-        return
-    warnings = report.setdefault("warnings", [])
-    for note in notes:
-        if note not in warnings:
-            warnings.insert(0, note)
+        if isinstance(value, list):
+            report[key] = list(value)
+        elif isinstance(value, dict):
+            report[key] = dict(value)
+        else:
+            report[key] = value
+    return report
 
 
 def _experience_dir(manager):

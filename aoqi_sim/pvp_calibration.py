@@ -1022,6 +1022,25 @@ def opening_hp_from_report(sample, src=None, notes=None):
     rows = report_opening_hp(battle, base_of=base_of, team=0)
     return rows or None
 
+def attacker_affix_of(sample):
+    """样本攻方阵型加成 → 0–9 的 int；代码里没有合法 a 时 None（**不抛异常**）。
+
+    样本 Schema 里**没有**独立的档位字段（`attacker_formation_code` 是唯一来源），
+    所以这里只解阵型代码顶层的 a；解码失败同样返回 None，由调用方按 0 处理。
+    与 `lineup.affix_from_code` 同口径（同一个解码器），不放两份解析逻辑。
+    """
+    code = (sample or {}).get("attacker_formation_code")
+    if not isinstance(code, str) or not code.strip():
+        return None
+    try:
+        # 惰性 import：本模块顶部不 import 引擎（模块文档的承诺），只在真正需要时拉一次；
+        # 与 `opening_hp_from_report` 里惰性 import `report_opening_hp` 是同一种做法。
+        from .lineup import affix_from_code
+    except Exception:
+        return None
+    return affix_from_code(code.strip())
+
+
 def _input_check_of(roster, sample, inp, runs, warnings):
     """输入侧自检（SIM-2，只读）：背包快照年龄、未拥有降级装配、全队速度与先手。
 
@@ -1052,11 +1071,17 @@ def _input_check_of(roster, sample, inp, runs, warnings):
     counts = dict((str(team), sum(1 for unit in (inp.get("units") or [])
                                   if isinstance(unit, dict) and unit.get("team") == team))
                   for team in (0, 1)) if isinstance(inp, dict) else {}
+    # 攻方阵型加成来源（2026-12-07，D2）：引擎路径不带 left_spec，所以攻方档位只能来自
+    # 样本 attacker_formation_code 顶层的 a；这里把它读回来写进自检块，
+    # 让「校准/复盘时攻方档位被静默清零」这种问题在报告里一眼可见。
+    affix = attacker_affix_of(sample)
     return {"roster_generated_at": generated, "recorded_at": recorded,
             "roster_age_days": None if age is None else round(age, 2),
             "roster_stale": bool(age is not None and age > 2),
             "unowned_degraded": degraded, "unit_count": counts, "speed": speed,
-            "panel_calibrated": calibrated, "panel_calibrated_count": len(calibrated)}
+            "panel_calibrated": calibrated, "panel_calibrated_count": len(calibrated),
+            "attacker_affix": affix,
+            "attacker_affix_source": "code" if affix is not None else "default"}
 
 def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_names=None):
     """按样本阵容跑批 → {"predicted_win_prob", "wins", "total", "seeds", "sim_battle", "warnings", "input_check"}。

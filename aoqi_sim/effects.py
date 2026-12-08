@@ -1919,9 +1919,20 @@ def apply_effect(engine, effect, targets, ctx, source):
                     else:                    # 没有面板：开战生命上限含关卡加成，不能当基础生命
                         engine.unsupported("%s 没有基础生命值上限（无面板），无法计算%s" % (uid, name), source)
                     continue
-                amount = math.floor(base * effect["base_hp_rate"]
-                                    / (len(targets) if name == "加灵盾" and effect.get("split_total")
-                                       and targets else 1))
+                rate = effect["base_hp_rate"]
+                if name == "加灵盾" and effect.get("split_total") and targets:
+                    # 2026-12-07（7722 圣冕黄金龙尊失真修复）：官方「合计获得 X% 基础生命值上限的
+                    # 灵盾值」是**整数百分比**分摊——先把 X 除以存活数取整成整数百分比，再乘基础生命：
+                    # 每单位 = floor(基础生命 × floor(X×100 / 存活数) / 100)。
+                    # 证据（7722 基础生命 4280289）：8 人 floor(350/8)=43% → 1840524
+                    # （今日 bi_44868936126 第 1/2 大回合 ab_shps）、5 人 70% → 2996202（同场变身段）、
+                    # 3 人 116% → 4965135（2026-12-04 A2/A3）、2 人 175% → 7490505（2026-12-04 A1）。
+                    # 旧写法 floor(基础生命 × X / 存活数) 在 3 人及以上偏高（3 人 4993670，+0.57%），
+                    # 与 2026-12-04 简报里记的「引擎口径缺口」是同一处。
+                    unit_rate_pct = math.floor(rate * 100 / len(targets))
+                    amount = math.floor(base * unit_rate_pct / 100)
+                else:
+                    amount = math.floor(base * rate)
             if name == "加灵盾":
                 engine.add_shield(uid, amount, source)
             else:

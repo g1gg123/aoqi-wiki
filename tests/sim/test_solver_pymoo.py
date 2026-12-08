@@ -1054,7 +1054,6 @@ def test_solve_single_speed_margin_uses_real_enemy_speed(ctx):
 def test_runner_report_keeps_redlines(ctx):
     """报告原样包含 `redlines` / `disclaimers` / `wilson_reference_only=True`。"""
     from aoqi_sim import arena_config
-    from aoqi_sim import recommend as recommend_mod
     from aoqi_sim.solver import runner
 
     report = runner.solve_single(
@@ -1063,7 +1062,7 @@ def test_runner_report_keeps_redlines(ctx):
         pop_size=6, n_gen=1, coarse_seeds=1, fine_top_k=2, fine_seeds=2,
         refine_top_k=1, refine_seeds=0)
     assert report["redlines"] == list(arena_config.REDLINES)
-    assert report["disclaimers"] == list(recommend_mod.DISCLAIMERS)
+    assert report["disclaimers"] == list(arena_config.DISCLAIMERS)
     assert report["wilson_reference_only"] is True
     assert report["evaluation"]["solver_backend"] == "pymoo"
     for key in ("shm_enabled", "sim_calls", "cache_hits"):
@@ -1072,34 +1071,21 @@ def test_runner_report_keeps_redlines(ctx):
     assert report["constraints_summary"]["mode"] == "ranked"
 # ---------------------------------------------------------------- 7. recommend 集成 + CLI
 
-@need_solver
-@need_resources
-def test_recommend_solver_pymoo_integration(ctx):
-    """`recommend(..., solver="pymoo")` 路由到新求解器，返回结构兼容旧报告。"""
-    from aoqi_sim import recommend as recommend_mod
+def test_recommend_solvers_exclude_legacy():
+    """2026-12-07：旧版局部搜索已删除，jobs 的求解器白名单里不能再有 legacy。
 
-    report = recommend_mod.recommend(
-        context=ctx, capture_dir=CAPTURE, task="paiwei", capture_index=0,
-        preset="fast", workers=1, top=2, solver="pymoo",
-        solver_options={"pop_size": 6, "n_gen": 1, "coarse_seeds": 1,
-                        "fine_top_k": 2, "fine_seeds": 2, "refine_seeds": 0,
-                        "max_sim_calls": 40})
-    assert report.get("evaluation", {}).get("solver_backend") == "pymoo"
-    assert report["redlines"]
-    assert report["disclaimers"]
-    assert report["wilson_reference_only"] is True
+    前端也不再发 `solver=legacy`；显式传进来必须被 `_choice_field` 拒绝（中文 400），
+    不能静默退回某个后端。
+    """
+    from aoqi_sim import recommend_jobs as jobs_mod
 
-
-def test_recommend_solver_alias_validation():
-    """`solver` 非法值立刻抛 ValueError；`None`/`legacy` 解析成旧版后端。"""
-    from aoqi_sim import recommend as recommend_mod
-
-    assert recommend_mod.resolve_solver(None) == "legacy"
-    assert recommend_mod.resolve_solver("legacy") == "legacy"
-    assert recommend_mod.resolve_solver("PYMOO") == "pymoo"
-    assert recommend_mod.resolve_solver("pymoo_ga") == "pymoo_ga"
-    with pytest.raises(ValueError):
-        recommend_mod.resolve_solver("map_elites")
+    assert "legacy" not in jobs_mod.RECOMMEND_SOLVERS
+    assert "legacy" not in jobs_mod.SWEEP_SOLVERS
+    assert jobs_mod.DEFAULT_SOLVER == "pymoo"
+    with pytest.raises(ValueError) as info:
+        jobs_mod._choice_field({"solver": "legacy"}, "solver", jobs_mod.RECOMMEND_SOLVERS,
+                               jobs_mod.DEFAULT_SOLVER)
+    assert "legacy" in str(info.value)
 
 
 @need_solver
@@ -1161,8 +1147,8 @@ def test_cli_pool_target_is_m3_not_m2():
     assert code in (0, 1, 2)
 
 
-def test_cli_rejects_unknown_solver():
-    """未知求解器后端：退出码 1 + 中文提示。"""
+def test_cli_rejects_removed_legacy_solver():
+    """2026-12-07：旧版局部搜索已删除，`--solver legacy` 必须被 CLI 拒绝（退出码 1/2）。"""
     import io
     import contextlib
     import sys as _sys
@@ -1174,9 +1160,12 @@ def test_cli_rejects_unknown_solver():
 
     stream = io.StringIO()
     with contextlib.redirect_stdout(stream):
-        code = solve_pvp.main(["--solver", "legacy"])
-    # legacy 是合法后端（走旧版 recommend），不是参数错误；这里只确认 cli 能解析
-    assert code in (0, 1, 2)
+        try:
+            code = solve_pvp.main(["--solver", "legacy"])
+        except SystemExit as exc:              # argparse 直接拒绝时按参数错误算
+            code = exc.code if isinstance(exc.code, int) else 2
+    assert code in (1, 2), "legacy 已被移除，CLI 不该接受"
+    assert "legacy" in stream.getvalue().lower() or code == 2
 
 
 # ---------------------------------------------------------------- 8. 零模板冷启动（真实数据）
@@ -1212,103 +1201,6 @@ def test_zero_template_cold_start_finds_legal_winning_lineup(ctx):
     # 至少跑出过非零胜率（不一定每颗种子都赢；搜索预算很小）
     assert report["evaluation"]["sim_calls"] > 0
     assert report["evaluation"]["solver_backend"] == "pymoo"
-
-
-@need_solver
-@need_resources
-def test_legacy_backend_matches_default(ctx):
-    """`solver in (None, "legacy")` 与原逻辑等价：候选/排序/报告业务字段逐位相同。
-
-    **只比业务字段**：计时（seconds / shm_bytes / generated_at）天然每次不同，
-    要逐位比较的是 `top` / `rows` / `export` / `disclaimers` / `redlines` /
-    `wilson_reference_only`。
-    """
-    from aoqi_sim import arena
-    from aoqi_sim import recommend as recommend_mod
-
-    data = arena.load(CAPTURE)
-    paiwei = [task for task in data["tasks"] if task.get("key") == "paiwei"]
-    defends = [item for item in (paiwei[0].get("defends") or ()) if item.get("power")]
-    if not defends:
-        pytest.skip("capture/ 里没有带战力的排位守阵")
-    opponent = arena.opponent_of(sorted(defends, key=lambda item: item["power"])[0])
-    kwargs = dict(context=ctx, opponent=opponent, scene_name="排位赛", mode="ranked",
-                  capture_dir=CAPTURE, preset="fast", workers=2, top=2,
-                  max_candidates=4, coarse_seeds=1, fine_top_k=2, fine_seeds=2,
-                  search_rounds=0, enable_search=False)
-    first = recommend_mod.recommend(**kwargs)
-    second = recommend_mod.recommend(solver=None, **kwargs)
-    third = recommend_mod.recommend(solver="legacy", **kwargs)
-
-    def business(report):
-        """只留业务字段；计时/共享内存大小这些每次都会变的一律剔除。"""
-        payload = {key: report.get(key) for key in
-                   ("top", "rows", "export", "disclaimers", "redlines",
-                    "wilson_reference_only", "meta", "candidates")}
-        opponent = dict(report.get("opponent") or {})
-        opponent.pop("build_seconds", None)          # 装配耗时，每次不同
-        payload["opponent"] = opponent
-        return payload
-
-    assert business(first) == business(second) == business(third)
-    assert [item["formation_code"] for item in first["top"]] == \
-           [item["formation_code"] for item in third["top"]]
-
-
-def test_legacy_explicit_species_filter():
-    """显式 `must_include_species` / `speed_margin_min` 在 legacy 后端按后置过滤生效。
-
-    默认值（`()` / `None`）时**根本不会调用** `_filter_explicit`，所以既有行为逐位不变；
-    给值时淘汰掉的套数必须写进 `warnings`，绝不静默丢候选。
-    """
-    engine = _FakeCandidates()
-    kept = engine.filter([{"code": "A", "lineup": {"mains": [{"slot": 0, "race": 100}]}}],
-                         (100,), None)
-    assert [item["code"] for item in kept] == ["A"]
-    kept = engine.filter([{"code": "A", "lineup": {"mains": [{"slot": 0, "race": 100}]}}],
-                         (999,), None)
-    assert kept == []
-    assert any("必带精灵" in text for text in engine.warnings)
-
-
-class _FakeCandidates(object):
-    """给 `recommend._filter_explicit` 造一个最小可跑的上下文（不需要真实资源）。"""
-
-    def __init__(self):
-        self.warnings = []
-
-    def filter(self, candidates, must, margin):
-        from aoqi_sim import recommend as recommend_mod
-
-        class _Mapping(object):
-            def base_of(self, race):
-                return int(race)
-
-            def pets_of(self, base):
-                return [{"speed": 100.0}]
-
-        class _RosterMapFactory(object):
-            """替身：`RosterMap(roster, src)` 返回固定映射。"""
-
-            def __init__(self, *args, **kwargs):
-                pass
-
-            def base_of(self, race):
-                return int(race)
-
-            def pets_of(self, base):
-                return [{"speed": 100.0}]
-
-        import unittest.mock as mock
-
-        context = {"src": {}, "roster": {}}
-        with mock.patch.object(recommend_mod, "_candidate_team_speed",
-                               return_value=200.0), \
-                mock.patch.object(recommend_mod, "_enemy_team_speed", return_value=0.0), \
-                mock.patch("aoqi_sim.solver.genome.RosterMap", _RosterMapFactory):
-            return recommend_mod._filter_explicit(
-                candidates, must, margin, context, "排位赛", None, None, self.warnings,
-                lambda *_a, **_k: None)
 
 
 @need_solver

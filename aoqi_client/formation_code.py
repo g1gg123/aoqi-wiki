@@ -984,6 +984,12 @@ def to_game(formation, formation_id=None, affix=None, base_of=None):
 #     100% 不在守阵 cf.ps 的站位上）；
 #   - `icr` 真 = 猎手/替身类附加单位（客户端 `FighterInfo.isChaser` → `transFromRaceId`），
 #     同样**不占阵型格**；
+#   - **B4（2026-12-07）：形态/皮肤号以「战报实际出战的 raceId」为准。** 战报的 `oRaceId`
+#     是出战前的原始种族，会因形态切换与背包快照不一致；2026-12-07 的 bi_44868074222
+#     实例 2180 就是活例子：战报 raceId=7547（[灵初]圣意解神·赤 7545 的皮肤），背包里是
+#     7548（另一只本体 7546 的同名皮肤），旧逻辑按背包编号把 0 号格编成了完全另一只精灵。
+#     所以主精灵与契约/召唤两级都改成：有 `oRaceId` 时取**归一后的本尊**与战报 raceId 比
+#     较，只要两者不一致就一律采信战报，并把「形态切换」如实写进 warnings。
 #   - `ics` 真 = 契约/召唤精灵，**占自己的格**，官方阵型对象里只写在召唤者的 `a` 里（`ar=1`）；
 #   - 战报**没有**阵型加成 `a`、**没有**生效通灵技 `sc.p`、**没有**元能技 `sc.ts`：
 #     这三项一律留缺省并计入 `missing_fields`，绝不臆造。
@@ -1001,7 +1007,13 @@ def _int_of(value):
 
 
 def _slots_of_cts(cts):
-    """`cts[]` → (主精灵, 契约/召唤, 开战后登场, 猎手)；每项都是 (格号, 实例号, 战报种族)。"""
+    """`cts[]` → (主精灵, 契约/召唤, 开战后登场, 猎手)；每项都是 (格号, 实例号, 战报种族)。
+
+    2026-12-07（B4）：第 5 项是 `oRaceId`（出战前的原始种族，可能缺失）。战报 `raceId` 是
+    实际出战的号，`oRaceId` 是出战前的号；两者不同通常意味着战斗中形态切换（例如
+    bi_44868074222 实例 2180：raceId=7547 而 oRaceId=7547、背包却是 7548）。重建时用它判断
+    「背包编号是否已经不能代表本场出战的精灵」。
+    """
     mains, contracts, appeared, chasers = [], [], [], []
     for item in cts or ():
         if not isinstance(item, dict):
@@ -1010,7 +1022,8 @@ def _slots_of_cts(cts):
         if x is None or y is None or not (0 <= x <= 2 and 0 <= y <= 2):
             continue
         slot = y * 3 + x
-        entry = (slot, _int_of(item.get("id")), _int_of(item.get("raceId")))
+        entry = (slot, _int_of(item.get("id")), _int_of(item.get("raceId")),
+                 _int_of(item.get("oRaceId")))
         if item.get("ias") is True or item.get("ibs") is True:
             appeared.append(entry)
         elif item.get("icr") is True:
@@ -1028,6 +1041,37 @@ def _pet_entry(slot, skin_race, base_race):
     if base_race and skin_race and base_race != skin_race:
         entry["f"] = skin_race
     return entry
+
+
+def _reported_form_race(report_race, original_race, base_of):
+    """战报的 `(raceId, oRaceId)` → 本场**实际上阵的形态号**（B4 口径）。
+
+    规则（2026-12-07 定案，逐场核对 60 场历史战报）：
+      - `oRaceId` 缺失或与 `raceId` 相等：没有形态切换，直接用 `raceId`；
+      - 两者不等：`oRaceId` 是出战前的原始种族、`raceId` 是战场上的号。若 `oRaceId` 与
+        `raceId` **归属同一本尊**（`base_of` 归一后相等），说明只是同一个人的形态切换 → 取
+        实际出战的 `raceId`；
+      - 两者归属**不同本尊**：`raceId` 是临时/替身号（见 bi_44757670354 的 713 / 7617 一族），
+        背包里的编号仍代表这只精灵 → 取 `oRaceId`（归一前形态），避免把代码编成临时号。
+
+    返回 `(race, note)`：`race` 是本场应该写进阵型码的形态号；`note` 非空时是需要如实
+    记录的中文说明（形态切换 / 临时号）。两者都拿不到时返回 `(None, None)`。
+    """
+    race = _int_of(report_race)
+    original = _int_of(original_race)
+    if race is None:
+        return original, None
+    if original is None or original == race:
+        return race, None
+    if base_of is None:
+        # 没有图鉴就分不清「同本尊换形态」与「临时号」：保守取战报 raceId（那是真实出战的号）
+        return race, None
+    if base_of.get(original, original) == base_of.get(race, race):
+        return race, ("形态切换：战报 raceId=%s（oRaceId=%s，同属本尊 %s），阵型码按实际出战号写"
+                      % (race, original, base_of.get(race, race)))
+    return original, ("战报 raceId=%s 与 oRaceId=%s 分属不同本尊（%s / %s），按出战前的 %s 写"
+                      % (race, original, base_of.get(race, race), base_of.get(original, original),
+                         original))
 
 def reconstruct_attacker_formation_code(battle, own_team_id, roster, dictionary=None, summoners=None,
                                         strict=True):
@@ -1091,10 +1135,10 @@ def reconstruct_attacker_formation_code(battle, own_team_id, roster, dictionary=
         return _reconstruct_fail("战报里没有可用的我方主精灵", warnings, missing, source_fields, verify)
     if appeared:
         warnings.append("战报里 %d 个开战后登场/克隆单位不占阵型格（%s），已排除"
-                        % (len(appeared), "、".join("id=%s" % (iid,) for _s, iid, _r in appeared)))
+                        % (len(appeared), "、".join("id=%s" % (iid,) for _s, iid, _r, _o in appeared)))
     if chasers:
         warnings.append("战报里 %d 个猎手/替身类附加单位不占阵型格（%s），已排除；"
-                        % (len(chasers), "、".join("id=%s" % (iid,) for _s, iid, _r in chasers)))
+                        % (len(chasers), "、".join("id=%s" % (iid,) for _s, iid, _r, _o in chasers)))
 
     # —— 主精灵：格号 → 本体 raceId（官方导出写本体）+ 皮肤号（与本体不同时写 f）——
     entries = {}
@@ -1102,9 +1146,30 @@ def reconstruct_attacker_formation_code(battle, own_team_id, roster, dictionary=
     # 背包里查不到实例的格子：种族只能取战报 raceId，反向试装配没有实例可放 ⇒ 这些格
     # 记为「未核验」而不是「不一致」（背包快照早于本场时很常见；不因此判失败，也不悄悄放过）
     unverified = []
-    for slot, iid, report_race in mains:
+    # B4：背包里有这一格的实例、但它与本场出战的不是同一只（形态/皮肤换了、或快照过期）时，
+    # 反向试装配出来的那一格必然对不上 —— 这不是「代码编错了」，而是背包数据不能代表本场。
+    # 单独记下来，与「实例缺失」一样按「未核验」处理，并在 verify 里如实写明原因。
+    form_switched = []
+    for slot, iid, report_race, original_race in mains:
         pet = by_instance.get(iid) if iid is not None else None
-        skin = _int_of((pet or {}).get("race_id")) or report_race
+        roster_race = _int_of((pet or {}).get("race_id"))
+        reported, form_note = _reported_form_race(report_race, original_race, base_of)
+        if form_note:
+            warnings.append("%d 号格实例 %s %s" % (slot, iid, form_note))
+        # B4 口径：背包编号只在「与本场出战形态是同一只」时才算数。形式有两种：
+        #   (a) 本尊相同（皮肤/形态换了个号）→ 用战报的形态号，保证阵型码编的是本场这只；
+        #   (b) 本尊不同（背包快照过期/实例被复用）→ 也只能用战报的号，否则会编成另一只精灵。
+        # `_reported_form_race` 已经把「临时/替身号」那一类退回到 oRaceId，这里只需判断是否可靠。
+        if reported is not None and roster_race is not None \
+                and base_of.get(roster_race, roster_race) != base_of.get(reported, reported):
+            skin = reported
+            warnings.append("%d 号格实例 %s 背包 raceId=%s（本尊 %s）与本场出战 %s（本尊 %s）不是同一只，"
+                            "阵型码按战报写 %s"
+                            % (slot, iid, roster_race, base_of.get(roster_race, roster_race),
+                               reported, base_of.get(reported, reported), reported))
+            form_switched.append(slot)
+        else:
+            skin = reported if reported is not None else roster_race
         if skin is None:
             return _reconstruct_fail("%d 号格的主精灵既没有背包记录也没有 raceId" % slot,
                                      warnings, missing, source_fields, verify)
@@ -1113,14 +1178,15 @@ def reconstruct_attacker_formation_code(battle, own_team_id, roster, dictionary=
             warnings.append("%d 号格的实例 %s 不在当前背包 JSON 里，种族取战报 raceId %s"
                             % (slot, iid, report_race))
         elif report_race is not None and report_race != skin:
-            warnings.append("%d 号格实例 %s 战报 raceId=%s 与背包 raceId=%s 不同（战斗中变身/替换），"
-                            "阵型码按背包皮肤号写" % (slot, iid, report_race, skin))
+            warnings.append("%d 号格实例 %s 战报 raceId=%s 与最终采用的 %s 不同（按 B4 口径取战报实际出战形态），"
+                            "阵型码写 %s" % (slot, iid, report_race, skin, skin))
         if slot in entries:
             return _reconstruct_fail("%d 号格出现多个主精灵，无法无歧义还原 ps" % slot,
                                      warnings, missing, source_fields, verify)
         entries[slot] = _pet_entry(slot, skin, base_race(skin))
         instances[slot] = iid
-    source_fields["ps[].p/r"] = "battle（cts 的 x/y 与 id）+ roster（实例 → 皮肤 raceId → 图鉴本体）"
+    source_fields["ps[].p/r"] = ("battle（cts 的 x/y、id、raceId/oRaceId）+ roster（实例校验）+ "
+                                 "图鉴（皮肤/形态 → 本体）")
     source_fields["ps[].f"] = "battle/roster（皮肤 raceId；与本体相同则省略）"
 
     # —— 契约/召唤：按官方召唤表唯一归属——
@@ -1128,9 +1194,19 @@ def reconstruct_attacker_formation_code(battle, own_team_id, roster, dictionary=
         if not summoners:
             return _reconstruct_fail("有契约/召唤精灵但召唤表 SummonConfig 不可用，无法确定归属",
                                      warnings, missing, source_fields, verify)
-        for slot, iid, report_race in contracts:
+        for slot, iid, report_race, original_race in contracts:
             pet = by_instance.get(iid) if iid is not None else None
-            skin = _int_of((pet or {}).get("race_id")) or report_race
+            roster_race = _int_of((pet or {}).get("race_id"))
+            reported, form_note = _reported_form_race(report_race, original_race, base_of)
+            if form_note:
+                warnings.append("%d 号格契约/召唤精灵（实例 %s）%s" % (slot, iid, form_note))
+            if reported is not None and roster_race is not None \
+                    and base_of.get(roster_race, roster_race) != base_of.get(reported, reported):
+                skin = reported
+                warnings.append("%d 号格契约/召唤精灵实例 %s 背包 raceId=%s 与本场出战 %s 不是同一只，"
+                                "阵型码按战报写 %s" % (slot, iid, roster_race, reported, reported))
+            else:
+                skin = reported if reported is not None else roster_race
             if skin is None:
                 return _reconstruct_fail("%d 号格的契约精灵缺少种族号" % slot, warnings, missing, source_fields, verify)
             target = base_race(skin)
@@ -1183,6 +1259,17 @@ def reconstruct_attacker_formation_code(battle, own_team_id, roster, dictionary=
     formation["ps"] = [entries[slot] for slot in sorted(entries)]
     if combo:
         formation["sc"] = combo
+    # A4（2026-12-07 调研结论，60 场历史战报逐场核对）：战报**没有任何字段**能反推出
+    # 攻方阵型加成档位。核对过的候选全部否定：
+    #   - `players[].items[]` 的 type 4/5/6/7：type 4 的 `id/num` 与守阵 `cf.addpi` 无相关性
+    #     （同一 (id=14,num=31) 在 addpi 1/3/4/6 都出现过）；type 6 的 `ids` 与英雄技 `hs`
+    #     110/110 全部对不上；type 7 的 `cs` 键与守阵 `pcs` 36/36 全部对不上；
+    #   - `players[].ppbf`（`{mp, pbid, cp}`）是玩家层通灵条 buffer（`pbid` 是 bufferId 不是
+    #     技能号），与阵型加成无关；
+    #   - raw 里根本没有 `addpi` / `affixAttributeId` 这类键（60 场全文检索 0 命中）。
+    # 所以攻方档位如实标成 `unknown`（不是「已验证的 0」），写进 `affix_source` 与 source_fields。
+    affix_source = "unknown"
+    source_fields["a"] = "unknown（战报不携带 addpi，items/ppbf/raw 都反推不出）"
     formation["a"] = 0
     if formation_id is not None:
         formation["i"] = formation_id
@@ -1218,9 +1305,11 @@ def reconstruct_attacker_formation_code(battle, own_team_id, roster, dictionary=
     ok = bool(verify["decode_ok"] and verify["encode_round_trip"] and verify["game_parse_ok"])
     # 反向试装配：只有给了图鉴与背包才能做，逐格比对主精灵/契约的 (格号, raceId)
     verify["unverified_slots"] = sorted(unverified)
+    verify["form_switched_slots"] = sorted(form_switched)
     if dictionary and verify["decode_ok"]:
         slot_ok, slot_rows, slot_diff = _verify_slots_by_build(
-            decoded, pets, dictionary, entries, warnings, unverified_slots=unverified)
+            decoded, pets, dictionary, entries, warnings, unverified_slots=unverified,
+            form_switched_slots=form_switched)
         verify["build_slots_ok"] = slot_ok
         verify["slot_match"] = slot_rows
         verify["slot_diff"] = slot_diff
@@ -1229,18 +1318,25 @@ def reconstruct_attacker_formation_code(battle, own_team_id, roster, dictionary=
         warnings.append("没有图鉴，跳过反向试装配自检（只做 decode/encode/game_parse）")
     return {
         "code": code, "decoded": decoded, "source_fields": source_fields,
+        "affix_source": affix_source,
         "missing_fields": missing, "warnings": warnings, "verify": verify, "ok": ok,
         "source": RECONSTRUCT_SOURCE, "formation_id": formation_id, "hero_skill": hero,
-        "main_slots": sorted(entries), "contract_slots": [slot for slot, _iid, _race in contracts],
+        "main_slots": sorted(entries), "contract_slots": [row[0] for row in contracts],
     }
 
 
-def _verify_slots_by_build(decoded, pets, dictionary, entries, warnings, unverified_slots=None):
+def _verify_slots_by_build(decoded, pets, dictionary, entries, warnings, unverified_slots=None,
+                           form_switched_slots=None):
     """反编出的代码按官方口径装配回来，与战报的 (格号 → race) 逐格比对。
 
     unverified_slots：背包里查不到实例的格号。这些格没有实例可供反向装配（构建出来是
     空格），所以只标成「未核验」并写进 warnings，**不判成不一致**——否则背包快照比战报旧时
     会把一份按战报正确还原的代码误判成失败。格号/位置仍然严格比对（空格不会被当成对上）。
+
+    form_switched_slots（B4，2026-12-07）：背包里有该实例、但它与本场出战的**不是同一只**
+    （bi_44868074222 的 2180：背包 7548 / 本场 7547）。代码按战报写是对的，反向装配却只能
+    装配出背包那只，于是这一格必然对不上。处理方式与 `unverified_slots` 相同：记未核验 +
+    写清原因，**不判失败**——判据是「代码与战报一致」，不是「背包与战报一致」。
     """
     info = race_info(dictionary)
     by_base = pets_by_base(pets, info)
@@ -1258,6 +1354,7 @@ def _verify_slots_by_build(decoded, pets, dictionary, entries, warnings, unverif
         if isinstance(link.get("p"), int) and link["p"] != slot:
             expected_slots.setdefault(link["p"], {"r": link.get("r")})
     skipped = set(int(slot) for slot in (unverified_slots or ()))
+    switched = set(int(slot) for slot in (form_switched_slots or ()))
     rows, diff, skipped_hit = [], [], []
     for slot in range(9):
         got = slots[slot]
@@ -1276,6 +1373,13 @@ def _verify_slots_by_build(decoded, pets, dictionary, entries, warnings, unverif
             # 背包缺实例：反向装配拿不到这一格的实例，只记「未核验」，不判不一致
             row["verified"] = False
             row["reason"] = "背包缺该格实例，反向试装配无法覆盖"
+            rows.append(row)
+            skipped_hit.append(slot)
+            continue
+        if slot in switched and expected_race is not None and got_race != expected_race:
+            # 背包那只与本场出战的不是同一只：代码按战报写是对的，反向装配必然对不上
+            row["verified"] = False
+            row["reason"] = "背包编号与本场出战形态不是同一只，反向试装配无法覆盖"
             rows.append(row)
             skipped_hit.append(slot)
             continue

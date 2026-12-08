@@ -83,6 +83,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import sys
 import threading
 import time
@@ -253,6 +254,147 @@ def _jsonable(value, active=None):
         finally:
             active.discard(id(value))
     return value
+
+
+# ================================================================ 跨进程文件锁（E5）
+#
+# `index.json` 是「读 → 改 → 写」，旧实现只有进程内的 threading.Lock：CLI 的 `live` 与 Web 侧
+# 同时抓取时，两个进程各自读到旧索引、各自写回，后写的会把先写的记录整条抹掉（索引丢记录，
+# 而 battles/ 下的 record.json 还在 → `index_stale`）。这里补一层**跨进程**排他锁：
+#   - Windows 用 `msvcrt.locking`（对 lockfile 的第 0 字节加 LK_LOCK，阻塞等待，超时退出）；
+#   - 非 Windows（开发机/CI）退回 `fcntl.flock`；两者都不可用时退回进程内锁（并如实告警）。
+# 锁文件与目标文件同目录（`<name>.lock`），只保护写入这一段，不覆盖读。
+LOCK_SUFFIX = ".lock"
+#: 等锁的最长秒数（超时抛 ExportError，调用方能看到中文原因，而不是静默丢写）。
+LOCK_TIMEOUT = 30.0
+LOCK_POLL = 0.05
+
+
+class _FileLock(object):
+    """跨进程排他锁（Windows msvcrt / POSIX fcntl / 进程内兜底）。
+
+    用法::
+
+        with _file_lock(path):
+            ...读写 index.json...
+
+    **只对同一线程可重入**（用 `(线程, 路径)` 计数）：多线程共用同一个路径时，后来的线程必须
+    老老实实等系统锁 —— 旧实现按路径全局计数，第二个线程会被误判成「重入」直接放行，
+    于是跨进程互斥在进程内部形同虚设（并发 upsert 会互相覆盖索引）。
+    """
+
+    _local = threading.RLock()
+    _depths = {}                      # (thread_ident, path) -> 重入计数
+    _guard = threading.Lock()
+
+    def __init__(self, path, timeout=LOCK_TIMEOUT):
+        self.path = str(path) + LOCK_SUFFIX
+        self.timeout = float(timeout)
+        self._handle = None
+        self._key = None
+
+    def __enter__(self):
+        key = (threading.get_ident(), self.path)
+        with _FileLock._guard:
+            depth = _FileLock._depths.get(key, 0)
+        if depth:
+            # 同一线程重入：只加深计数，不再申请系统锁（msvcrt 的锁是进程级的）
+            _FileLock._depths[key] = depth + 1
+            self._key = key
+            return self
+        _FileLock._local.acquire()
+        try:
+            self._acquire_system()
+        except BaseException:
+            _FileLock._local.release()
+            raise
+        _FileLock._depths[key] = 1
+        self._key = key
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        key = self._key
+        if key is None:
+            return False
+        with _FileLock._guard:
+            depth = _FileLock._depths.get(key, 1) - 1
+            if depth > 0:
+                _FileLock._depths[key] = depth
+                return False
+            _FileLock._depths.pop(key, None)
+        try:
+            self._release_system()
+        finally:
+            self._key = None
+            _FileLock._local.release()
+        return False
+
+    # —— 系统锁 ——
+    def _acquire_system(self):
+        parent = os.path.dirname(self.path)
+        if parent and not os.path.isdir(parent):
+            try:
+                os.makedirs(parent, exist_ok=True)
+            except OSError:
+                pass
+        self._handle = open(self.path, "a+b")
+        deadline = time.time() + self.timeout
+        while True:
+            try:
+                self._lock_once()
+                return
+            except OSError:
+                if time.time() >= deadline:
+                    self._close_handle()
+                    raise ExportError("等待文件锁超时（%.0f 秒）：%s（另一个采集进程可能还在写）"
+                                      % (self.timeout, self.path), EXIT_IO)
+                time.sleep(LOCK_POLL)
+
+    def _lock_once(self):
+        handle = self._handle
+        try:
+            import msvcrt
+        except ImportError:
+            msvcrt = None
+        if msvcrt is not None:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _release_system(self):
+        handle = self._handle
+        if handle is None:
+            return
+        try:
+            try:
+                import msvcrt
+            except ImportError:
+                msvcrt = None
+            if msvcrt is not None:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass                        # 关句柄时系统会释放；这里失败只影响下一次拿锁速度
+        finally:
+            self._close_handle()
+
+    def _close_handle(self):
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
+def _file_lock(path, timeout=LOCK_TIMEOUT):
+    """`path` 的跨进程排他锁（同进程可重入）；用法见 `_FileLock`。"""
+    return _FileLock(path, timeout=timeout)
 
 
 def _atomic_write_text(path, text):
@@ -1016,7 +1158,13 @@ def winner_from_report(reported, own_team_id):
 
 
 def _team_players(raw):
-    """战报 or.team[] → [{team_id, names: [...], players: [...]}]。"""
+    """战报 or.team[] → [{team_id, names: [...], uids: [...], players: [...]}]。
+
+    `uids`（C1，2026-12-07）：战报 `players[].id` 就是玩家的数字 UID（实机核对 60 场：
+    452 个玩家条目里 452 个 `id` 都是可转整数的数字 UID，与 capture/ 里 `16_24_O`/`16_6_2`
+    的 `username` 同域）。旧代码硬写 `opponent.uid = None`，`DefenderPool.match` 只能退回
+    按昵称匹配 —— 同名玩家会被判成歧义、白白丢掉守阵。
+    """
     teams = []
     initial = raw.get("or") if isinstance(raw, dict) else None
     if not isinstance(initial, dict):
@@ -1028,6 +1176,7 @@ def _team_players(raw):
         if team_id is None:
             team_id = index
         names = []
+        uids = []
         players = []
         for player in team.get("players") or []:
             if not isinstance(player, dict):
@@ -1036,7 +1185,11 @@ def _team_players(raw):
             name = _text(player.get("name")) or _text(player.get("nn"))
             if name and name not in names:
                 names.append(name)
-        teams.append({"team_id": team_id, "names": names, "players": players})
+            uid = _as_int(player.get("id"))
+            if uid is not None and uid not in uids:
+                uids.append(uid)
+        teams.append({"team_id": team_id, "names": names, "uids": uids,
+                      "players": players})
     return teams
 
 
@@ -1124,12 +1277,8 @@ def attacker_summary(battle, own_team_id):
         # battle_report 的 identity_flags 只覆盖 ias/ibs/ics/is；icr（猎手/替身，客户端
         # FighterInfo.isChaser）只在 is_chaser 里 —— 不补进这里，核验就永远看不到 icr 标记，
         # 会把 icr 单位当成同格的第二只主精灵（2026-11-29 实机误拒的根因之一）。
-        flags = dict(fighter.get("identity_flags") or {})
-        if "icr" not in flags:
-            if fighter.get("is_chaser") is not None:
-                flags["icr"] = fighter.get("is_chaser")
-            elif isinstance(fighter.get("raw"), dict) and "icr" in fighter["raw"]:
-                flags["icr"] = fighter["raw"].get("icr")
+        # B5（2026-12-07）：icr 回填抽成 `_fighter_flags`，`_same_slot_second_units` 用同一份。
+        flags = _fighter_flags(fighter)
         fighters.append({
             "fighter_id": _as_int(fighter.get("fighter_id")),
             "race_id": _as_int(fighter.get("race_id")),
@@ -1438,6 +1587,52 @@ def name_is_owned(value, owned):
     return player in set(_split_names(names))
 
 
+def _carry_pair_kind(carry, dictionary, owner_race, carried_race):
+    """(主人 raceId, 候选附属 raceId) → 携带种类；精确配不上时按本体再试一次。
+
+    口径与 `attach_same_slot_carries` 一致：官方 CarryConfigXML 的 `c`/`ced` 逐个列了本体与
+    皮肤，**精确匹配优先**；精确配不上才退到「两边都归一到本体」再查一次（战报里最常见的是
+    同一只精灵的另一个形态号）。两条都配不上返回 None（不是神使）。
+    """
+    kind = _carry_kind_of(carry, owner_race, carried_race)
+    if kind is not None:
+        return kind
+    owner_base = _base_race_of(dictionary, owner_race)
+    carried_base = _base_race_of(dictionary, carried_race)
+    if owner_base is None or carried_base is None:
+        return None
+    if (owner_base, carried_base) == (_as_int(owner_race), _as_int(carried_race)):
+        return None                    # 本体就是原值，上面已经试过，不必重复
+    return _carry_kind_of(carry, owner_base, carried_base)
+
+
+def _carry_bidirectional(carry, dictionary, owner_race, carried_race):
+    """**双向**交叉校验：(主人, 附属) 必须在官方 CarryConfigXML 里互相点名（B5 第二道闸）。
+
+    只要求「同一行里同时出现 owner 与 carried」不够稳：`c`/`ced` 是两张列表，同一行里的
+    任意一对都会被判成携带关系。这里额外要求：以 owner 为携带者能查到 carried（正向），
+    且以 carried 为携带者时**不存在**把 owner 当成附属的行（反向不矛盾）。
+    精确 raceId 与本体归一两套都试；任一通过即算双向成立。
+    返回 `(ok, kind, reason)`：`kind` 是判定出的携带种类，`reason` 是不成立时的中文原因。
+    """
+    if carry is None:
+        return False, None, "官方携带表 CarryConfigXML 不可用"
+    pairs = [(_as_int(owner_race), _as_int(carried_race))]
+    pairs.append((_base_race_of(dictionary, owner_race), _base_race_of(dictionary, carried_race)))
+    for owner, carried in pairs:
+        if owner is None or carried is None:
+            continue
+        kind = _carry_kind_of(carry, owner, carried)
+        if kind is None:
+            continue
+        reverse = _carry_kind_of(carry, carried, owner)
+        if reverse is not None:
+            return False, kind, ("携带配置同时把 %s 写成 %s 的附属（双向都能配），无法确定谁是主"
+                                 % (carried, owner))
+        return True, kind, None
+    return False, None, "(%r, %r) 不在官方携带表里" % (owner_race, carried_race)
+
+
 def load_active_code(out_dir):
     """读我方当前出战阵型码文件 → dict 或 None（读不了/格式不对都返回 None + 原因）。
 
@@ -1739,7 +1934,21 @@ def _official_sources(cache_dir=None, log=None):
 # （bi_44822489160 的 0:2236 心动喵游·正理 366 万血）。这里在反编成功后按官方携带表判定第二只是否
 # 神使：是就写 ar=2 挂到该格主精灵的 a 上；书灵不创建战斗单位（同一份官方表 type=16 的原文口径），
 # 只记 warning；携带表不可用 / 判定不出时保持保守并写 warning，绝不猜。
-SAME_SLOT_EXCLUDED_FLAGS = ("ics", "ibs", "ias")
+#
+# B5（2026-12-07，假神使误判）：**`icr` 必须一起排除**。`icr` = 猎手/替身类附加单位
+# （客户端 `FighterInfo.isChaser`），它与主人同格但**不是神使**。旧口径只排除 ics/ibs/ias，
+# 于是 bi_44867905401 的 0:6866 心动喵游·正理（icr=真）被当成同格第二只，进而被携带表判成
+# 7087 狐艳天香·希望的「神使」写进阵型码 `ar=2`，给该格凭空加了一份同格单位；
+# 这就是 0:6866 的 +50,000 英雄技生命假神使偏差来源（正确代码里 6866 根本不该出现）。
+# 2026-12-07 实机核对 60 场：真正写进阵型码的神使在战报里**从不带 icr**，而带 icr 的
+# 两只（6866 心动喵游·正理 与 7087 狐艳天香·希望 同格）恰好都是「猎手/替身」。
+SAME_SLOT_EXCLUDED_FLAGS = ("ics", "ibs", "ias", "icr")
+# 只有一道 icr 过滤还不够：icr 标记本身可能因为客户端版本差异缺失或被写成别的形态。
+# 所以补两个与官方表无关的交叉校验（都在 `attach_same_slot_carries` 里）：
+#   1. 携带关系必须**双向**成立（官方 CarryConfigXML：主人能带这只，且这只的携带者列表里
+#      确实有这个主人）—— 单靠 (owner, carried) 在同一行里出现还不够，容易把「同一批
+#      可携带精灵」误配成一对；
+#   2. 同格第二只**必须在背包快照里**（反向试装配要能核对）；不在的一律不补。
 
 
 def _battle_fighters_of(battle):
@@ -1765,6 +1974,22 @@ def _fighter_slot(fighter):
     return None
 
 
+def _fighter_flags(fighter):
+    """战报 fighter → 归一后的身份标记 `{ias, ibs, ics, icr}`。
+
+    2026-11-29 的实机误拒与 2026-12-07 的 B5 假神使同源：`battle_report` 的 `identity_flags`
+    不含 `icr`（客户端 `FighterInfo.isChaser`），它只在 `is_chaser` 字段与 `raw.icr` 里。
+    这里统一回填，`attacker_summary` 与 `_same_slot_second_units` 共用同一份口径。
+    """
+    flags = dict(fighter.get("identity_flags") or {})
+    if "icr" not in flags:
+        if fighter.get("is_chaser") is not None:
+            flags["icr"] = fighter.get("is_chaser")
+        elif isinstance(fighter.get("raw"), dict) and "icr" in fighter["raw"]:
+            flags["icr"] = fighter["raw"].get("icr")
+    return flags
+
+
 def _same_slot_second_units(battle, own_team_id):
     """战报 → {格号: [fighter, …]}：只收「同格第二只」候选（排除契约/召唤、开战后登场、克隆）。"""
     grouped = {}
@@ -1773,7 +1998,11 @@ def _same_slot_second_units(battle, own_team_id):
             continue
         if _as_int(fighter.get("team_id")) != own_team_id:
             continue
-        flags = fighter.get("identity_flags") or {}
+        # B5 根因：`battle_report` 的 `identity_flags` 只覆盖 ias/ibs/ics/is，`icr`（猎手/替身）
+        # 只写在 `is_chaser` 与 `raw.icr` 里。旧代码直接读 `identity_flags`，于是 SAME_SLOT_
+        # EXCLUDED_FLAGS 里的 `icr` 永远不生效 —— 同格的猎手被当成第二只主精灵（bi_44867905401
+        # 的 0:6866 就是这么被补成「神使」的）。这里用与 `attacker_summary` 同一个回填口径。
+        flags = _fighter_flags(fighter)
         if any(flags.get(name) is True for name in SAME_SLOT_EXCLUDED_FLAGS):
             continue
         slot = _fighter_slot(fighter)
@@ -1878,14 +2107,16 @@ def attach_same_slot_carries(result, battle, own_team_id, dictionary=None, carry
                             % (slot, owner_base))
             continue
         other = fighters[0] if fighters[0] is not owner else fighters[1]
-        kinds = [(owner.get("race_id"), other.get("race_id"))]
-        kinds.append((_base_race_of(dictionary, owner.get("race_id")),
-                      _base_race_of(dictionary, other.get("race_id"))))
-        kind = None
-        for owner_race, carried_race in kinds:
-            kind = _carry_kind_of(carry, owner_race, carried_race)
-            if kind is not None:
-                break
+        # 交叉校验（B5）：精确 raceId 先试，再按本体试一次；两条都配不上就不是神使。
+        # 并且必须**双向**成立（官方表里主人→附属与附属→主人不互相矛盾）+ 附属在背包快照里。
+        paired, kind, reason = _carry_bidirectional(
+            carry, dictionary, owner.get("race_id"), other.get("race_id"))
+        if not paired:
+            warnings.append("%d 号格同格第二只 %s（%s）与主人 %s 的携带关系不成立（%s），不补"
+                            % (slot, other.get("name") or other.get("race_id"),
+                               other.get("race_id"), owner.get("name") or owner.get("race_id"),
+                               reason))
+            continue
         if kind is None:
             warnings.append("%d 号格同格第二只 %s（%s）不在官方携带表里，无法确认为神使，保守不补"
                             % (slot, other.get("name") or other.get("race_id"), other.get("race_id")))
@@ -1943,6 +2174,9 @@ def reconstruct_attacker_code(battle, own_team_id, roster_path=None, dictionary=
             summoners = loaded_summoners
     result = formation_code.reconstruct_attacker_formation_code(
         battle, own_team_id, roster, dictionary=dictionary, summoners=summoners)
+    # 独立自检（B6）要把代码装配回九宫格，需要背包 pets；挂在结果上供 `_code_verify_of_reconstruction`
+    # 取用（不写进 record.json：那里只挑白名单字段）。
+    result["_roster_pets"] = list(roster.get("pets") or [])
     if result.get("code") is not None and result.get("ok"):
         if carry is None:
             carry = official_carry(cache_dir)
@@ -1958,25 +2192,171 @@ def reconstruct_attacker_code(battle, own_team_id, roster_path=None, dictionary=
     return result
 
 
+def _independent_code_check(code, summary, dictionary=None, pets=None):
+    """编好的阵型码**独立**跑一遍官方口径，与战报逐槽比对（B6，不引用反编器的中间结果）。
+
+    步骤：`formation_code.decode(code)` → `to_game` → `game_encode` → `game_parse`（官方导入
+    检查）→ `build_slots`（按背包实例把代码装配回九宫格），然后把每一槽的主精灵与同格携带单位
+    按图鉴 `groupRaceId` 归到本体，与战报 `attacker_summary` 的主精灵逐槽比较。
+
+    返回 dict：
+      `ok`            独立检查是否全过（解码/官方口径/装配/逐槽比对/英雄技）；
+      `code_slots`    代码装配出的 {格号: 本体 raceId}（主精灵）；
+      `built_slots`   同一份装配结果，附带契约/携带与皮肤号，供人工核对；
+      `diff`          逐槽差异 [{slot, code, code_skin, report, report_skin, reason}]；
+      `problems`      结构性问题（代码解不出来、官方口径不过、装配失败…）；
+      `decode_ok` / `game_parse_ok` / `built`。
+
+    `dictionary` 不可用时不做本体归一（直接比 raceId）并在 `problems` 里如实说明。
+    """
+    out = {"ok": False, "code_slots": {}, "built_slots": {}, "diff": [], "problems": [],
+           "decode_ok": False, "game_parse_ok": None, "built": False}
+    text = _text(code)
+    if not text:
+        out["problems"].append("没有可核验的阵型码")
+        return out
+    try:
+        decoded = formation_code.decode(text)
+    except Exception as exc:                       # noqa: BLE001 - 解码失败只记录
+        out["problems"].append("阵型码无法解码（%s：%s）" % (type(exc).__name__, exc))
+        return out
+    out["decode_ok"] = True
+    try:
+        game_obj, _game_warnings = formation_code.to_game(decoded)
+        parsed = formation_code.game_parse(formation_code.game_encode(game_obj))
+        out["game_parse_ok"] = bool(parsed.get("ok"))
+        if not parsed.get("ok"):
+            out["problems"].append("官方口径自检不过：%s"
+                                    % "；".join(list(parsed.get("errors") or [])[:4]))
+    except Exception as exc:                       # noqa: BLE001
+        out["game_parse_ok"] = False
+        out["problems"].append("官方口径自检异常（%s：%s）" % (type(exc).__name__, exc))
+    slots = None
+    pets = pets if isinstance(pets, list) and pets else _roster_pets_of(summary)
+    if pets:
+        try:
+            info = formation_code.race_info(dictionary or {})
+            by_base = formation_code.pets_by_base(pets, info)
+            slots, build_warnings = formation_code.build_slots(decoded, by_base, info)
+            out["built"] = True
+            for note in list(build_warnings or [])[:6]:
+                out["problems"].append("装配说明：%s" % note)
+        except Exception as exc:                   # noqa: BLE001
+            out["problems"].append("反向装配失败（%s：%s）" % (type(exc).__name__, exc))
+    else:
+        out["problems"].append("没有背包快照，无法把阵型码装配回来逐槽核对")
+    report_slots, report_problems, _norm, _raw = _summary_main_races(summary, dictionary)
+    out["problems"].extend(list(report_problems or [])[:4])
+    # 契约/召唤精灵（ics）在战报里占自己的格，但在 `_summary_main_races` 的「主精灵」口径里被
+    # 排除（代码里它只写在召唤者的 `a` 里）。独立自检把代码装配回来时，这一格是有单位的，
+    # 所以这些格子改用战报的 ics 单位来比对 —— 否则「契约精灵占格」会被误判成差异。
+    report_links = _report_link_slots(summary, dictionary)
+    if slots is not None:
+        built = {}
+        for slot in range(9):
+            item = slots[slot] or {}
+            pet = item.get("pet") or {}
+            link = item.get("link_pet") or {}
+            built[slot] = {"main_race": _as_int(pet.get("race_id")),
+                           "base_race": _as_int(item.get("base_race_id")),
+                           "link_race": _as_int(link.get("race_id")),
+                           "link_base_race": _as_int(item.get("link_base_race_id"))}
+            if item.get("base_race_id") is not None:
+                out["code_slots"][slot] = _as_int(item.get("base_race_id"))
+        out["built_slots"] = built
+        for slot in sorted(set(out["code_slots"]) | set(report_slots)):
+            got = out["code_slots"].get(slot)
+            want = report_slots.get(slot)
+            if got == want:
+                continue
+            if slot not in report_slots and report_links.get(slot) == got:
+                continue                    # 这一格是契约/召唤精灵，战报用 ics 单位核对通过
+            out["diff"].append({"slot": slot, "code": got,
+                                "code_skin": (built.get(slot) or {}).get("main_race"),
+                                "report": want,
+                                "report_raw": _raw.get(slot),
+                                "reason": ("代码有这一格、战报没有" if want is None else
+                                           "战报有这一格、代码没有" if got is None else
+                                           "同一格的本体不同")})
+    if not report_slots:
+        out["problems"].append("战报里没有可用的我方主精灵，无法逐槽核对")
+    code_hero = None
+    combo = decoded.get("sc") if isinstance(decoded, dict) else None
+    if isinstance(combo, dict) and isinstance(combo.get("h"), dict):
+        code_hero = _as_int(combo["h"].get("i"))
+    report_hero = _as_int((summary or {}).get("hero_skill"))
+    if code_hero is not None and report_hero is not None and code_hero != report_hero:
+        out["problems"].append("英雄技不一致：代码 %s / 战报 %s" % (code_hero, report_hero))
+    out["ok"] = bool(out["decode_ok"] and out["game_parse_ok"] and out["built"]
+                      and report_slots and not out["diff"] and not out["problems"])
+    return out
+
+
+def _roster_pets_of(summary):
+    """战报摘要里能拿到的背包实例（`attacker_summary` 不带实例号时返回空表）。
+
+    独立自检要把代码装配回九宫格，必须有背包 pets；`resolve_code_from_reconstruction` 的调用链
+    会把 roster 的 pets 挂到 summary 的 `_roster_pets` 上（见 `reconstruct_attacker_code`）。
+    """
+    pets = (summary or {}).get("_roster_pets")
+    return pets if isinstance(pets, list) and pets else []
+
+
+def _report_link_slots(summary, dictionary=None):
+    """战报里**契约/召唤精灵**（`ics` 真）占的格子 → 本体 raceId。
+
+    独立自检（`_independent_code_check`）用它与代码装配出来的「独立占格关联单位」核对：
+    `_summary_main_races` 的主精灵口径把这些单位排除在外，只比主精灵会把契约精灵占的格子
+    误判成「代码多出来的一格」。同格出现多个 ics 单位时取第一个并保留原样（不猜）。
+    """
+    out = {}
+    for fighter in (summary or {}).get("fighters") or []:
+        flags = fighter.get("identity_flags") or {}
+        if flags.get("ics") is not True:
+            continue
+        slot = fighter.get("slot")
+        race = _as_int(fighter.get("race_id"))
+        if slot is None or race is None or race <= 0:
+            continue
+        out.setdefault(slot, _base_race_of(dictionary, race))
+    return out
+
+
 def _code_verify_of_reconstruction(result, summary, dictionary=None):
-    """反编结果 → `attacker_formation_verify`（与 verify_code_against_summary 同形）。"""
+    """反编结果 → `attacker_formation_verify`（与 verify_code_against_summary 同形）。
+
+    **B6（2026-12-07）：自检必须独立，不能自证。** 旧实现直接从反编器自己产出的
+    "`slot_match[].expected`" 抄出 `code_slots`，再和 `report_slots` 比 —— 但两边都来自同一个
+    反编过程，代码编错了它们当然还是一致（bi_44757670354 的 0 号格就是这么「通过」的：
+    战报 713「纸笔漫境·阿瑞斯」，代码写 7616 的本体，两边的"期望值"都是 7616）。
+    现在改成把最终编出的 `code` **独立**走一遍 `decode → game_parse → build_slots`，用装配结果
+    与战报逐槽按图鉴 `groupRaceId` 归一后比较；差异写进 `verify.diff`（含槽位、代码本体、
+    战报本体、代码皮肤、战报皮肤），`verify.ok` 只在这些独立检查全过时为真。
+    """
     detail = result.get("verify") or {}
     report_slots, _problems, normalized, raw_slots = _summary_main_races(summary, dictionary)
-    verify = {"ok": bool(result.get("ok")),
+    independent = _independent_code_check(result.get("code"), summary, dictionary,
+                                          pets=result.get("_roster_pets"))
+    verify = {"ok": bool(result.get("ok") and independent["ok"]),
               "code_ok": bool(detail.get("decode_ok")),
-              "code_slots": dict((str(row.get("slot")), row.get("expected"))
-                                 for row in detail.get("slot_match") or []),
+              "code_slots": dict((str(key), value)
+                                 for key, value in independent["code_slots"].items()),
               "report_slots": dict((str(key), value) for key, value in report_slots.items()),
               "report_slots_raw": dict((str(key), value) for key, value in raw_slots.items()),
               "normalized": [dict(item, side="report") for item in normalized],
               "normalization_note": _normalization_note(dictionary, normalized),
               "dictionary_available": bool(_dict_pets_by_id(dictionary)),
-              "diff": list(detail.get("slot_diff") or []),
+              "diff": list(independent["diff"]),
               "problems": [],
               "code_hero": result.get("hero_skill"),
               "report_hero": _as_int((summary or {}).get("hero_skill")),
               "source": formation_code.RECONSTRUCT_SOURCE,
               "fields": result.get("source_fields"),
+              # A4/B1：攻方阵型加成档位的来源。战报不携带 addpi，反编一律 a=0 且标 unknown，
+              # 绝不把它伪装成「已验证的 0」（见 formation_code 的调研结论）。
+              "affix_source": result.get("affix_source") or "unknown",
+              "affix_value": _as_int((formation_code.decode(result["code"]).get("a"))
+                                     if result.get("code") else None),
               "missing": result.get("missing_fields"),
               "game_parse_ok": detail.get("game_parse_ok"),
               "encode_round_trip": detail.get("encode_round_trip"),
@@ -1984,7 +2364,11 @@ def _code_verify_of_reconstruction(result, summary, dictionary=None):
               "unverified_slots": list(detail.get("unverified_slots") or []),
               "failure": result.get("failure"),
               # SIM-4：按官方携带表补进来的同格神使（写进 record.json 供人工核对）
-              "same_slot_carries": list(result.get("same_slot_carries") or [])}
+              "same_slot_carries": list(result.get("same_slot_carries") or []),
+              # B6：独立自检明细（不复用反编器自己的 expected）
+              "independent": {key: independent[key] for key in
+                              ("ok", "code_slots", "built_slots", "diff", "problems",
+                               "decode_ok", "game_parse_ok", "built")}}
     return verify
 
 
@@ -2345,6 +2729,7 @@ def _opponent_of(battle, own_team_id, own_names=None):
                 exclude[team["team_id"]] = "own_player_name:" + "、".join(matched)
     candidates = [team for team in teams if team["team_id"] not in exclude]
     names = []
+    uids = []
     team_id = None
     for team in candidates:
         if team_id is None:
@@ -2352,8 +2737,17 @@ def _opponent_of(battle, own_team_id, own_names=None):
         for name in team["names"]:
             if name not in names:
                 names.append(name)
+        for uid in team.get("uids") or ():
+            if uid not in uids:
+                uids.append(uid)
+    # C1（2026-12-07）：`players[].id` 是玩家数字 UID，恢复它让 DefenderPool.match 能走
+    # 「UID 精确匹配」主路径（旧代码硬写 None，只能按昵称匹配，同名玩家判歧义后白白丢守阵）。
+    # 多支候选队伍（判不出我方队伍号）时**不猜**：uid 留 None，原因写进 ambiguous。
+    uid = uids[0] if (len(uids) == 1 and len(candidates) == 1) else None
     out = {"team_id": team_id, "player_name": names[0] if names else "",
-           "player_names": names, "uid": None}
+           "player_names": names, "uid": uid}
+    if uids:
+        out["player_uids"] = sorted(uids)
     if exclude:
         out["excluded"] = [{"team_id": key, "reason": value} for key, value in sorted(exclude.items())]
     if own_team_id is None and len(candidates) > 1:
@@ -2361,6 +2755,248 @@ def _opponent_of(battle, own_team_id, own_names=None):
                             "只按己方玩家名白名单排除了 %d 支，名字可能不全，请补 --own-name 后重解析"
                             % (len(candidates), len(exclude)))
     return out
+
+
+def _defender_arena_shape(defender):
+    """归一守阵 dict（cf + records）→ `arena` 认的守阵条目（formation + pets）。
+
+    战报基准里的 `defender.json` 是 `opponents_from_messages` 的形状（`cf` 是 `#` 串、
+    `records` 是按实例号索引的 dict），而 `arena.game_formation_of` / `encode_game_code`
+    吃的是 `capture/` 归一后的形状（`formation` 是 dict、`pets` 是记录列表）。这里只做形状
+    转换，不补任何字段：`records` 的键（字符串/整数混用）统一成 int 后按记录自带的 `id`
+    对齐到 `cf.ps` 的实例号。
+    """
+    if not isinstance(defender, dict):
+        return None
+    cf = defender.get("cf") if isinstance(defender.get("cf"), dict) else {}
+    if not cf.get("ps"):
+        return None
+    records = defender.get("records")
+    pets = []
+    if isinstance(records, dict):
+        for key, value in records.items():
+            if not isinstance(value, dict):
+                continue
+            record = dict(value)
+            if _as_int(record.get("id")) is None:
+                record["id"] = _as_int(key)
+            pets.append(record)
+    elif isinstance(records, list):
+        pets = [dict(item) for item in records if isinstance(item, dict)]
+    return {"uid": _as_int(defender.get("uid")), "name": _text(defender.get("name")),
+            "formation": dict(cf), "pets": pets,
+            "buff_id": defender.get("defense_buff")}
+
+
+def defender_formation_code(defender, dictionary=None, battle=None, own_team_id=None):
+    """归一守阵 → (守方阵型代码, 独立自检明细)。**D4：攻守双阵自动编译对称化。**
+
+    用 `aoqi_sim.arena.game_formation_of` 生成官方对象，再 `encode_game_code` 编成游戏能导入的
+    代码；编完立刻独立跑 `decode → game_parse`，并把守阵 `cf` 的**逐格实例号 → 本体 raceId**
+    与代码解码结果逐格比对（`skin=False` 会写本体，比对时同样按图鉴归到本体）。
+    `battle` 给了就再用战报的守方单位交叉核对一次（只做观察，不阻断）。
+
+    返回 `{"code", "ok", "verify", "warnings"}`；`code` 为 None 表示这支守阵没有可编码的
+    站位（没有 cf.ps 或记录全缺）。
+    """
+    from aoqi_sim import arena
+    out = {"code": None, "ok": False, "warnings": [],
+           "verify": {"ok": False, "game_parse_ok": None, "decode_ok": False,
+                      "slots": {}, "code_slots": {}, "diff": [], "problems": []}}
+    shaped = _defender_arena_shape(defender)
+    if shaped is None:
+        out["verify"]["problems"].append("守阵没有 cf.ps，无法生成阵型代码")
+        return out
+    by_id = _dict_pets_by_id(dictionary)
+    base_of = (lambda race: formation_code.base_race_of(by_id, int(race))) if by_id else None
+    # 守方阵型码按**游戏自己的导出形态**写：`r` 保留记录里的形态号、皮肤另写 `f`（`skin=True`）。
+    # 与攻方反编「r 写本体 + f 写皮肤」不同，但这正是客户端导出的形状，导入最忠实；
+    # 逐格核对时两边都按图鉴归到本体，所以不影响判据。
+    try:
+        code = arena.encode_game_code(shaped, skin=True)
+    except Exception as exc:                       # noqa: BLE001 - 编码失败只记录
+        out["warnings"].append("守阵阵型代码生成失败：%s：%s" % (type(exc).__name__, exc))
+        out["verify"]["problems"].append(out["warnings"][-1])
+        return out
+    obj, game_warnings = arena.game_formation_of(shaped, skin=base_of is None, base_of=base_of)
+    out["warnings"].extend(game_warnings)
+    out["code"] = code
+    verify = out["verify"]
+    try:
+        formation_code.decode(code)
+        verify["decode_ok"] = True
+    except Exception as exc:                       # noqa: BLE001
+        verify["problems"].append("守方阵型代码无法解码（%s：%s）" % (type(exc).__name__, exc))
+    try:
+        parsed = formation_code.game_parse(code)
+        verify["game_parse_ok"] = bool(parsed.get("ok"))
+        if not parsed.get("ok"):
+            verify["problems"].append("守方阵型代码官方口径不通过：%s"
+                                       % "；".join(list(parsed.get("errors") or [])[:4]))
+    except Exception as exc:                       # noqa: BLE001
+        verify["game_parse_ok"] = False
+        verify["problems"].append("守方阵型代码官方口径异常（%s：%s）"
+                                   % (type(exc).__name__, exc))
+    # 逐格核对：守阵 cf 的实例号 → 本体 raceId，与代码解码出来的本体逐格比
+    expected = _defender_slot_races(shaped, base_of)
+    verify["slots"] = dict((str(key), value) for key, value in expected.items())
+    if verify["decode_ok"]:
+        try:
+            decoded = formation_code.decode(code)
+            got = {}
+            for entry in decoded.get("ps") or []:
+                if not isinstance(entry, dict):
+                    continue
+                slot = _as_int(entry.get("p"))
+                race = _as_int(entry.get("r"))
+                if slot is None or race is None:
+                    continue
+                base = formation_code.base_race_of(by_id, race) if by_id else race
+                # 契约/召唤精灵（ar=1）在代码里写在召唤者的 `a` 里，但它们**占自己的格**；
+                # 守阵 `cf.ps` 里同样按独立格写，所以这一格的期望值要连 `a.p`/`a.r` 一起收。
+                got.setdefault(slot, base)
+                link = entry.get("a")
+                if isinstance(link, dict) and _as_int(link.get("p")) is not None:
+                    link_slot = _as_int(link.get("p"))
+                    link_race = _as_int(link.get("r"))
+                    if link_race is not None:
+                        link_base = (formation_code.base_race_of(by_id, link_race)
+                                     if by_id else link_race)
+                        got.setdefault(link_slot, link_base)
+            verify["code_slots"] = dict((str(slot), race) for slot, race in got.items()
+                                        if race is not None)
+            for slot in _slot_union(expected, verify["code_slots"]):
+                want = expected.get(slot)
+                have = verify["code_slots"].get(str(slot))
+                if want != have:
+                    verify["diff"].append({"slot": slot, "code": have, "defender": want,
+                                           "reason": "守阵代码与守阵 cf.ps 不一致"})
+        except Exception as exc:                   # noqa: BLE001
+            verify["problems"].append("守方阵型代码逐格核对失败（%s：%s）"
+                                       % (type(exc).__name__, exc))
+    if battle is not None and own_team_id is not None:
+        # 守方 = 战报里**不是**己方的那支队伍（通常 own_team_id=0 时守方是 1）。
+        defender_team = 1 - int(own_team_id) if int(own_team_id) in (0, 1) else None
+        report = (_battle_side_slot_races(battle, defender_team, dictionary)
+                  if defender_team is not None else {})
+        verify["battle_slots"] = dict((str(key), value) for key, value in report.items())
+        for slot in _slot_union(report, verify["code_slots"]):
+            want = report.get(slot)
+            have = verify["code_slots"].get(str(slot))
+            if want is None or have is None:
+                continue                    # 战报侧缺这一格（开战后登场等）不算差异
+            if want != have:
+                verify["diff"].append({"slot": slot, "code": have, "battle": want,
+                                        "reason": "守方阵型代码与战报守方单位不一致"})
+    verify["ok"] = bool(verify["decode_ok"] and verify["game_parse_ok"]
+                        and not verify["diff"] and not verify["problems"])
+    out["ok"] = verify["ok"]
+    return out
+
+
+def _slot_union(left, right):
+    """两个 {格号: …}（键可能是 int 或 str）→ 排序后的格号集合。"""
+    slots = set()
+    for table in (left, right):
+        for key in table or ():
+            slot = _as_int(key)
+            if slot is not None:
+                slots.add(slot)
+    return sorted(slots)
+
+
+def _defender_slot_races(shaped, base_of):
+    """守阵条目 → {格号: 本体 raceId}（按 `cf.ps` 的实例号查记录 `r`）。"""
+    expected = {}
+    by_id = {}
+    for record in shaped.get("pets") or []:
+        instance = _as_int(record.get("id"))
+        if instance is not None:
+            by_id[instance] = record
+    ids = str((shaped.get("formation") or {}).get("ps") or "").split("#")
+    if len(ids) != 9:
+        return expected
+    for slot, text in enumerate(ids):
+        instance = _as_int(text)
+        if instance is None or instance <= 0:
+            continue
+        race = _as_int((by_id.get(instance) or {}).get("r"))
+        if race is None:
+            continue
+        expected[slot] = base_of(race) if base_of is not None else race
+    return expected
+
+
+def _battle_side_slot_races(battle, team_id, dictionary=None):
+    """战报某一方的主精灵 → {格号: 本体 raceId}（排除 ics/ibs/ias/icr）。"""
+    out = {}
+    for fighter in _battle_fighters_of(battle):
+        if not isinstance(fighter, dict):
+            continue
+        if _as_int(fighter.get("team_id")) != _as_int(team_id):
+            continue
+        flags = _fighter_flags(fighter)
+        if any(flags.get(name) is True for name in SAME_SLOT_EXCLUDED_FLAGS):
+            continue
+        slot = _fighter_slot(fighter)
+        race = _as_int(fighter.get("race_id"))
+        if slot is None or race is None or race <= 0:
+            continue
+        out.setdefault(slot, _base_race_of(dictionary, race))
+    return out
+
+
+def _record_defender_formation_fields(defender, battle=None, own_team_id=None, dictionary=None,
+                                      warnings=None):
+    """守方阵型段 → **只含 record.json 字段**的 dict（`build_record` 与 reparse 共用）。"""
+    data = _record_defender_formation(defender, battle, own_team_id, dictionary, warnings)
+    return {"defender_formation": data.get("formation"),
+            "defender_formation_code": data.get("code"),
+            "defender_formation_source": data.get("source"),
+            "defender_code_verify": data.get("verify"),
+            "defender_formation_warnings": list(data.get("warnings") or [])}
+
+
+def _record_defender_formation(defender, battle=None, own_team_id=None, dictionary=None,
+                               warnings=None):
+    """守阵 → 记录里的守方阵型段（D4）。守阵缺项时返回字段齐全的空结构，不丢键。"""
+    empty = {"formation": None, "code": None, "source": None, "verify": None,
+             "warnings": []}
+    if not isinstance(defender, dict):
+        return dict(empty, source="none",
+                    warnings=["没有配对到守阵，守方阵型代码留空"])
+    try:
+        result = defender_formation_code(defender, dictionary=dictionary, battle=battle,
+                                         own_team_id=own_team_id)
+    except Exception as exc:                       # noqa: BLE001 - 单场失败不拖垮落盘
+        text = "守方阵型代码生成异常（%s：%s）" % (type(exc).__name__, exc)
+        if isinstance(warnings, list):
+            warnings.append(text)
+        return dict(empty, source="derived", warnings=[text])
+    shaped = _defender_arena_shape(defender)
+    formation = None
+    if shaped is not None:
+        try:
+            from aoqi_sim import arena
+            formation, _warnings = arena.formation_of(shaped)
+        except Exception:                          # noqa: BLE001 - 只影响展示用的最小阵型
+            formation = None
+    notes = list(result.get("warnings") or [])
+    verify = result.get("verify") or {}
+    for problem in verify.get("problems") or []:
+        if problem not in notes:
+            notes.append(problem)
+    for item in verify.get("diff") or []:
+        notes.append("%s 号格 守方代码=%r 比对=%r（%s）"
+                     % (item.get("slot"), item.get("code"),
+                        item.get("defender", item.get("battle")), item.get("reason")))
+    if isinstance(warnings, list):
+        for note in notes:
+            if note not in warnings:
+                warnings.append(note)
+    return {"formation": formation, "code": result.get("code"),
+            "source": "defender_cf" if result.get("code") else "none",
+            "verify": verify, "warnings": notes}
 
 
 def _defender_summary(defender):
@@ -2507,9 +3143,79 @@ def command_evidence(out_dir, command, exclude_key=None, verified_only=False):
             found.append(key)
     return found
 
+# B7：诊断类别判定。关键类别永远排在最前、且不参与降级截断；其余按类别聚合计数量。
+DIAGNOSTIC_KEY_CATEGORIES = ("阵型码", "守阵", "编译", "装配", "背包", "胜负", "场景")
+#: 每类噪音最多保留几条原文（其余折成一行「另有 N 条同类」）。
+DIAGNOSTIC_PER_CATEGORY = 3
+#: 非关键类别合计最多保留几条（关键类别不占这个名额，也不受它限制）。
+DIAGNOSTIC_NOISE_LIMIT = 24
+
+
+def _diagnostic_category(text):
+    """一条诊断 → 聚合类别（去掉路径里的下标与具体数字，让同类噪音归到一起）。"""
+    text = _text(text)
+    if not text:
+        return ""
+    # `$/br/fr/0/rl/12/prl/0：目标记录缺少 tci（…）` → `$/br/fr/rl/prl：目标记录缺少 tci（…）`
+    head, sep, tail = text.partition("：")
+    if sep and head.startswith("$"):
+        head = re.sub(r"/\d+(?=/|$)", "", head)
+        return head + sep + tail
+    return text
+
+
+def _distilled_diagnostics(diagnostics):
+    """战报诊断 → 按类别限流后的明文列表（B7）。
+
+    返回顺序：关键类别（`DIAGNOSTIC_KEY_CATEGORIES` 命中）按出现顺序在前，其余类别
+    按首次出现顺序在后；每类超过 `DIAGNOSTIC_PER_CATEGORY` 条的只留前几条 + 一行汇总；
+    非关键类别合计超过 `DIAGNOSTIC_NOISE_LIMIT` 条时按类继续丢弃（关键类别一条不丢）。
+    """
+    raw = [text for text in (diagnostics or []) if isinstance(text, str) and text.strip()]
+    seen = []
+    buckets = {}
+    for text in raw:
+        if text in buckets.setdefault(_diagnostic_category(text), []):
+            continue
+        buckets[_diagnostic_category(text)].append(text)
+        if _diagnostic_category(text) not in seen:
+            seen.append(_diagnostic_category(text))
+
+    def is_key(category):
+        return any(marker in category for marker in DIAGNOSTIC_KEY_CATEGORIES)
+
+    out = []
+    noise_total = 0
+    for category in sorted(seen, key=lambda item: 0 if is_key(item) else 1):
+        rows = buckets[category]
+        if is_key(category):
+            out.extend(rows)
+            continue
+        allowed = min(len(rows), DIAGNOSTIC_PER_CATEGORY, max(0, DIAGNOSTIC_NOISE_LIMIT - noise_total))
+        out.extend(rows[:allowed])
+        noise_total += allowed
+        if allowed < len(rows):
+            out.append("（同类诊断另有 %d 条已按类别合并：%s）" % (len(rows) - allowed, _short(rows[0])))
+    return out
+
+
+def _short(text, limit=60):
+    """诊断摘要用短文本（超长截断加省略号）。"""
+    value = _text(text)
+    return value if len(value) <= limit else value[:limit - 1] + "…"
+
+
 def _record_warnings(battle, code_verify, code_note):
-    """记录里的 warnings：战报诊断 + 阵型码核验的中文明文（不一致必须留痕）。"""
-    items = list((battle or {}).get("diagnostics") or [])[:20]
+    """记录里的 warnings：战报诊断 + 阵型码核验的中文明文（不一致必须留痕）。
+
+    **B7（2026-12-07）：诊断按类别限流。** 旧实现直接 `[:20]` 截断，而战报诊断里
+    "「目标记录缺少 tci」一类的高频噪音每场都有几十条（bi_44868074222 的 20 条预警全是它），
+    于是阵型码核验、编译/装配这类关键告警被整条挤出 warnings —— 等于静默丢掉。
+    现在先按类别（去掉路径里的下标后取前缀）聚合计数，每类只留前 N 条 + 一行「另有 K 条同类」，
+    并把告警总量上限留给关键类别；关键类别（阵型码/阵型码核验/守阵/编译/装配/背包）永远
+    排在最前面且不参与降级截断。
+    """
+    items = _distilled_diagnostics((battle or {}).get("diagnostics"))
     detail = code_verify or {}
     if code_verify:
         diff = format_verify_detail(detail)
@@ -2518,11 +3224,11 @@ def _record_warnings(battle, code_verify, code_note):
             text = "阵型码核验不通过：" + (diff or "自检未通过（%s）"
                                           % (detail.get("failure") or "decode/官方口径"))
             if text not in items:
-                items.append(text)
+                items.insert(0, text)
     elif code_note:
         text = "阵型码未绑定：" + code_note
         if text not in items:
-            items.append(text)
+            items.insert(0, text)
     return items
 
 def build_record(battle, source, options, pool, arena_info=None, warnings=None):
@@ -2577,6 +3283,9 @@ def build_record(battle, source, options, pool, arena_info=None, warnings=None):
         log=warnings.append if isinstance(warnings, list) else None,
         dictionary=dictionary, summoners=summoners,
         own_pool=getattr(options, "own_pool", None))
+    # D4：守方阵型代码（与攻方反编对称）。守阵池没命中时给一份空结构，字段仍然存在。
+    defender_formation = _record_defender_formation(defender, battle, own_team_id, dictionary,
+                                                    warnings)
     if warnings is not None:
         # 阵型码核验不通过 / 未绑定的原因必须留在明文告警里（不静默吞掉）
         if code_verify and not code_verify.get("ok"):
@@ -2655,9 +3364,17 @@ def build_record(battle, source, options, pool, arena_info=None, warnings=None):
         "own_team_source": own_source,
         "opponent": dict(opponent, matched=defender is not None, match=defender_how),
         "defender_source": (defender.get("source") if defender else "none"),
-        "defender_path": "defender.json" if defender else None,
-        "defender_summary": _defender_summary(defender),
-        "attacker_formation_code": code,
+    "defender_path": "defender.json" if defender else None,
+    "defender_summary": _defender_summary(defender),
+    # D4（2026-12-07）：守方阵型代码与攻方对称自动编译，独立自检明细单独留档。
+    # `defender_formation` 是最小阵型对象（ps/sc/a/i），`defender_formation_code` 是游戏能导入的
+    # `AQ…LEGEND` 代码，`defender_code_verify` 是「decode + 官方口径 + 逐格核对」的明细。
+    "defender_formation": defender_formation.get("formation"),
+    "defender_formation_code": defender_formation.get("code"),
+    "defender_formation_source": defender_formation.get("source"),
+    "defender_code_verify": defender_formation.get("verify"),
+    "defender_formation_warnings": list(defender_formation.get("warnings") or []),
+    "attacker_formation_code": code,
         "attacker_formation_source": code_source,
         "attacker_formation_self_check": code_check,
         "attacker_formation_verify": code_verify,
@@ -2879,18 +3596,42 @@ class BenchmarkStore(object):
     def _write_inspection(self, record_key, inspection):
         return _atomic_write_json(self.inspection_path(record_key), inspection)
 
-    def _write_defender(self, record_key, defender):
-        return _atomic_write_json(self.defender_path(record_key), defender)
+    def _write_defender(self, record_key, defender, formation_fields=None):
+        """写 `defender.json`：守阵原始内容 + **守方阵型代码**（与 record.json 同源同值）。
+
+        为什么要把代码也写进 defender.json：只读 defender.json 的下游（`--defender-json`
+        重放、守阵池装配、人工核对）以前只能从 record.json 里再翻一次代码；两份文件
+        各写一半口径容易漂。现在 `code` / `code_verify` 与 record.json 的
+        `defender_formation_code` / `defender_code_verify` **逐字相同**（同一份数据），
+        原有字段一个不改、只新增，向后兼容。
+        """
+        payload = dict(defender or {})
+        if formation_fields:
+            payload["code"] = formation_fields.get("defender_formation_code")
+            payload["code_verify"] = formation_fields.get("defender_code_verify")
+            payload["code_formation"] = formation_fields.get("defender_formation")
+            payload["code_source"] = formation_fields.get("defender_formation_source")
+        elif payload.get("code") is None and not payload.get("code_verify"):
+            # 调用方没给新算的代码：保留 defender.json 里已有的代码字段（重解析时常见）
+            payload.pop("code", None)
+            payload.pop("code_verify", None)
+        return _atomic_write_json(self.defender_path(record_key), payload)
 
     def update_index(self, record):
-        """把一条记录写进索引并重算统计（原子写）。"""
-        index = self.load_index()
-        entries = index.get("entries") or {}
-        entries[record["record_key"]] = _index_entry(record)
-        index.update({"schema_version": SCHEMA_VERSION, "kind": INDEX_KIND,
-                      "updated_at": _now_iso(), "stats": _stats(list(entries.values())),
-                      "entries": entries})
-        _atomic_write_json(self.index_path, index)
+        """把一条记录写进索引并重算统计（**跨进程**排他 + 原子写，E5）。
+
+        `index.json` 是「读 → 改 → 写」：CLI 的 `live` 与 Web 侧同时抓取时，旧实现各自读到旧
+        索引再写回，后写的会把先写的记录整条抹掉（battles/ 下还在，索引却丢了）。现在整段
+        包在 `_file_lock(self.index_path)` 里：跨进程互斥 + 同进程可重入。
+        """
+        with _file_lock(self.index_path):
+            index = self.load_index()
+            entries = index.get("entries") or {}
+            entries[record["record_key"]] = _index_entry(record)
+            index.update({"schema_version": SCHEMA_VERSION, "kind": INDEX_KIND,
+                          "updated_at": _now_iso(), "stats": _stats(list(entries.values())),
+                          "entries": entries})
+            _atomic_write_json(self.index_path, index)
         return index
 
     def write(self, record, inspection, defender):
@@ -2907,7 +3648,13 @@ class BenchmarkStore(object):
             except OSError:
                 pass
         if defender is not None:
-            self._write_defender(key, defender)
+            # 守方阵型代码与 record.json **同一份数据**（D4/Phase 2B）：defender.json 也带上
+            # `code` / `code_verify`，只读 defender.json 的下游不必再去 record.json 翻一次。
+            self._write_defender(key, defender, formation_fields={
+                "defender_formation_code": record.get("defender_formation_code"),
+                "defender_code_verify": record.get("defender_code_verify"),
+                "defender_formation": record.get("defender_formation"),
+                "defender_formation_source": record.get("defender_formation_source")})
         if inspection is not None:
             self._write_inspection(key, inspection)
         record["defender_summary"] = _defender_summary(defender)
@@ -3447,6 +4194,61 @@ def _source_from_record(record):
     return source
 
 
+#: 攻方阵型码来源的「证据强度」：越大越可信（rebuild/reparse 不允许把强证据降级成反编）。
+ATTACKER_SOURCE_RANK = {
+    "explicit": 5,              # 用户显式 --code
+    "active_code_verified": 4,  # 推荐页上报的出战阵型码，逐格核验通过才采信
+    "own_formation": 3,         # 内存实采的我方阵型（2_2_10 / 16_5_0，逐格核验通过）
+    "roster_formation": 2,      # 背包 formation（与战报逐格一致才采信）
+    formation_code.RECONSTRUCT_SOURCE: 1,   # 战报 + 背包反编（最后一级兜底）
+}
+
+
+def _attacker_source_rank(source):
+    """攻方阵型码来源 → 证据强度（未知来源按 0 计，宁可不降级）。"""
+    return ATTACKER_SOURCE_RANK.get(_text(source), 0)
+
+
+#: rebuild 前的备份后缀（同一份文件重复 rebuild 只会覆盖这一份备份，不会越堆越多）。
+#:
+#: 2026-12-07：**默认不再产出**。`rebuild` 是无损重编译（只读 battle-inspection.json），
+#: 默认还往 `battles/*/` 里丢一份 `record.json.bak-rebuild` 会污染工作目录（`git status`
+#: 里成片出现、`.gitignore` 不得已去盖它），跑一次留一批更不符合「重建不留痕」的预期。
+#: 需要留档时显式 `rebuild --backup`（口径见 `REBUILD_BACKUP_ENABLED`）。
+REBUILD_BACKUP_SUFFIX = ".bak-rebuild"
+
+#: rebuild 默认是否写备份（False = 不污染工作目录；`--backup` 才写）。
+REBUILD_BACKUP_ENABLED = False
+
+
+def _backup_before_rebuild(store, key, enabled=None):
+    """把 record.json 原样复制成 `<record>.bak-rebuild`（已存在就覆盖，只留最近一份）。
+
+    `enabled=None` 时取 `REBUILD_BACKUP_ENABLED`（默认不写）。调用方显式传 True 时
+    （`rebuild --backup`）照旧留档，保证「需要回溯」的场景仍有退路。
+    """
+    if enabled is None:
+        enabled = REBUILD_BACKUP_ENABLED
+    if not enabled:
+        return None
+    source = store.record_path(key)
+    if not source.is_file():
+        return None
+    target = source.with_name(source.name + REBUILD_BACKUP_SUFFIX)
+    try:
+        data = source.read_bytes()
+        with open(str(target), "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            try:
+                os.fsync(stream.fileno())
+            except OSError:
+                pass
+    except OSError:
+        return None
+    return str(target)
+
+
 def _reparse_keys(store, keys=None):
     """要重解析的 record_key 列表：显式 keys 优先，否则 battles/ 下全部。"""
     if keys:
@@ -3458,14 +4260,16 @@ def _reparse_keys(store, keys=None):
     return store.list_keys()
 
 
-#: 重解析时逐条对比的字段（只列会被重新推导的；守阵/阵型码也在内）
+#: 重解析时逐条对比的字段（只列会被重新推导的；守阵/阵型码/守方阵型码也在内）
 REPARSE_FIELDS = ("scene", "winner", "actual_winner", "own_team_id", "own_team_source",
                   "opponent", "defender_source", "attacker_formation_code",
-                  "attacker_formation_source", "missing_fields", "calibration_ready")
+                  "attacker_formation_source", "attacker_formation_verify",
+                  "defender_formation_code", "defender_code_verify",
+                  "missing_fields", "calibration_ready")
 
 
 def reparse_records(out_dir=DEFAULT_OUT_DIR, options=None, keys=None, pool=None, log=None,
-                    **option_kwargs):
+                    dry_run=False, backup=None, **option_kwargs):
     """重解析已落盘的 battle-inspection.json，刷新 record.json（→ index.json）。
 
     **无损**：战报原文一个字节都不改（只读 battle-inspection.json），只按当前解析规则重算
@@ -3480,8 +4284,12 @@ def reparse_records(out_dir=DEFAULT_OUT_DIR, options=None, keys=None, pool=None,
         options = Options(out_dir=out_dir, **kwargs)
     options.reparsing = True
     store = BenchmarkStore(out_dir)
+    # `backup` 是「本次是否写了 .bak-rebuild」的显式回显（None = 按 REBUILD_BACKUP_ENABLED，
+    # **默认不写**；`rebuild --backup` 才留档）。
+    want_backup = REBUILD_BACKUP_ENABLED if backup is None else bool(backup)
     summary = {"out_dir": os.path.abspath(out_dir), "total": 0, "updated": 0, "unchanged": 0,
-               "failed": 0, "records": [], "warnings": []}
+               "failed": 0, "records": [], "warnings": [], "dry_run": bool(dry_run),
+               "backup": want_backup}
     keys = _reparse_keys(store, keys)
     if pool is None:
         pool = build_defender_pool(options, log=log, owned=options.own_identity())
@@ -3505,7 +4313,17 @@ def reparse_records(out_dir=DEFAULT_OUT_DIR, options=None, keys=None, pool=None,
             continue
         # 保留最早的创建时间与来源链（重解析不是一次新采集）
         record["created_at"] = old_record.get("created_at") or record["created_at"]
-        # 已绑定过的阵型码/守阵是**历史事实**，本轮推不出来就原样保留（绝不因为重解析丢数据）
+        # 已绑定过的阵型码/守阵是**历史事实**，本轮推不出来就原样保留（绝不因为重解析丢数据）。
+        # 另外：**不许把「强绑定」降级成反编**。`.active_attack_code.json` 里记的是**当前**出战
+        # 阵型，历史战报的阵容和它对不上时，本轮只能反编（battle_report_reconstructed）；但当年
+        # 那份 `active_code_verified`（逐格核验通过才采信）仍然是更强、更真实的证据，保留它。
+        if (old_record.get("attacker_formation_code")
+                and _attacker_source_rank(old_record.get("attacker_formation_source"))
+                > _attacker_source_rank(record.get("attacker_formation_source"))):
+            for field in ("attacker_formation_code", "attacker_formation_source",
+                          "attacker_formation_self_check", "attacker_formation_note",
+                          "attacker_formation_verify"):
+                record[field] = old_record.get(field)
         for field in ("attacker_formation_code", "attacker_formation_source",
                       "attacker_formation_self_check", "attacker_formation_note",
                       "attacker_formation_verify"):
@@ -3525,6 +4343,11 @@ def reparse_records(out_dir=DEFAULT_OUT_DIR, options=None, keys=None, pool=None,
         # 守阵：本轮守阵池（capture/ 或 --defender-json）没配上时，保留当年配对到的那份
         # defender.json —— 重解析不是重新采集，绝不能把已配好的守阵丢掉
         keeper = defender or store.read_defender(key)
+        if defender is None and keeper is not None and not record.get("defender_formation_code"):
+            # D4/--rebuild：守阵是保留下来的历史 defender.json 时，守方阵型代码也要跟着补出来
+            # （build_record 那一次拿到的是 defender=None，字段是空的）。
+            record.update(_record_defender_formation_fields(
+                keeper, battle, record.get("own_team_id"), options.dictionary))
         if defender is None and keeper is not None:
             record["defender_summary"] = _defender_summary(keeper)
             record["defender_source"] = old_record.get("defender_source") or keeper.get("source")
@@ -3543,7 +4366,27 @@ def reparse_records(out_dir=DEFAULT_OUT_DIR, options=None, keys=None, pool=None,
             finalize_record(record, keeper)
         elif keeper is not None:
             record["defender_source"] = keeper.get("source") or record.get("defender_source")
+        if dry_run:
+            summary["records"].append({
+                "record_key": key, "changed": changed,
+                "calibration_ready": bool(record.get("calibration_ready")),
+                "missing_fields": list(record.get("missing_fields") or []),
+                "own_team_id": record.get("own_team_id"),
+                "own_team_source": record.get("own_team_source"),
+                "actual_winner": record.get("actual_winner"),
+                "opponent": (record.get("opponent") or {}).get("player_name"),
+                "defender_source": record.get("defender_source"),
+                "before": dict((field, old_record.get(field)) for field in REPARSE_FIELDS),
+                "after": dict((field, record.get(field)) for field in REPARSE_FIELDS),
+            })
+            if changed:
+                summary["updated"] += 1
+                log("  %s 将更新：%s" % (key, "、".join(changed)))
+            else:
+                summary["unchanged"] += 1
+            continue
         try:
+            _backup_before_rebuild(store, key, enabled=want_backup)
             store.write(record, new_inspection, keeper)
         except OSError as exc:
             summary["failed"] += 1
@@ -4038,6 +4881,8 @@ class LiveSession(object):
         self.arena_info = {}
         # record_key -> {"battle":…, "source":…}：战报先到、守阵后到时留在这里补配
         self.pending = {}
+        # E2：上一次 retry_pending 时的池子版本号（见 _pool_revision）
+        self._last_pool_revision = None
         # 我方阵型池（2_2_10 / 16_5_0）：形状来自 SWF 常量池，**没有实机样本**，
         # 采信前一律要过「与战报出战主精灵逐格一致」的核验（见 resolve_attacker_code）。
         self.own_formations = OwnFormationPool(roster_races=_roster_races(options.roster_path),
@@ -4087,7 +4932,8 @@ class LiveSession(object):
         self.log("    守阵入池：%s（%s，%d 条记录）"
                  % (entry.get("name") or entry.get("uid"), command,
                     len(entry.get("records") or {})))
-        self.retry_pending()
+        # E2：守阵刚进来，必须立刻重算一次（版本号已变，但显式 force 更清楚）。
+        self.retry_pending(force=True)
 
     # —— 战报 ——
     def _accept_battle(self, message, command):
@@ -4133,6 +4979,8 @@ class LiveSession(object):
             self.stats["blocked"] += 1
             if "defender" in (final.get("missing_fields") or []):
                 self.pending[final.get("record_key")] = {"battle": battle, "source": source}
+                # E2：新挂了 pending，版本号强制失效一次，下一轮主循环照常重算（不会漏补）。
+                self._last_pool_revision = None
         self.log("    %s：%s（%s）%s" % (
             {"created": "新增", "updated": "补全", "duplicate": "重复"}.get(action, action),
             final.get("record_key"),
@@ -4160,10 +5008,35 @@ class LiveSession(object):
         return final
 
     # —— 战报先到、守阵后到 ——
-    def retry_pending(self):
-        """守阵来了之后，把手头缺守阵的记录重算一遍（能补就补、不能补就继续等）。"""
+    def _pool_revision(self):
+        """守阵池 + 我方阵型池的「版本号」（E2）。
+
+        用两个池子的条目数 + 最近一次写入的时间戳组成；任何一边有新条目就必然变化。
+        `retry_pending` 只在版本号变化时重算，避免采集主循环每帧空转 `build_record`
+        （那是整场反编 + 逐格核验，单次几十毫秒）。
+        """
+        pool = self.pool
+        defenders = len(pool) if pool is not None else 0
+        latest = ""
+        if pool is not None:
+            for entry in list(getattr(pool, "by_uid", {}).values())[-4:]:
+                latest = max(latest, str((entry or {}).get("captured_at") or ""))
+        own = len(self.own_formations) if self.own_formations is not None else 0
+        return (defenders, latest, own)
+
+    def retry_pending(self, force=False):
+        """守阵来了之后，把手头缺守阵的记录重算一遍（能补就补、不能补就继续等）。
+
+        **E2（2026-12-07）**：加了守阵池/我方阵型池的版本号检查 —— 池子没有更新时直接返回，
+        不再像旧实现那样每次主循环都把所有 pending 记录重算一遍（终盘反编 + 独立自检）。
+        `force=True` 用于「战报刚进来」这类必须立刻重算一次的场合。
+        """
         if not self.pending:
             return
+        revision = self._pool_revision()
+        if not force and revision == self._last_pool_revision:
+            return
+        self._last_pool_revision = revision
         for key in list(self.pending):
             item = self.pending[key]
             try:
@@ -4207,6 +5080,46 @@ class LiveSession(object):
                         pass
 
 
+#: A5：预热回收只认这几类「快照型」帧（不产生战报、丢了就漏配对）。
+WARMUP_RESTORE_COMMANDS = ("16_24_F", "16_6_2", "16_24_O", "16_24_L", "16_6_10",
+                           "16_6_0", "16_24_A", "16_24_E")
+
+
+def _restore_warmup_snapshots(session, frames, log=None):
+    """把预热扫到的**快照型**帧补喂一次 LiveSession（A5）→ 采纳的命令名列表。
+
+    背景：`MemoryFrameCollector.warmup()` 一律把已有帧标成「见过」，防止重放开战前的旧战报。
+    但守阵/榜单这类快照帧**没有后续重放**，丢掉就等于漏一次配对（启动后第一场战报多半缺守阵）。
+    这里按命令白名单回收：
+
+    - 只收 `WARMUP_RESTORE_COMMANDS`（守阵 / 榜单 / 战区线索 / 我方阵型），**战报命令一概不碰**；
+    - 同一命令只保留**最新**一条（预热帧按发现顺序排列，后到的覆盖先到的）；
+    - 回收失败不影响主循环（异常只记一行日志）。
+
+    返回被采纳的命令名列表（按命令去重、保序）。
+    """
+    log = log or (lambda *_args: None)
+    if not frames or session is None:
+        return []
+    latest = {}
+    for item in frames:
+        if not isinstance(item, dict):
+            continue
+        command = item.get("command") or (item.get("message") or {}).get("_cmd")
+        if command not in WARMUP_RESTORE_COMMANDS:
+            continue
+        latest[command] = item                # 后到的覆盖先到的 = 保留最新
+    applied = []
+    for command, item in latest.items():
+        try:
+            session.on_frame(item)
+        except Exception as exc:                   # noqa: BLE001 - 回收失败不致命
+            log("  预热回收 %s 失败（继续）：%s" % (command, exc))
+            continue
+        applied.append(command)
+    return applied
+
+
 def run_live(args, options, collector_factory=None, log=None, sleep=None, clock=None):
     """live 主循环：**主动轮询**（不用采集器的后台线程），便于 Ctrl+C 收尾与单测注入。"""
     log = log or _print
@@ -4239,6 +5152,14 @@ def run_live(args, options, collector_factory=None, log=None, sleep=None, clock=
             log("  预热失败（继续）：%s" % exc)
         log("预热：内存里已有的旧帧 %s 条（不计入本次）；搜索命令 %d 条"
             % (old, len(COLLECT_COMMANDS)))
+        # A5（2026-12-07）：预热会把手边所有旧帧都当「见过」，其中**最新的一份守阵快照**
+        # 往往正是用户刚点开「查看守阵」得到的、紧接着那一场战报要配对的东西。若把它当旧帧
+        # 丢掉，启动后的第一场战报就只能等下一次守阵帧（几分钟后或永远不再来）。
+        # 这里把预热扫到的帧再喂一遍 LiveSession：只有「守阵 / 战区线索 / 我方阵型」这类
+        # **不落盘为战报**的帧会被采纳；战报帧**不收**（避免把开战前的旧战报重放一遍）。
+        restored = _restore_warmup_snapshots(session, getattr(collector, "warmup_frames", None), log)
+        if restored:
+            log("预热回收：保留启动瞬间的最新快照 %s（战报帧不回收）" % restored)
     rounds = 0
     if args.once:
         log("单次扫描（--once，不预热：内存里已有的帧也会被当新帧处理）")
@@ -4421,6 +5342,40 @@ def cmd_status(args, log=None):
         log(json.dumps(_jsonable(report), ensure_ascii=False, indent=2))
     else:
         log(format_status_text(report))
+    return EXIT_OK
+
+
+def cmd_rebuild(args, log=None):
+    """rebuild 子命令：把已落盘的战报按当前规则**安全**重编译一遍（D4 的对称入口）。
+
+    与 `reparse` 的区别只在于「写入策略」：`--dry-run` 只报告会变什么；正式跑时先写出
+    `<record>.bak-rebuild` 备份，再原子替换 record.json / index.json，任何一场失败都只跳过
+    那一场（不中断整批）。攻方阵型码、守方阵型码、opponent.uid 与独立核验都由当前规则重算，
+    历史已配对但本轮推不出的守阵仍按 reparse 的口径保留。
+    """
+    log = log or _print
+    options = options_from_args(args)
+    summary = reparse_records(out_dir=args.out_dir, options=options,
+                              keys=getattr(args, "record", None), log=log,
+                              dry_run=bool(getattr(args, "dry_run", False)))
+    log("")
+    log("重编译完成：%d 场（更新 %d / 未变 %d / 失败 %d）%s"
+        % (summary["total"], summary["updated"], summary["unchanged"], summary["failed"],
+           "（--dry-run：没有写任何文件）" if summary.get("dry_run") else ""))
+    for item in summary["records"]:
+        before, after = item.get("before") or {}, item.get("after") or {}
+        changes = []
+        for field in ("own_team_id", "own_team_source", "actual_winner", "opponent",
+                      "defender_source", "attacker_formation_source",
+                      "defender_formation_code", "calibration_ready"):
+            if before.get(field) != after.get(field):
+                changes.append("%s：%r → %r" % (field, before.get(field), after.get(field)))
+        if changes:
+            log("  %s  %s" % (item["record_key"], "；".join(changes)))
+    for warning in summary["warnings"]:
+        log("  提示：%s" % warning)
+    if summary["failed"]:
+        return EXIT_IO
     return EXIT_OK
 
 
@@ -4649,6 +5604,16 @@ def build_parser():
                         help="己方玩家名（可重复）；用来排除自己的守阵")
     lookup.set_defaults(func=cmd_lookup_defender, roster=DEFAULT_ROSTER, code=None,
                         no_active_code=True, own_profile=True)
+
+    rebuild = sub.add_parser(
+        "rebuild",
+        help="安全回填/重编译已落盘战报：攻守双阵阵型代码、opponent.uid、独立核验（--dry-run 先看）")
+    rebuild.add_argument("--record", action="append",
+                         help="只处理这些 record_key（可重复；默认全部）")
+    rebuild.add_argument("--dry-run", action="store_true",
+                         help="只统计会变什么，不写任何文件")
+    _add_benchmark_options(rebuild, with_defender_json=True)
+    rebuild.set_defaults(func=cmd_rebuild)
 
     reparse = sub.add_parser("reparse", help="重解析已落盘的 battle-inspection.json（刷新 record/index）")
     reparse.add_argument("--record", action="append", default=None,

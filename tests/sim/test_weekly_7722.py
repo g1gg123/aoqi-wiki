@@ -325,27 +325,48 @@ def test_shield_form_ultimate_without_power_only_drops_recharge(lib):
     assert engine.powers[("0:2", "强化之力")] == 219, "付不起时不扣点"
 
 # ================================================================ 7. 天命与词条
-def test_split_shield_keeps_engine_floor_style(lib):
-    """分摊灵盾的引擎口径：floor(基础生命 × 3.5 / 存活数)（已锁住，勿被误改）。
+def test_split_shield_uses_integer_percentage(lib):
+    """分摊灵盾的引擎口径：**整数百分比**——floor(基础生命 × floor(350/存活数) / 100)。
 
-    实测口径不同：官方先把「350 / 存活数」取整成整数百分比再乘基础生命
-    （2 人 175%、3 人 116%）。真机 7722 基础生命 4280289 时，
-    2 人每单位 7490505 = floor(4280289×1.75)（与引擎口径同值，A1 #002/#017/#034），
-    3 人每单位 4965135 = floor(4280289×1.16)（A2 #002、A3 #002），
-    而引擎口径会发 floor(4280289×3.5/3) = 4993670，偏高 28535（0.57%）。
-    这是引擎层缺口（不在插件层硬凑），见 docs/research/2026-12-04-周五更新验证简报.md。
+    2026-12-07 修正（此前是 floor(基础生命 × 3.5 / 存活数)，3 人及以上偏高）。真机四组证据
+    （7722 基础生命 4280289）全部落在整数百分比上：
+
+    - 8 人 floor(350/8)=43% → 1840524（今日 bi_44868936126 第 1/2 大回合 ab_shps）；
+    - 5 人 70% → 2996202（同场变身段 350%）；
+    - 3 人 116% → 4965135（2026-12-04 A2 #002、A3 #002）；
+    - 2 人 175% → 7490505（2026-12-04 A1 #002/#017/#034）。
+
+    旧写法 3 人会给 4993670（偏高 28535 / 0.57%），8 人会给 1872626（偏高 1.7%）。
     """
     base = 4280289
     engine = _battlefield(lib, owner_hp=base)
     engine.begin_round(1)
     alive = [uid for uid, unit in engine.units.items() if unit.team == 0 and unit.alive]
     assert len(alive) == 3, "本方应只有 7722 + 神攻 + 神平衡 共 3 个存活单位"
-    each = math.floor(base * 3.5 / len(alive))
+    each = math.floor(base * 116 / 100)
     for uid in alive:
         assert engine.units[uid].shield == each, uid
-    assert each == 4993670
-    # 2 人存活时两种口径同值（1.75 × base 恰好是整数百分比），这条给上面 3 人口径做对照
-    assert math.floor(base * 1.75) == 7490505
+    assert each == 4965135, "3 人存活：floor(350/3)=116%"
+    # 对照：整数百分比在不同存活数下的取值（与真机逐位相同）
+    assert math.floor(base * math.floor(350 / 2) / 100) == 7490505
+    assert math.floor(base * math.floor(350 / 5) / 100) == 2996202
+    assert math.floor(base * math.floor(350 / 8) / 100) == 1840524
+
+
+def test_split_shield_integer_percentage_with_eight_alive(lib):
+    """8 个存活单位时每单位 43%（今日 bi_44868936126 实机 ab_shps = 1840524）。"""
+    base = 4280289
+    owner = make_unit(0, 1, 0, hp=base, job=24, start_vigour=150, plugins=[SPIRIT_ID])
+    mates = [make_unit(0, slot + 2, slot + 1, hp=base, job=22) for slot in range(7)]
+    enemy = make_unit(1, 9, 0, hp=10 ** 9)
+    engine = _engine(lib, [owner] + mates + [enemy], tags=("0:1",))
+    engine.begin_round(1)
+    alive = [uid for uid, unit in engine.units.items() if unit.team == 0 and unit.alive]
+    assert len(alive) == 8
+    each = math.floor(base * 43 / 100)
+    for uid in alive:
+        assert engine.units[uid].shield == each, uid
+    assert each == 1840524
 
 
 def test_opening_grants_dragon_shield_entry(lib):
@@ -370,8 +391,8 @@ def test_first_three_rounds_split_shield_and_anti_crit(lib):
     """
     engine = _battlefield(lib)
     alive = [uid for uid, unit in engine.units.items() if unit.team == 0 and unit.alive]
-    # 合计 350% 基础生命在存活己阵单位间均分，引擎按 floor 取整（每次发放各自向下取整）
-    each = int(100000 * 3.5 // len(alive))
+    # 合计 350% 基础生命在存活己阵单位间均分，按**整数百分比**取整（floor(350/3)=116%）
+    each = int(100000 * (350 // len(alive)) // 100)
     # 开战即挂给己阵全体、不写持续时间（不受大回合限制）
     for uid in alive:
         buff = engine.statuses.get(uid, "防暴率提升")
@@ -464,6 +485,41 @@ def test_entry_counts_dodged_and_immune_hits(lib):
     immune.add_status("0:1", Status("免疫", "测试", charges=1), "测试")
     immune.strike("1:9", "0:1", 3.0, "测试")
     assert immune.counter("0:1", VIGOUR_COUNTER) == 300
+
+
+def test_entry_counts_fully_absorbed_attack_and_destroy(lib):
+    """「灵盾全吸收」段也计入累计池（2026-12-04 实测 H3c 的补锁，2026-12-07 复验）。
+
+    真机 A1 五击里有 4 击实际掉血为 0（格挡+灵盾全吸收、闪避、0 掉血），仍然凑满 2000% 在
+    #028 触发变身；今日 bi_44868936126 的 0:2235 也靠在灵盾全吸收段累计到 2000%
+    （第 2 大回合 rl/68 变身后发 70% 全队灵盾）。所以「被灵盾挡住、HP 没掉」绝不能跳过累计。
+    """
+    def build():
+        owner = make_unit(0, 1, 0, hp=10 ** 7, job=24, plugins=[ENTRY_ID])
+        enemy = make_unit(1, 9, 0, hp=10 ** 6, pa=1000)
+        engine = _engine(lib, [owner, enemy])
+        engine.add_status("0:1", Status("龙盾鎏辉", "测试", tags=("灵初", "正面")), "测试")
+        engine.units["0:1"].shield = 10 ** 9        # 灵盾足够大：每一击都被完全吸收
+        return engine
+
+    engine = build()
+    hp_before = engine.units["0:1"].hp
+    engine.strike("1:9", "0:1", 2.0, "测试")
+    assert engine.units["0:1"].hp == hp_before, "这一击应被灵盾全吸收"
+    assert engine.counter("0:1", VIGOUR_COUNTER) == 200
+
+    engine = build()
+    hp_before = engine.units["0:1"].hp
+    engine.destroy("1:9", "0:1", 10 ** 6, "测试", rate=1.0)
+    assert engine.units["0:1"].hp == hp_before, "毁灭伤害也被灵盾全吸收"
+    assert engine.counter("0:1", VIGOUR_COUNTER) == 100, "毁灭伤害按技能倍率计入"
+
+    # 连续全吸收段累加，跨过 2000% 时照样变身
+    engine = build()
+    for _ in range(20):
+        engine.strike("1:9", "0:1", 1.0, "测试")
+    assert engine.units["0:1"].hp == 10 ** 7
+    assert engine.statuses.has("0:1", SHIELD_STATUS), "20 × 100% = 2000%，灵盾全吸收段必须能触发变身"
 
 def test_shield_form_ultimate_does_not_double_grant_vip_branch(lib):
     """超杀第 3 段（龙尊权能分支）与第 5 段（圣盾形态分支）互斥：圣盾形态只结算一次。"""

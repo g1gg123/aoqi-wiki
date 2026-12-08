@@ -339,21 +339,30 @@ def test_experience_defender_units_from_opponent_records(tmp_path):
 # ---------------------------------------------------------------- 2. 参数校验
 
 def test_validate_recommend_payload_m4_defaults_are_backward_compatible():
-    """不传新字段时全部取旧语义默认值（legacy + 不落盘）。"""
+    """不传新字段时取新求解器默认值（pymoo + 默认落盘；旧版 legacy 已整体移除）。"""
     params = rj.validate_recommend_payload({})
-    assert params["solver"] == "legacy"
+    assert params["solver"] == "pymoo"
     assert params["must_include_species"] == []
     assert params["speed_margin_min"] is None
     assert params["zero_template"] is False
-    assert params["collect_experience"] is False
+    # 所有可选后端都是新求解器 ⇒ 未显式给 collect_experience 时默认落盘经验池
+    assert params["collect_experience"] is True
 
 
-@pytest.mark.parametrize("solver", ["legacy", "pymoo", "pymoo_nsga2", "pymoo_ga"])
+@pytest.mark.parametrize("solver", ["pymoo", "pymoo_nsga2", "pymoo_ga"])
 def test_validate_recommend_payload_accepts_solvers(solver):
     params = rj.validate_recommend_payload({"solver": solver})
     assert params["solver"] == solver
-    # 未显式给 collect_experience 时：新求解器默认落盘，legacy 默认不落盘
-    assert params["collect_experience"] is (solver != "legacy")
+    # 未显式给 collect_experience 时：新求解器默认落盘
+    assert params["collect_experience"] is True
+
+
+def test_validate_recommend_payload_rejects_removed_legacy_solver():
+    """legacy 已从 RECOMMEND_SOLVERS 白名单移除：显式传它必须 400（不是静默降级）。"""
+    assert "legacy" not in rj.RECOMMEND_SOLVERS
+    with pytest.raises(rj.JobError) as excinfo:
+        rj.validate_recommend_payload({"solver": "legacy"})
+    assert "solver" in str(excinfo.value)
 
 
 def test_validate_recommend_payload_m4_fields():
@@ -387,9 +396,10 @@ def test_validate_recommend_payload_rejects_bad_m4_fields(payload, needle):
 def test_validate_sweep_payload_m4_fields():
     """环境池：solver / 必带 / 速度余量 / portfolio_size / anchor_size / 落盘开关。"""
     params = rj.validate_sweep_payload({})
-    assert params["solver"] == "legacy"
+    assert params["solver"] == "pymoo"
     assert params["portfolio_size"] == 3 and params["anchor_size"] is None
-    assert params["collect_experience"] is False
+    # 环境池默认后端也是新求解器 ⇒ 未显式给开关时默认落盘
+    assert params["collect_experience"] is True
     params = rj.validate_sweep_payload({
         "solver": "map_elites", "must_include_species": [7788],
         "speed_margin_min": -100, "portfolio_size": 6, "anchor_size": 20})
@@ -417,8 +427,8 @@ def test_validate_sweep_payload_rejects_bad_m4_fields(payload, needle):
 
 def test_solver_availability_helpers():
     """可用性判断：legacy 永远可用；新后端按当前环境的依赖报告。"""
-    assert rj.solver_available("legacy") is True
-    assert rj.default_collect_experience("legacy") is False
+    # 旧版 legacy 已整体移除：任何后端都按新求解器口径判可用性与落盘默认值
+    assert rj.default_collect_experience("pymoo") is True
     assert rj.default_collect_experience("map_elites") is True
     from aoqi_sim import solver as solver_pkg
 
@@ -524,18 +534,24 @@ def test_job_manager_pool_logs_experience(tmp_path):
     assert {item["solver"] for item in records} == {"map_elites"}
 
 
-def test_job_manager_legacy_default_does_not_write(tmp_path):
-    """legacy 默认不落盘：经验池目录根本不会被创建。"""
+def test_job_manager_explicit_collect_off_does_not_write(tmp_path):
+    """显式 `collect_experience=False` 时不落盘：经验池目录根本不会被创建。
+
+    旧版口径是「legacy 后端默认不落盘」；legacy 移除后等价的可观测行为只剩这一条——
+    用户显式关掉落盘开关就真的一个文件都不写（默认值改由 `default_collect_experience`
+    统一为 True，见上面的默认值用例）。
+    """
     base = tmp_path / "exp"
 
     def runner(**kwargs):
         kwargs["progress"]("加载资源…")
-        return single_report(backend="legacy")
+        return single_report(backend="pymoo")
 
     manager = rj.JobManager(context_factory={"roster": {"pets": []}}, runner=runner,
                             experience_dir=str(base), program_dir=str(tmp_path))
     job = manager.start_recommend({"mode": "ranked", "budget": "fast",
-                                   "opponent": _opponent()})
+                                   "opponent": _opponent(),
+                                   "collect_experience": False})
     final = _wait(manager, job["job_id"])
     assert final["status"] == "completed", final["error"]
     assert "experience_logged" not in final["result"]
@@ -687,33 +703,35 @@ def _simulated_row(code, rank=1, total=6, wins=3, **extra):
     return row
 
 
-def test_zero_template_reaches_real_recommend(tmp_path, monkeypatch):
-    """M4-1：`zero_template=True` 经任务层**真实送达** `recommend.recommend()`。
+def test_zero_template_reaches_real_runner(tmp_path, monkeypatch):
+    """M4-1（2026-12-07 更新）：`zero_template=True` 经任务层**真实送达** `solve_single`。
 
-    复现旧缺陷：`recommend.recommend()` 的签名里没有 `zero_template`，`_adaptive_kwargs`
-    的 `_accepts` 判 False 后把它静默丢掉 —— Web UI 勾「零模板冷启动」在 pymoo 下完全无效。
-    这里用**真实** `recommend.recommend`（不是桩）当 runner，只把最内层的
-    `_delegate_to_solver` 换成记录入参的假函数，断言开关真的到了求解器。
+    旧版 `recommend.recommend()` 已删除，默认 runner 现在是 `default_single_runner`
+    （转发 `solver.runner.solve_single`）。这里只把最内层 solve_single 换成记录入参的假函数，
+    断言开关真的到了求解器，而不是被 `_adaptive_kwargs` 静默丢掉。
     """
-    from aoqi_sim import recommend as recommend_mod
+    from aoqi_sim.solver import runner as runner_mod
 
     seen = {}
 
-    def fake_delegate(**kwargs):
+    def fake_solve_single(**kwargs):
         seen.update(kwargs)
-        return {"ok": True, "top": [], "rows": [], "warnings": []}
+        return {"ok": True, "top": [], "recommendations": [], "warnings": []}
 
-    monkeypatch.setattr(recommend_mod, "_delegate_to_solver", fake_delegate)
+    monkeypatch.setattr(runner_mod, "solve_single", fake_solve_single)
     manager = rj.JobManager(context_factory={"roster": {"pets": []}},
-                            runner=recommend_mod.recommend, program_dir=str(tmp_path))
+                            runner=rj.default_single_runner, program_dir=str(tmp_path))
     job = manager.start_recommend({"mode": "ranked", "budget": "fast",
                                    "opponent": _opponent(), "solver": "pymoo",
                                    "zero_template": True})
     final = _wait(manager, job["job_id"])
     assert final["status"] == "completed", final["error"]
-    assert seen.get("solver") in ("pymoo", "pymoo_nsga2", "pymoo_ga")
-    assert (seen.get("solver_options") or {}).get("zero_template") is True, \
-        "zero_template 没有送达求解器：%r" % (seen.get("solver_options"),)
+    # `solve_single` 的签名里**直接**有 zero_template，`_apply_zero_template` 因此走
+    # 「原样传关键字」这条路径（与 `test_zero_template_sent_directly_when_runner_accepts_it`
+    # 同一口径），不折进 solver_options。
+    assert seen.get("zero_template") is True, \
+        "zero_template 没有送达求解器：%r" % (seen.get("zero_template"),)
+    assert "solver_options" not in seen
 
 
 def test_zero_template_reaches_runner_that_only_knows_solver_options(tmp_path):
@@ -757,76 +775,68 @@ def test_zero_template_sent_directly_when_runner_accepts_it(tmp_path):
     assert "solver_options" not in seen
 
 
-def test_zero_template_not_forwarded_on_legacy(tmp_path):
-    """M4-1：solver=legacy 时不下传（旧请求逐位不变），报告里写明「未应用」。"""
+def test_zero_template_forwarded_to_solver_runner(tmp_path):
+    """M4-1（2026-12-07 更新）：零模板开关必须真的送达求解器，缺省时不得凭空写入。
+
+    旧版局部搜索删除后不再有 "legacy 时不下传" 的分支：任何请求都走 solve_single。
+    带 `**kwargs` 的 runner 被 `_accepts` 判成「认 zero_template」，因此走**直接透传**
+    `zero_template=True` 这条路径（不是折进 solver_options）；两种落点都算送达，
+    这里锁的是「开关真到了、且缺省时不会凭空出现」。
+    """
     seen = {}
 
-    def legacy_runner(context, mode, bans, opponent, scene_name, preset, workers, top,
-                      verify, affix, progress, use_saved_bans, holdout_seeds,
-                      baseline_codes, baseline_file):
-        seen["called"] = True
-        return {"ok": True, "top": [], "rows": [], "warnings": []}
+    def fake_runner(**kwargs):
+        seen.update(kwargs)
+        return {'ok': True, 'top': [], 'recommendations': [], 'warnings': []}
 
-    manager = rj.JobManager(context_factory={"roster": {"pets": []}},
-                            runner=legacy_runner, program_dir=str(tmp_path))
-    job = manager.start_recommend({"mode": "ranked", "budget": "fast",
-                                   "opponent": _opponent(), "zero_template": True})
-    final = _wait(manager, job["job_id"])
-    assert final["status"] == "completed", final["error"]
-    assert seen.get("called") is True
-    warnings = final["result"].get("warnings") or []
-    assert any("零模板冷启动" in item for item in warnings), warnings
+    manager = rj.JobManager(context_factory={'roster': {'pets': []}},
+                            runner=fake_runner, program_dir=str(tmp_path))
+    job = manager.start_recommend({'mode': 'ranked', 'budget': 'fast',
+                                   'opponent': _opponent(), 'zero_template': True,
+                                   'solver': 'pymoo'})
+    final = _wait(manager, job['job_id'])
+    assert final['status'] == 'completed', final['error']
+    delivered = (seen.get('zero_template') is True
+                 or (seen.get('solver_options') or {}).get('zero_template') is True)
+    assert delivered, "零模板没有送达求解器：%r" % (seen,)
+    seen.clear()
+    job = manager.start_recommend({'mode': 'ranked', 'budget': 'fast',
+                                   'opponent': _opponent(), 'solver': 'pymoo'})
+    final = _wait(manager, job['job_id'])
+    assert final['status'] == 'completed', final['error']
+    assert not seen.get('zero_template')
+    assert not (seen.get('solver_options') or {}).get('zero_template')
 
 
-def test_recommend_and_sweep_accept_zero_template_kwarg():
+def test_solver_and_sweep_accept_zero_template_kwarg():
     """M4-1：两个真实入口的签名里都有 `zero_template`（否则 Web UI 传不进来）。"""
     import inspect
 
-    from aoqi_sim import recommend as recommend_mod
     from aoqi_sim import recommend_sweep as sweep_mod
+    from aoqi_sim.solver import runner as runner_mod
 
-    assert "zero_template" in inspect.signature(recommend_mod.recommend).parameters
-    assert "zero_template" in inspect.signature(sweep_mod.sweep).parameters
-
-
-def test_recommend_zero_template_folds_into_solver_options(monkeypatch):
-    """M4-1：`recommend(zero_template=True)` 折进 solver_options 再下传。"""
-    from aoqi_sim import recommend as recommend_mod
-
-    seen = {}
-
-    def fake_delegate(**kwargs):
-        seen.update(kwargs)
-        return {"ok": True}
-
-    monkeypatch.setattr(recommend_mod, "_delegate_to_solver", fake_delegate)
-    recommend_mod.recommend(opponent={"uid": 1, "cf": {}, "records": []},
-                            solver="pymoo", zero_template=True)
-    assert (seen.get("solver_options") or {}).get("zero_template") is True
-    seen.clear()
-    recommend_mod.recommend(opponent={"uid": 1, "cf": {}, "records": []},
-                            solver="pymoo")
-    assert not (seen.get("solver_options") or {}).get("zero_template")
+    assert 'zero_template' in inspect.signature(runner_mod.solve_single).parameters
+    assert 'zero_template' in inspect.signature(runner_mod.solve_pool).parameters
+    assert 'zero_template' in inspect.signature(sweep_mod.sweep).parameters
 
 
 def test_sweep_zero_template_folds_into_solver_options(monkeypatch):
-    """M4-1：`sweep(zero_template=True)` 同样折进 solver_options。"""
+    """M4-1：`sweep(zero_template=True)` 折进 solver_options 再下传 solve_pool。"""
     from aoqi_sim import recommend_sweep as sweep_mod
+    from aoqi_sim.solver import runner as runner_mod
 
     seen = {}
 
-    def fake_with_solver(backend, **kwargs):
-        seen["backend"] = backend
+    def fake_solve_pool(**kwargs):
         seen.update(kwargs)
-        return {"ok": True, "ranking": [], "candidates": []}
+        return {'ok': True, 'ranking': [], 'recommendations': [], 'warnings': []}
 
-    monkeypatch.setattr(sweep_mod, "_sweep_with_solver", fake_with_solver)
-    sweep_mod.sweep(capture_dir="capture", solver="map_elites", zero_template=True)
-    assert seen["backend"] == "map_elites"
-    assert (seen.get("solver_options") or {}).get("zero_template") is True
+    monkeypatch.setattr(runner_mod, 'solve_pool', fake_solve_pool)
+    sweep_mod.sweep(capture_dir='capture', solver='map_elites', zero_template=True)
+    assert (seen.get('solver_options') or {}).get('zero_template') is True
     seen.clear()
-    sweep_mod.sweep(capture_dir="capture", solver="map_elites")
-    assert not (seen.get("solver_options") or {}).get("zero_template")
+    sweep_mod.sweep(capture_dir='capture', solver='map_elites')
+    assert not (seen.get('solver_options') or {}).get('zero_template')
 
 
 # ---- M4-2：runner 报告里的 lineup 字段（Web UI 卡片棋盘）
@@ -1252,20 +1262,22 @@ def post(url, body, headers=None):
 
 
 def test_solvers_api(server):
-    """GET /api/recommend/solvers：五个后端 + 依赖表 + Python 版本 + 红线。"""
+    """GET /api/recommend/solvers：四个新求解器后端 + 依赖表 + Python 版本 + 红线。
+
+    2026-12-07 旧版局部搜索（legacy）已整体移除，能力表里不再有它；默认后端统一 pymoo。
+    """
     base, _manager, _program = server
     status, data = get(base + "/api/recommend/solvers")
     assert status == 200
     assert data["ok"] is True and data["available"] is True
     names = [item["solver"] for item in data["solvers"]]
-    assert names == ["legacy", "pymoo", "pymoo_ga", "map_elites", "pyribs"]
-    legacy = data["solvers"][0]
-    assert legacy["available"] is True and legacy["requires"] == []
+    assert names == ["pymoo", "pymoo_ga", "map_elites", "pyribs"]
+    assert "legacy" not in names
     assert isinstance(data["python"]["version"], str) and data["python"]["version"]
     assert set(data["dependencies"]) == {"ortools", "pymoo", "ribs"}
     assert data["redlines"] == list(ac.REDLINES)
     assert data["wilson_reference_only"] is True
-    assert data["defaults"] == {"recommend": "legacy", "sweep": "legacy"}
+    assert data["defaults"] == {"recommend": "pymoo", "sweep": "pymoo"}
     for row in data["solvers"]:
         if not row["available"]:
             assert row["missing"]

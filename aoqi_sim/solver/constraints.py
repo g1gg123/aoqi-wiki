@@ -159,6 +159,13 @@ class SolverConstraints:
     allow_carry: bool = True
     #: 采样目标的随机幅度（越大越散）
     diversity_strength: int = 100
+    #: **战报/守阵库高频核心先验**（Phase 2B）：`{本体 raceId: 权重(0~1]}`。
+    #:
+    #: 由 `runner` 从 `data/pvp_benchmarks` 与 `capture/` 静态统计出来（近期真实胜阵 +
+    #: 守阵环境里高频出场且我方拥有的本体），在 `sample_diverse` 与变异的替换抽样里给
+    #: **适度**加权——只是偏置，不是硬约束，随机性仍然保留（保证多样性）。
+    #: `--zero-template` 时 runner 传空 dict（纯从背包搜，语义不变）。
+    core_prior: Any = None
 
     def resolved_mode(self) -> Optional[str]:
         """显式 mode 优先，其次由 scene_name 反推，最后 None（不做模式限制）。"""
@@ -768,8 +775,15 @@ class ConstraintModel(object):
         return out
 
     def _random_objective(self, rng: random.Random) -> Dict[int, int]:
-        """随机线性目标（结构多样性的来源）：噪声 + 软标签加成 + 硬标签加成。"""
+        """随机线性目标（结构多样性的来源）：噪声 + 软标签加成 + 硬标签加成 + 环境先验。
+
+        Phase 2B：新增**战报/守阵库高频核心先验**（`constraints.core_prior`）。它只加
+        一个小幅正权重（`_core_prior_bonus`），噪声项仍然主导——保留探索多样性，
+        同时让「近期真实胜阵与守阵环境里高频、且我方拥有」的核心**更容易**被采到。
+        空 dict / None 时行为与旧口径逐位相同。
+        """
         strength = int(self.constraints.diversity_strength or 0)
+        prior = self._core_prior_map()
         required = set(COUNTER_TAGS.index(tag)
                        for tag in self.constraints.required_counter_tags if tag in COUNTER_TAGS)
         boost = set(COUNTER_TAGS.index(tag)
@@ -781,8 +795,33 @@ class ConstraintModel(object):
                 weight += max(1, strength // 2)
             if required and any(position in item.counter_tags for position in required):
                 weight += max(1, strength // 2)
+            if prior:
+                weight += int(round(strength * prior.get(int(item.base_race_id), 0.0)))
             objective[item.index] = int(weight)
         return objective
+
+    def _core_prior_map(self) -> Dict[int, float]:
+        """`constraints.core_prior` → `{本体: 归一化权重(0~1]}`（空/非法时返回空 dict）。
+
+        归一化到「最大值 = 1」：调用方（runner）给的是原始次数/权重，量纲不可控；
+        归一后乘 `diversity_strength` 才有稳定幅度，不会因为战报多就压过噪声项。
+        """
+        raw = getattr(self.constraints, "core_prior", None)
+        if not isinstance(raw, dict) or not raw:
+            return {}
+        values: Dict[int, float] = {}
+        for key, value in raw.items():
+            try:
+                race = int(key)
+                weight = float(value)
+            except (TypeError, ValueError):
+                continue
+            if weight > 0:
+                values[race] = weight
+        if not values:
+            return {}
+        top = max(values.values()) or 1.0
+        return dict((race, weight / top) for race, weight in values.items())
     # ---- 材料化（池下标 → 具体基因）----
 
     def _materialize(self, chosen: Sequence[int], heroes: Sequence[int],
@@ -940,16 +979,23 @@ class ConstraintModel(object):
         return out
 
     def _greedy_key(self, rng: random.Random, attempt: int):
-        """降级路径的排序键：前几次按纯战力，之后逐步掺入噪声提高多样性。"""
+        """降级路径的排序键：前几次按纯战力，之后逐步掺入噪声提高多样性。
+
+        Phase 2B：降级路径同样吃**高频核心先验**（`constraints.core_prior`）——CP-SAT
+        不可用时，先验是唯一的「环境知识」，不能只在 CP-SAT 路径生效。
+        """
         noise = {}
         if attempt:
             noise = dict((item.index, rng.random()) for item in self.pool)
         boost = set(COUNTER_TAGS.index(tag)
                     for tag in self.constraints.soft_counter_tags if tag in COUNTER_TAGS)
+        prior = self._core_prior_map()
 
         def key(item: "Candidate") -> Tuple[int, float, int]:
             bonus = sum(1 for position in item.counter_tags if position in boost)
             score = item.power / 1e6 + noise.get(item.index, 0.0) * (0.5 + attempt)
+            if prior:
+                score += 0.15 * prior.get(int(item.base_race_id), 0.0)
             return (-bonus, -score, item.base_race_id)
 
         return key

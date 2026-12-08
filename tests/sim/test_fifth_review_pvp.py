@@ -174,10 +174,19 @@ def test_extras非法项报中文错误():
 
 
 def test_旧调用默认行为与旧形态一致():
+    """旧调用（不传 left_spec）与显式 left_spec 在插件/面板/角色上完全一致。
+
+    2026-12-07 修正：**攻方档位不再默认 0**。不传 left_spec 时必须读攻方阵型代码
+    顶层的 a（CODE 里是 a6），显式给 affix 时显式优先；旧断言把「bug 导致的 0 档」
+    固化成了期望值，这里改成按新口径分别断言，其余字段仍要求逐项相等。
+    """
     old, _w, _f = lineup.pvp_input(pvp_src(), CODE, ROSTER, opponent_stub(), "排位赛",
                                    presets(), plugins())
     new, _w, _f = build({"affix": 0})
-    assert old["scene"]["formation_affix"] == new["scene"]["formation_affix"] == {"0": 0, "1": 3}
+    assert old["scene"]["formation_affix"] == {"0": 6, "1": 3}   # 攻方读代码 a=6，右阵沿用 addpi=3
+    assert new["scene"]["formation_affix"] == {"0": 0, "1": 3}    # 显式 0 档优先于代码
+    assert old["sources"]["left_spec"]["affix_source"] == "code"
+    assert new["sources"]["left_spec"]["affix_source"] == "explicit"
     assert old["scene"]["plugins"] == new["scene"]["plugins"]
     assert panels(old) == panels(new)
     assert unit_ids(old) == unit_ids(new)

@@ -128,6 +128,24 @@ STATIC_WARM_FAIL_LIMIT = 3
 # 采集器对 (pid, 地址) 去重的 undecoded 记忆上限：让 stats["undecoded"] 只反映
 # 「新出现的」未解出候选，而不是同一静态常量被每轮重复累加（实机曾刷到 27491）。
 MAX_UNDECODED_SEEN = 4096
+# (pid, 地址) -> 帧内容哈希 的去重表上限（有界 LRU）。长时间挂机时地址表会无限增长：
+# 每一条新帧都登记一条，而地址空间会一直换。这里给一个硬上限，命中 move_to_end，
+# 超限 popitem(last=False) 淘汰最久没见的条目。
+#
+# **淘汰语义与代价（如实写明，别当成无痛优化）**：淘汰只影响「去重记忆」，不影响采帧：
+#   - 同一 (pid, 地址, 同一内容哈希) 只要没被淘汰，永远只报一次；
+#   - 一旦某个 (pid, 地址) 被淘汰，同一地址上**即使内容没变**，下次扫到也会被当成新帧
+#     （「以前见过」的证据已经丢了）—— 即 LRU 边界外会重复上报；
+#   - 默认 200000 条（每个键是 (int, int) 元组 + 40 字符哈希，量级几十 MB）远大于
+#     单次监听里真实出现过的地址数，只有极端长跑或海量假命中才会触到；
+#   - 想要零重复就调大上限（或改回无界），代价是内存随挂机时长增长。
+MAX_ADDR_SEEN = 200000
+# messages FIFO 上限：长时间挂机时 messages 只保留最近 MAX_COLLECTED_MESSAGES 条。
+# stop() 的返回形状不变（仍是按发现时间排的帧条目列表），只是列表长度有界。
+MAX_COLLECTED_MESSAGES = 20000
+# warmup() 期间扫到的旧帧有界保留条数（只留最近的）：上层可用它做「启动瞬间保留最新
+# 守阵快照」；warmup() 自身的返回值仍是旧帧总条数（int），签名不变。
+MAX_WARM_FRAMES = 400
 # 大根进程（Air奥奇）存在时，从未命中的空转子进程（WebView2）每多少个 full 轮巡检一次。
 IDLE_CHILD_SCAN_EVERY = 5
 
@@ -1263,10 +1281,19 @@ class MemoryFrameCollector(object):
         self.large_root_pids = set()
         self.pid_bytes = {}
         self._pid_names = {}
-        # (进程, 地址) -> 帧内容哈希：判断该地址是否被新响应覆盖
-        self.addr_map = {}
-        # [(发现时间, 帧条目)]
+        # (进程, 地址) -> 帧内容哈希：判断该地址是否被新响应覆盖。
+        # **有界 LRU**（OrderedDict，上限 MAX_ADDR_SEEN）：长时间挂机时地址表会无限增长，
+        # 这里命中 move_to_end、超限 popitem(last=False)。淘汰语义与代价见 MAX_ADDR_SEEN 注释：
+        # 被淘汰的地址再次出现时**即使内容没变也算新帧**（去重记忆丢了，宁可重复报也不漏报）。
+        self.addr_map = OrderedDict()
+        # [(发现时间, 帧条目)]：**有界 FIFO**，只保留最近 MAX_COLLECTED_MESSAGES 条。
+        # 用「显式裁剪的 list」而不是 deque：既有调用方（含上层与单测）按 list 语义用
+        # `== []` / 下标 / 切片，deque 会让 `messages == []` 变成 False，属于无谓破坏；
+        # 裁剪在 `_append_message` 里按批做，代价是每帧一次极小的 memmove（几十微秒级）。
         self.messages = []
+        # 预热期间扫到的旧帧**有界保留**（只留最近 MAX_WARM_FRAMES 条），供上层做
+        # 「启动瞬间保留最新守阵快照」；warmup() 的返回值仍是旧帧总条数。
+        self.warmup_frames = []
         # pid -> {块基址: 块大小}：命中过关注命令的一级热点块
         self.hot_regions = {}
         # pid -> OrderedDict{块基址: 块大小}：命中过关注命令串、但还没解出帧的「温热块」。
@@ -1518,9 +1545,16 @@ class MemoryFrameCollector(object):
                     key = (pid, address)
                     # 只有「地址没见过」或「同一地址内容变了」才算新帧：
                     # 环形缓冲区会复用地址，旧内容会一直留在内存里。
-                    if self.addr_map.get(key) == digest:
+                    # 有界 LRU（O(1)）：命中时 move_to_end 标记「最近见过」，超限淘汰最久没见的。
+                    # 淘汰只丢去重记忆、不丢采帧能力：被淘汰的地址再次出现会被当成新帧（重复上报）。
+                    seen = self.addr_map.get(key)
+                    if seen == digest:
+                        self.addr_map.move_to_end(key)
                         continue
                     self.addr_map[key] = digest
+                    self.addr_map.move_to_end(key)
+                    while len(self.addr_map) > MAX_ADDR_SEEN:
+                        self.addr_map.popitem(last=False)
                     item["pid"] = pid
                     item["address"] = address
                     found.append(item)
@@ -1762,6 +1796,13 @@ class MemoryFrameCollector(object):
         """把内存里已有的旧帧登记为「见过」，并学习热点区域；返回旧帧条数。
 
         必须先调一次再 ``start()``，否则开场时内存里的旧帧都会被当成新响应吐出来。
+
+        预热扫到的旧帧会**有界保留**到 ``self.warmup_frames``（普通 list，最多
+        ``MAX_WARM_FRAMES`` 条、只留最近的）：上层若想在「刚开始监听」的瞬间就拿到
+        现有的最新守阵 / 战报快照（例如先 tick 一次再点游戏按钮），直接读它即可，
+        不必再等自己扫一轮。它只是「预热时见到的旧帧」的最近一截，**不是**新帧，
+        也不参与 ``stats["frames"]`` 之外的重复统计；返回值仍是旧帧**总条数**（int），
+        签名与返回类型保持不变。
         """
         old = []
         for pid in self.pids:
@@ -1770,6 +1811,8 @@ class MemoryFrameCollector(object):
                 old.extend(self.scan_process_full(pid))
             else:
                 old.extend(self._scan_regions(pid, self._all_regions(pid)))
+        # 有界保留最近 MAX_WARM_FRAMES 条旧帧：list 切片天然只留尾部，且不会无限增长。
+        self.warmup_frames = old[-MAX_WARM_FRAMES:] if MAX_WARM_FRAMES > 0 else []
         self.stats["scans"] += 1
         self.stats["frames"] += len(old)
         self.stats["warm_regions"] = self._warm_count()
@@ -1788,6 +1831,10 @@ class MemoryFrameCollector(object):
         """登记一条新帧：先入 ``messages``，再回调 ``on_frame``（回调异常不外抛）。"""
         with self._lock:
             self.messages.append((self.clock(), item))
+            # 有界 FIFO：超出上限就从头部裁掉最旧的（切一次 list，均摊 O(1)）。
+            overflow = len(self.messages) - MAX_COLLECTED_MESSAGES
+            if overflow > 0:
+                del self.messages[:overflow]
         if self.on_frame is None:
             return
         try:

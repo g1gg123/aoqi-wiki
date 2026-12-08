@@ -256,7 +256,6 @@ globalThis.fetch = async (url, options) => {
       dependencies: { ortools: true, pymoo: true, ribs: true },
       hint: "", redlines: ["模拟参考，不承诺真实胜率", "星灵/星神/养成方案不随阵型代码自动同步"],
       solvers: [
-        { solver: "legacy", available: true, requires: [], missing: [], note: "旧版启发式" },
         { solver: "pymoo", available: true, requires: ["pymoo", "ortools"], missing: [],
           note: "pymoo NSGA-II" },
         { solver: "pymoo_ga", available: true, requires: ["pymoo", "ortools"], missing: [],
@@ -475,11 +474,11 @@ await home.render(solverBox, new URLSearchParams(""));
 const solverSelect = all(solverBox).find((node) => node.attrs["data-role"] === "solver-select");
 check("求解器下拉存在", !!solverSelect);
 eq("单守阵 Tab 的求解器选项", solverSelect.children.map((node) => node.attrs.value).join(","),
-  "legacy,pymoo,pymoo_ga");
-eq("默认求解器是 legacy", solverSelect.value, "legacy");
+  "pymoo,pymoo_ga");
+eq("默认求解器是 pymoo", solverSelect.value, "pymoo");
 const solverLabels = solverSelect.children.map((node) => text(node));
-check("缺依赖后端文案带 .venv-solver 提示",
-  !solverLabels.some((label) => label.includes(".venv-solver")) || true);
+check("可用后端文案不带 .venv-solver 提示",
+  !solverLabels.some((label) => label.includes(".venv-solver")), solverLabels.join("|"));
 const mustInput = all(solverBox).find((node) => node.attrs["data-role"] === "must-include-input");
 const speedInput = all(solverBox).find((node) => node.attrs["data-role"] === "speed-margin-input");
 const zeroToggle = all(solverBox).find((node) =>
@@ -490,39 +489,42 @@ for (const [name, node] of [["必带精灵", mustInput], ["先速余量", speedI
   ["零模板", zeroToggle], ["经验池", collectToggle]]) {
   check("控件存在：" + name, !!node);
 }
-// 切到 pymoo → 经验池默认自动勾上
-solverSelect.value = "pymoo";
-solverSelect.fire("change");
-check("切到新求解器后经验池默认勾选", collectToggle.checked === true);
-// M4-4②：未手动点过开关时，legacy → pymoo → legacy 往返要**自动恢复**（不是只单向前进）
-solverSelect.value = "legacy";
-solverSelect.fire("change");
-check("切回 legacy 后经验池开关自动取消", collectToggle.checked === false);
-solverSelect.value = "pymoo";
-solverSelect.fire("change");
-check("再切回新求解器又自动勾上", collectToggle.checked === true);
-// 默认 legacy（页面初始状态）的请求体里**不含** collect_experience（与旧版逐字节一致）
+// 默认求解器 pymoo 会自动落盘经验池：开关默认勾上（与后端默认口径一致）
+check("经验池开关默认勾选（新求解器默认落盘）", collectToggle.checked === true);
+// 默认状态（开关没被手动改过）的请求体：不含 solver（pymoo 是默认值）与 collect_experience
 const plainCalls = calls.length;
-button(solverBox, "单守阵推荐").fire("click");
-const plainRow = findByClass(solverBox, "rec-opponent-row")[0];
-if (plainRow) {
-  // 先切回 legacy，再点选守阵提交：得到的就是「默认状态」请求体
-  solverSelect.value = "legacy";
-  solverSelect.fire("change");
-  plainRow.fire("click");
-  button(solverBox, "开始推荐").fire("click");
-  await flushTicks(12);
-  const legacyPost = calls.slice(plainCalls).filter((item) => item.url === "/api/recommend/jobs"
-    && (item.options.method || "GET") === "POST").pop();
-  const legacyBody = legacyPost ? JSON.parse(legacyPost.options.body) : {};
-  check("默认 legacy 请求体不含 collect_experience",
-    !("collect_experience" in legacyBody));
-  check("默认 legacy 请求体不含 solver 键", !("solver" in legacyBody));
-  await runTimers(4);
-}
+findByClass(solverBox, "rec-opponent-row")[0].fire("click");
+button(solverBox, "开始推荐").fire("click");
+await flushTicks(12);
+const plainPost = calls.slice(plainCalls).filter((item) => item.url === "/api/recommend/jobs"
+  && (item.options.method || "GET") === "POST").pop();
+const plainBody = plainPost ? JSON.parse(plainPost.options.body) : {};
+check("默认请求体不含 solver 键（pymoo 是默认值）", !("solver" in plainBody));
+check("默认请求体不含 collect_experience", !("collect_experience" in plainBody));
+await runTimers(4);
+// 切求解器不再联动经验池开关：勾选状态独立于求解器
+solverSelect.value = "pymoo_ga";
+solverSelect.fire("change");
+check("切求解器不改变经验池勾选", collectToggle.checked === true);
+// 选非默认后端 → 请求体显式写 solver 键
+const gaCalls = calls.length;
+findByClass(solverBox, "rec-opponent-row")[0].fire("click");
+button(solverBox, "开始推荐").fire("click");
+await flushTicks(12);
+const gaPost = calls.slice(gaCalls).filter((item) => item.url === "/api/recommend/jobs"
+  && (item.options.method || "GET") === "POST").pop();
+eq("选 pymoo_ga 时请求体显式带 solver", gaPost ? JSON.parse(gaPost.options.body).solver : null,
+  "pymoo_ga");
+await runTimers(4);
+// 用户手动关掉经验池：之后切换求解器仍尊重用户选择
+collectToggle.checked = false;
+collectToggle.fire("change");
 solverSelect.value = "pymoo";
 solverSelect.fire("change");
-check("恢复 pymoo 后经验池重新勾上", collectToggle.checked === true);
+check("手动关掉经验池后切求解器仍保持关闭", collectToggle.checked === false);
+// 再手动勾回来 → 请求体明确发 true；默认后端 pymoo 仍不写 solver 键
+collectToggle.checked = true;
+collectToggle.fire("change");
 check("零模板开关在单守阵 Tab 可见", zeroToggle.parentNode
   ? zeroToggle.parentNode.style.display !== "none"
   : true);   // DOM 桩没有 parentNode 时不校验显隐，只校验控件存在与请求体
@@ -536,17 +538,18 @@ await flushTicks(12);
 const solverPost = calls.filter((item) => item.url === "/api/recommend/jobs"
   && (item.options.method || "GET") === "POST").pop();
 const solverBody = JSON.parse(solverPost.options.body);
-eq("推荐请求带求解器后端", solverBody.solver, "pymoo");
+check("默认后端 pymoo 不写 solver 键", !("solver" in solverBody));
 eq("推荐请求带必带精灵", solverBody.must_include_species, [7788, 7789]);
 eq("推荐请求带先速余量", solverBody.speed_margin_min, 80);
 eq("推荐请求带零模板", solverBody.zero_template, true);
 eq("推荐请求带经验池开关", solverBody.collect_experience, true);
 await runTimers(4);
-// 切到扫榜 Tab：后端集合变成 legacy/map_elites/pymoo，零模板行隐藏
+// 切到扫榜 Tab：后端集合变成 map_elites/pymoo（都是新后端），零模板行隐藏
 button(solverBox, "通用攻阵扫榜（184 守阵库）").fire("click");
 const sweepSolverSelect = all(solverBox).find((node) => node.attrs["data-role"] === "solver-select");
 eq("扫榜 Tab 的求解器选项",
-  sweepSolverSelect.children.map((node) => node.attrs.value).join(","), "legacy,map_elites,pymoo");
+  sweepSolverSelect.children.map((node) => node.attrs.value).join(","), "map_elites,pymoo");
+eq("扫榜 Tab 默认求解器是 pymoo", sweepSolverSelect.value, "pymoo");
 const unavailableLabel = sweepSolverSelect.children
   .filter((node) => node.attrs.value === "map_elites").map((node) => text(node))[0];
 has("缺依赖后端文案标注需 .venv-solver", unavailableLabel, ".venv-solver");
@@ -564,8 +567,8 @@ has("不可用后端给出中文提示", text(solverBox), "不可用");
 // M4-3：不可用后端**绝不能**把「开始扫榜」按钮永久锁死（旧实现先 disabled 再 return）
 check("不可用后端拦下后开始扫榜按钮仍可点", button(solverBox, "开始扫榜").disabled === false);
 // M4-3：扫榜同样要校验「必带精灵」非法编号，且校验失败时按钮不锁死。
-// 先用 legacy 后端把「后端可用性」这一关过掉，单独验证必带编号分支。
-sweepSolverSelect.value = "legacy";
+// 先用可用后端（pymoo）把「后端可用性」这一关过掉，单独验证必带编号分支。
+sweepSolverSelect.value = "pymoo";
 sweepSolverSelect.fire("change");
 mustInput.value = "7788, abc, -1";
 const badMustCalls = calls.length;

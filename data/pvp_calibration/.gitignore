@@ -5,3 +5,5 @@ samples/
 *.json
 *.tmp
 *.log
+# 跨进程写锁文件（E5：index.json 互斥用的 lockfile，运行时产物）
+*.lock

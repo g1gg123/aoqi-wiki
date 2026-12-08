@@ -17,6 +17,10 @@ index.json
 
 # 原子写中间文件
 *.tmp
+# 跨进程写锁文件（E5：index.json 互斥用的 lockfile，运行时产物）
+*.lock
+# rebuild 前的 record.json 备份（安全回填用，运行时产物）
+*.bak-rebuild
 
 # 本地临时/调试产物
 *.log

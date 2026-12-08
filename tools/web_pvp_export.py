@@ -288,6 +288,12 @@ class _LockedStore(object):
 
     同一进程里 live 与 watch-dir 可能同时入库，而 index.json 是「读 -> 改 -> 写」：
     不串行会互相覆盖索引（记录文件本身有原子写保护）。
+
+    **E5（2026-12-07）：进程内锁之外还要跨进程锁。** CLI 的 `air_pvp_export live` 与这个 web
+    服务会同时往同一个基准目录写，`self._lock` 只在本进程内有效。这里在进程内锁里再包一层
+    `export._file_lock(<benchmark_dir>/index.json)`（Windows `msvcrt.locking` / POSIX `flock`，
+    同进程可重入），把「读-改-写」整段互斥掉；`BenchmarkStore.update_index` 自己也加锁，
+    两层是幂等的（同一路径可重入，不会自己锁死）。
     """
 
     def __init__(self, store, lock):
@@ -297,17 +303,33 @@ class _LockedStore(object):
     def __getattr__(self, name):
         return getattr(self._store, name)
 
+    def _cross_process_lock(self):
+        """跨进程锁（E5）：锁文件与 index.json 同级（目录由 `_FileLock` 自己建）。"""
+        path = getattr(self._store, "index_path", None)
+        if path is None:
+            return _null_context()
+        return export._file_lock(str(path))
+
     def write(self, record, inspection, defender):
         with self._lock:
-            return self._store.write(record, inspection, defender)
+            with self._cross_process_lock():
+                return self._store.write(record, inspection, defender)
 
     def upsert(self, record, inspection, defender):
         with self._lock:
-            return self._store.upsert(record, inspection, defender)
+            with self._cross_process_lock():
+                return self._store.upsert(record, inspection, defender)
 
     def update_index(self, record):
         with self._lock:
-            return self._store.update_index(record)
+            with self._cross_process_lock():
+                return self._store.update_index(record)
+
+
+def _null_context():
+    """空上下文（store 没有 index_path 时的兜底）。"""
+    import contextlib
+    return contextlib.nullcontext()
 
 
 # ---------------------------------------------------------------- 控制器
