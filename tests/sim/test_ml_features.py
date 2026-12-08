@@ -27,10 +27,15 @@ CAPTURE_DIR = os.path.join(ROOT, "capture")
 
 @pytest.fixture(scope="session")
 def context():
-    """官方资源 + 插件 + 背包（离线；一次加载，全部用例复用）。"""
+    """官方资源 + 插件 + 背包（离线；一次加载，全部用例复用）。
+
+    2026-12-08（D3a-fix）：`reuse=True`。本夹具是 session 级、只加载一次，但 `reuse=True`
+    还能让**同一次 pytest 会话里的其它 ML 测试文件**共用同一份只读资源（进程级缓存），
+    避免 7 个 ML 测试文件各持一份 SWF 字典（每份 300 MB 量级）把内存叠起来。
+    """
     if not os.path.isfile(ROSTER_JSON):
         pytest.skip("缺少 output/roster.json（先运行 roster_main.py）")
-    return recommend_eval.load_context(reuse=False, log=lambda *_a, **_k: None)
+    return recommend_eval.load_context(reuse=True, log=lambda *_a, **_k: None)
 
 
 @pytest.fixture(scope="session")

@@ -5,6 +5,7 @@ import math
 import os
 import shutil
 import time
+import uuid
 
 import numpy as np
 import pandas as pd
@@ -28,9 +29,10 @@ def base_dir(request):
     刻意不用 pytest 的 tmp_path：它的根目录在 C 盘用户临时目录（实测一次全量跑会写几百 MB），
     本项目有「大文件一律落 D 盘」的硬性约束，所以统一建在仓库 tmp/ 下，用例结束即删除。
     """
-    name = "".join(ch if ch.isalnum() else "_" for ch in request.node.name)[:60]
-    path = os.path.join(SCRATCH_ROOT, name)
-    shutil.rmtree(path, ignore_errors=True)
+    name = "".join(ch if ch.isalnum() else "_" for ch in request.node.name)[:40]
+    # 进程号 + 随机后缀：与 test_ml_collect 同理，避免并行测试/并行会话互相 rmtree
+    unique = "%s-%d-%s" % (name, os.getpid(), uuid.uuid4().hex[:8])
+    path = os.path.join(SCRATCH_ROOT, unique)
     os.makedirs(path, exist_ok=True)
     try:
         yield os.path.join(path, "ml_datasets")

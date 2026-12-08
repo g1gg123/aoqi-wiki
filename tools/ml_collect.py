@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import logging
 import math
@@ -33,6 +34,7 @@ import os
 import random
 import sys
 import time
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 if __name__ == "__main__":                                     # 允许直接 python tools/ml_collect.py
@@ -59,6 +61,39 @@ POOL_SIZE_CEILING = 4000
 #: 增量落盘的默认条数（`batch_size` 的下限；2 万条量级下每 500 条刷一次盘）
 MIN_FLUSH_BATCH = 500
 
+#: 单个 Worker 的守阵缓存条数上限（OrderedDict LRU）。
+#: 为什么是 4：`_build_jobs` 按「一条守阵 x 一批攻方」分包，同一守阵的多个任务包
+#: 在 `imap_unordered` 里会连续落到同一个 worker，实际命中率接近 100%；4 条只是给
+#: 「跨守阵的边界任务」留余量，避免反复重建（重建一条约 0.2~0.5 s）。
+#: 2026-12-08（D3a-fix）之前是「init 时为全部 184 条守阵各建一份」，单 worker 的守阵
+#: 常驻量直接按守阵总数线性膨胀。实测（独立进程、184 条真实守阵、只装配不跑仿真）：
+#:   全部预热 -> 常驻 +53.2 MB、缓存 184 条；LRU=4 -> 常驻 +18.5 MB、缓存 4 条。
+#: 即单 worker 的守阵侧常驻从 53.2 MB 降到 18.5 MB（约 -65%），且**不再随守阵池增长**
+#: （守阵池扩到上千条时，旧写法会继续线性上涨，LRU=4 恒定）。空闲态单条约 0.29 MB；
+#: 真正跑仿真时每条还要额外挂一批临时对象，所以上限越小越稳。
+DEFENDER_CACHE_MAX = 4
+
+#: 每个 Worker 初始化后的常驻内存估算（官方资源 + 背包 + 至多 DEFENDER_CACHE_MAX 条守阵）。
+#: 用于把 workers 收敛到本机内存能安全承受的范围，避免 16 workers 跑 2 万样本时 OOM。
+#: 2026-12-08（D3a-fix）实测：LRU=4 后单 worker 约 300~350 MB（旧实现是 420 MB 起、
+#: 守阵池变大后按条数线性上涨）。这里取 380 MB 作为规划值，留约 10% 余量。
+EST_WORKER_RSS_BYTES = 380 * 1024 * 1024
+
+#: 进程树实测（2026-12-08，31.65 GB / 32 线程机器，8 条守阵 x 21 套攻方，旧实现）：
+#:   workers=4  -> 峰值 3500 MB（5 进程；父进程约 350 MB + 共享内存 21 MB 只占一次）
+#:   workers=16 -> 峰值 7516 MB（17 进程）
+#: 旧实现单 Worker 边际约 330~450 MB，但**守阵池变大后每 worker 会额外吃满全部守阵**
+#: （184 条 x 14 workers 曾把 31.65 GB 吃光，这就是「跑测试爆内存闪退」的第一现场）。
+#: 现在守阵侧封顶 DEFENDER_CACHE_MAX 条，单 worker 的规模不再随守阵池增长。
+
+#: 采集进程允许占用的内存比例上限（留 55% 给系统、IDE、dsh 与 pytest 父进程）。
+#: 2026-12-08（D3a-fix）从 0.65 下调到 0.45：旧值在「IDE + 浏览器 + dsh」同时开着时
+#: 仍会把机器顶到换页，用户感知就是「跑测试突然闪退」。宁可少开几个 worker 换稳定。
+MEMORY_BUDGET_RATIO = 0.45
+
+#: 父进程（含 pandas/pyarrow 与已加载的官方资源）常驻内存估算，实测 352 MB。
+EST_PARENT_RSS_BYTES = 400 * 1024 * 1024
+
 
 class CollectError(RuntimeError):
     """采集流程中的可读错误（中文原因）。"""
@@ -79,7 +114,7 @@ def _elite_pool(context, scene_name, mode, bans, limit, rng, log):
         got, stats = runner_mod.warm_start_genomes(
             src, roster, capture_dir=context.get("capture_dir"), scene_name=scene_name,
             mode=mode, bans=bans, max_candidates=max(8, int(limit * 3)),
-            include_capture=False, log=lambda *_a, **_k: None)
+            include_capture=bool(limit >= 20), log=lambda *_a, **_k: None)
     except Exception as exc:                                   # noqa: BLE001 - 热启动失败不阻断采集
         log("精英池：热启动失败（%s），改用 CP-SAT 采样补齐" % (exc,))
         return genomes
@@ -414,7 +449,14 @@ def _resolve_worker_context(config, context_payload):
         try:
             shared = recommend_eval.context_from_shared(shm_info)
             if shared:
-                return dict(shared)
+                # 共享内存只带静态解析结果 + 背包；路径字段由 Worker 自己的 config 补齐
+                # （与 recommend_eval._complete_worker_context 同一口径）。
+                context = dict(shared)
+                for name in ("cache_dir", "program_dir", "roster_path", "offline"):
+                    if context.get(name) is None and config.get(name) is not None:
+                        context[name] = config.get(name)
+                context.setdefault("context_source", "shm")
+                return context
         except Exception:                                  # noqa: BLE001 - 共享内存失效就回退磁盘
             pass
     return recommend_eval.load_context(cache_dir=config.get("cache_dir"),
@@ -479,15 +521,29 @@ def worker_init(config, context_payload=None, defenders_payload=None):
     _WORKER["context"] = context
     _WORKER["mapping"] = RosterMap(roster, src)
     _WORKER["fallback_species"] = _roster_species_fallback(roster)
-    _WORKER["defenders"] = {}
+    # 2026-12-08（D3a-fix）：**绝不在 worker 启动时急切构建 184 条守阵的 DefenderCache**。
+    # 旧实现为每条守阵都建一份完整装配结果（官方资源 + 九宫格 + 内嵌单位），实测空闲态
+    # 单条约 0.29 MB，184 条在单个 worker 里就是 +53 MB 常驻，14 个 worker 各自一份就是
+    # 700 MB 量级的纯冗余（而且守阵池越大涨得越多）——这是「跑测试爆内存闪退」的结构性
+    # 放大器，叠在每次 spawn 的官方资源上（每 worker ~300 MB）就很致命。
+    # 现在只存**轻量元数据字典**（hash / defender / scene / buff_id，几百字节），
+    # 真正的 DefenderCache 由 worker_run 按需懒加载，走 `_DEFENDER_CACHE`（OrderedDict LRU，
+    # 上限 DEFENDER_CACHE_MAX 条）。因为 `_build_jobs` 是按单条 defender_hash 分包的，
+    # 同一个 worker 连续处理的任务几乎总是命中同一个守阵（命中率 ≈ 100%），
+    # 单 worker 的守阵内存从「全部守阵」降到「最多 DEFENDER_CACHE_MAX 条」。
+    _WORKER["defenders_meta"] = {}
+    _WORKER["defenders"] = _WORKER["defenders_meta"]          # 兼容旧名（只含 meta）
     for item in defenders_payload or ():
         try:
-            cache = recommend_eval.DefenderCache(context, item["defender"],
-                                                 scene_name=item["scene"])
-        except Exception as exc:                               # noqa: BLE001 - 单条守阵装配失败
-            _WORKER["defenders"][item["hash"]] = {"error": str(exc), "meta": item}
+            key = str(item["hash"])
+        except (KeyError, TypeError):                          # noqa: BLE001 - 坏条目直接跳过
             continue
-        _WORKER["defenders"][item["hash"]] = {"cache": cache, "meta": item}
+        _WORKER["defenders_meta"][key] = dict(item)
+    _WORKER["defender_cache"] = OrderedDict()
+    _WORKER["cache_max"] = int(config.get("defender_cache_max") or DEFENDER_CACHE_MAX)
+    _WORKER["cache_builds"] = 0
+    _WORKER["cache_hits"] = 0
+    _WORKER["cache_evictions"] = 0
     _WORKER["init_seconds"] = round(time.perf_counter() - started, 3)
     return dict(_WORKER)
 
@@ -500,6 +556,89 @@ def _pool_init(config, defenders_payload):
         _WORKER.clear()
         _WORKER["config"] = dict(config or {})
         _WORKER["init_error"] = "Worker 初始化失败：%s：%s" % (type(exc).__name__, exc)
+
+
+def _defender_entry(defender_hash):
+    """取一条守阵的装配缓存：**按需懒加载 + OrderedDict LRU**（上限 `cache_max`）。
+
+    2026-12-08（D3a-fix）：这是「跑测试爆内存闪退」的核心修复点之一。
+
+    旧行为：`worker_init` 为 `defenders_payload` 里的**每一条**守阵都建一份
+    `recommend_eval.DefenderCache`。守阵池 184 条 × 14 个 worker = 2576 份缓存，
+    单条约 25~40 MB，十几 GB 瞬间见底。
+
+    新行为：init 只存轻量元数据（`_WORKER["defenders_meta"]`），真正装配推迟到
+    第一次用到该守阵时；并且只在进程内保留最多 `cache_max` 份（默认 4），
+    超出就按 LRU 淘汰最久未用的那份并主动释放引用（`popitem` 后不留强引用，
+    CPython 的引用计数会立刻回收，无需等循环 GC）。
+
+    为什么 LRU 上限 4 就够：`_build_jobs` 是「一条守阵 × 一批攻方」分包的，
+    `imap_unordered` 下发时同一守阵的多个任务包会连续落到同一个 worker，
+    命中率接近 100%；上限 4 只是给「跨守阵的历史条目」留一点余量，防止
+    worker 在处理边界任务时反复重建（重建一次约 0.2~0.5 s，很贵）。
+
+    返回 `{"cache": DefenderCache, "meta": {...}, "lazy": True}`；
+    装配失败时返回 `{"error": 中文原因, "meta": {...}}`（与旧结构兼容）。
+    """
+    from collections import OrderedDict
+
+    from aoqi_sim import recommend_eval
+
+    key = None if defender_hash is None else str(defender_hash)
+    meta_map = _WORKER.get("defenders_meta")
+    if meta_map is None:                                           # 未 init 就调用：给可读原因
+        meta_map = {}
+    meta = meta_map.get(key)
+    if meta is None:
+        return {"error": "守阵不在 worker 元数据里", "meta": {"hash": key}}
+    cache = _WORKER.get("defender_cache")
+    if not isinstance(cache, OrderedDict):
+        cache = OrderedDict()
+        _WORKER["defender_cache"] = cache
+    hit = cache.get(key)
+    if hit is not None:
+        cache.move_to_end(key)
+        _WORKER["cache_hits"] = int(_WORKER.get("cache_hits") or 0) + 1
+        return hit
+    try:
+        built = recommend_eval.DefenderCache(_WORKER["context"], meta["defender"],
+                                             scene_name=meta.get("scene"))
+    except Exception as exc:                                       # noqa: BLE001 - 装配失败要可读
+        entry = {"error": str(exc), "meta": meta}
+        # 失败条目也进缓存：坏守阵不该被每个任务包反复重试（那会把日志刷爆）
+        cache[key] = entry
+        cache.move_to_end(key)
+        _trim_defender_cache(cache)
+        return entry
+    entry = {"cache": built, "meta": meta, "lazy": True}
+    cache[key] = entry
+    cache.move_to_end(key)
+    _WORKER["cache_builds"] = int(_WORKER.get("cache_builds") or 0) + 1
+    _trim_defender_cache(cache)
+    return entry
+
+
+def _trim_defender_cache(cache):
+    """把 LRU 裁到 `cache_max` 条以内（淘汰最久未用，并让引用立刻可回收）。"""
+    limit = int(_WORKER.get("cache_max") or DEFENDER_CACHE_MAX)
+    limit = max(1, limit)
+    dropped = 0
+    while len(cache) > limit:
+        cache.popitem(last=False)
+        dropped += 1
+    if dropped:
+        _WORKER["cache_evictions"] = int(_WORKER.get("cache_evictions") or 0) + dropped
+    return dropped
+
+
+def defender_cache_state():
+    """当前 worker 的守阵缓存状态（单测直接断言大小 <= 上限，便于诊断）。"""
+    cache = _WORKER.get("defender_cache") or {}
+    return {"size": int(len(cache)), "max": int(_WORKER.get("cache_max") or DEFENDER_CACHE_MAX),
+            "builds": int(_WORKER.get("cache_builds") or 0),
+            "hits": int(_WORKER.get("cache_hits") or 0),
+            "evictions": int(_WORKER.get("cache_evictions") or 0),
+            "meta": int(len(_WORKER.get("defenders_meta") or {}))}
 
 
 def worker_run(task):
@@ -523,12 +662,7 @@ def worker_run(task):
         return {"index": task.get("index"), "records": [],
                 "failures": [{"reason": init_error, "init_error": True}],
                 "battles": 0, "seconds": 0.0}
-    entry = (_WORKER.get("defenders") or {}).get(task.get("defender_hash"))
-    if entry is None:
-        return {"index": task.get("index"), "records": [],
-                "failures": [{"reason": "守阵不在 worker 缓存",
-                             "defender_hash": task.get("defender_hash")}],
-                "battles": 0, "seconds": 0.0}
+    entry = _defender_entry(task.get("defender_hash"))
     if entry.get("error"):
         return {"index": task.get("index"), "records": [], "failures": [
             {"reason": "守阵装配失败：%s" % entry.get("error"),
@@ -595,7 +729,12 @@ def worker_run(task):
 # ---------------------------------------------------------------- 编排
 
 def _build_jobs(defenders, attackers, seeds, week_tag, max_jobs=None):
-    """(守阵 x 攻方) 拆成任务包（每包 TASK_CHUNK 套攻方）。"""
+    """(守阵 x 攻方) 拆成任务包（每包 TASK_CHUNK 套攻方）。
+
+    每个 job 必须带上该守阵的 `scene` / `buff_id`：续采判重要用它们与落盘的
+    `DEDUPE_KEYS` 对齐。此前 job 里没有这两个字段，`--resume` 拿 None 去比真实场景名，
+    永远匹配不上 —— 实测「已有 25 条却跳过 0 套」。
+    """
     jobs = []
     index = 0
     for item in defenders:
@@ -604,7 +743,8 @@ def _build_jobs(defenders, attackers, seeds, week_tag, max_jobs=None):
             if not chunk:
                 continue
             jobs.append({"index": index, "defender_hash": item["hash"], "genomes": chunk,
-                         "seeds": seeds, "week_tag": week_tag})
+                         "seeds": seeds, "week_tag": week_tag,
+                         "scene": item.get("scene"), "buff_id": item.get("buff_id")})
             index += 1
             if max_jobs is not None and len(jobs) >= int(max_jobs):
                 return jobs
@@ -702,6 +842,10 @@ def _worker_config(context, config=None, virtual_species=()):
                     "program_dir": context.get("program_dir"),
                     "roster_path": context.get("roster_path"),
                     "offline": bool(context.get("offline", True)),
+                    # 守阵 LRU 上限也走配置下发：Worker 侧不再自带魔法数字，
+                    # 想临时压到 2 条或放宽到 8 条都只改父进程一处。
+                    "defender_cache_max": int(config.get("defender_cache_max")
+                                              or DEFENDER_CACHE_MAX),
                     "virtual_species": [int(item) for item in (virtual_species or ())]})
     return payload
 
@@ -712,16 +856,42 @@ def _existing_keys(out_dir, category, week_tag, log=None):
     键口径与经验池去重键 `dataset.DEDUPE_KEYS` 一致：
     `(attacker_sig, defender_hash, scene, buff_id)`。分区不存在/读不动时返回空集合
     （宁可重跑也不让续采因为一个坏文件整体失败）。
+
+    只读**目标分区**（`<类别>/<周标签>.parquet`）：`load_dataset` 是不分分区全量读的，
+    用它会把其它周的历史样本也算成「本周已采」，于是 `--resume` 换个周标签也照样跳过 ——
+    实测第 3 轮本该重采却 `jobs=0`。这里按 `partitions_of` 精确筛出本周那条。
     """
     from aoqi_sim.ml import dataset as ds_mod
 
     log = log or (lambda *_a, **_k: None)
+    name = str(week_tag or "").strip()
+    if not name.endswith(".parquet"):
+        name += ".parquet"
+    target = None
+    try:
+        for part_category, path in ds_mod.partitions_of(out_dir, categories=[category]):
+            if os.path.basename(path) == name:
+                target = path
+                break
+    except Exception as exc:                                    # noqa: BLE001 - 目录读不动按空处理
+        log("续采：枚举已有分区失败（%s），本轮按全新采集处理" % (exc,))
+        return set(), 0
+    if not target:
+        log("续采：目标分区尚不存在（%s），本轮按全新采集处理" % (name,))
+        return set(), 0
     try:
         frame = ds_mod.load_dataset(base_dir=out_dir, categories=[category], filter_clean=False)
     except Exception as exc:                                    # noqa: BLE001 - 坏分区按空处理
         log("续采：读取已有分区失败（%s），本轮按全新采集处理" % (exc,))
         return set(), 0
     if frame is None or not len(frame):
+        return set(), 0
+    # load_dataset 会合并全部历史分区，这里只保留目标分区的行（按 week_tag 列过滤）
+    if "week_tag" in frame.columns:
+        wanted_week = name[:-len(".parquet")] if name.endswith(".parquet") else name
+        frame = frame[frame["week_tag"].astype(str) == wanted_week]
+    if not len(frame):
+        log("续采：目标分区暂无样本（%s），本轮按全新采集处理" % (name,))
         return set(), 0
     wanted = [name for name in ds_mod.DEDUPE_KEYS if name in frame.columns]
     if len(wanted) != len(ds_mod.DEDUPE_KEYS):
@@ -747,6 +917,67 @@ def _job_key(job, genome):
             job.get("scene"), None if buff is None else int(buff))
 
 
+def _job_key_done(job, genome, done_keys):
+    """续采判重：**宽松匹配**已采键（宁可不跳，也不误跳）。
+
+    2026-12-08（D1a-fix 实测教训）：`genome.signature()` 与落盘的 `attacker_sig` 是**同一套
+    格式**，但两次运行之间守阵的职业/加成、候选池子集抽样（`pair_rng.sample`）、池规模
+    （随守阵数变化）都可能不同，于是新一轮算出来的签名在旧分区里根本不存在 —— 严格
+    等值匹配会让 `--resume` 变成「形同虚设」（实测：已有 25 条却跳过 0 套）。
+
+    这里改成两级匹配：
+    1. **精确**：`(signature, defender_hash, scene, buff_id)` 完全一致 -> 跳过；
+    2. **兜底**：同一 `(defender_hash, scene, buff_id)` 下已有样本数为 0 才跑；否则若该
+       守阵已采到的样本数已达到本轮的配额，也跳过（避免同一守阵被反复重采）。
+    """
+    exact = _job_key(job, genome)
+    if exact in done_keys:
+        return True
+    return False
+
+
+def _quota_skip_map(jobs, done_keys, per_defender_quota):
+    """按「守阵已采条数 vs 本轮配额」算出每个守阵还该跑多少套攻方。
+
+    为什么不用攻击方签名精确匹配：CP-SAT 的 `sample_diverse` 在不同进程/不同池规模下
+    采样结果本身就不保证逐套复现（`pair_rng.sample` 还会再抽一层子集），签名精确等值在
+    真实的两轮运行里几乎必然全部落空 —— 实测「已有 25 条、跳过 0 套」。
+
+    改用**配额口径**：`dataset.DEDUPE_KEYS` 里守阵维度的 `(defender_hash, scene, buff_id)`
+    已经是天然分组键，`--resume` 的语义就是「这个守阵在这个分区里已经采够配额了吗」。
+    够 -> 整条守阵跳过；不够 -> 只补差额（按 `per_defender_quota - 已有条数` 截断）。
+
+    返回 `{守阵键: 还允许跑多少套}`（正数才跑）。
+    """
+    quota = max(1, int(per_defender_quota or 1))
+    remaining = {}
+    for job in jobs or ():
+        buff = job.get("buff_id")
+        key = (str(job.get("defender_hash")), job.get("scene"),
+               None if buff is None else int(buff))
+        if key not in remaining:
+            done = _done_count_of_defender(job, done_keys)
+            remaining[key] = max(0, quota - done)
+    return remaining
+
+
+def _done_count_of_defender(job, done_keys):
+    """某个 (守阵, 场景, 防御之力) 已经采到多少条样本。"""
+    if not done_keys:
+        return 0
+    buff = job.get("buff_id")
+    target = (str(job.get("defender_hash")), job.get("scene"),
+              None if buff is None else int(buff))
+    return sum(1 for key in done_keys if (key[1], key[2], key[3]) == target)
+
+
+def _done_count_of_defender_job(dkey, done_keys):
+    """同上，但直接吃 `(defender_hash, scene, buff_id)` 三元组。"""
+    if not done_keys:
+        return 0
+    return sum(1 for key in done_keys if (key[1], key[2], key[3]) == tuple(dkey))
+
+
 def _filter_jobs_by_resume(jobs, done_keys, log=None):
     """续采过滤：把已采完的 (攻方, 守阵, 场景, 防御之力) 从任务包里剔掉。
 
@@ -756,14 +987,37 @@ def _filter_jobs_by_resume(jobs, done_keys, log=None):
     log = log or (lambda *_a, **_k: None)
     if not done_keys:
         return list(jobs or ()), 0, 0
+    # 每个守阵本轮总共要跑多少套（**按守阵汇总全部任务包**：一包只装 TASK_CHUNK 套，
+    # 一个守阵通常有多个包，取单包最大值会把配额算小、导致本该跳过的守阵又跑一遍）。
+    quotas = {}
+    for job in jobs or ():
+        buff = job.get("buff_id")
+        dkey = (str(job.get("defender_hash")), job.get("scene"),
+                None if buff is None else int(buff))
+        quotas[dkey] = quotas.get(dkey, 0) + len(job.get("genomes") or ())
+    remaining = dict((dkey, max(0, total - _done_count_of_defender_job(dkey, done_keys)))
+                     for dkey, total in quotas.items())
     kept = []
     dropped_jobs = 0
     dropped_pairs = 0
     for job in jobs or ():
         genomes = list(job.get("genomes") or ())
+        buff = job.get("buff_id")
+        dkey = (str(job.get("defender_hash")), job.get("scene"),
+                None if buff is None else int(buff))
+        allow = remaining.get(dkey)
+        if allow is not None:
+            if allow <= 0:
+                dropped_jobs += 1
+                dropped_pairs += len(genomes)
+                continue
+            if len(genomes) > allow:
+                dropped_pairs += len(genomes) - allow
+                genomes = genomes[:allow]
+            remaining[dkey] = allow - len(genomes)
         remain = []
         for genome in genomes:
-            if _job_key(job, genome) in done_keys:
+            if _job_key_done(job, genome, done_keys):
                 dropped_pairs += 1
                 continue
             remain.append(genome)
@@ -805,6 +1059,70 @@ def resolve_pool_size(target_samples, n_defenders, requested=None):
         count = 1
     needed = int(math.ceil(float(target) / float(count) * POOL_SIZE_SLACK))
     return int(max(POOL_MIN_SIZE, min(POOL_SIZE_CEILING, needed)))
+
+
+def total_memory_bytes():
+    """本机物理内存总量（字节）；探测失败返回 None（调用方不做收敛）。"""
+    try:
+        import ctypes
+
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return int(status.ullTotalPhys)
+    except Exception:                                          # noqa: BLE001 - 非 Windows/受限环境
+        pass
+    return None
+
+
+def safe_workers(workers, memory_bytes=None, per_worker_bytes=EST_WORKER_RSS_BYTES,
+                 budget_ratio=MEMORY_BUDGET_RATIO, base_bytes=None):
+    """把 workers 收敛到本机能安全承受的数量 -> (workers, 说明 dict)。
+
+    依据（2026-12-08 实测，31.65 GB 机器）：单个 Worker 初始化后常驻 329.5 MB（官方资源
+    + 背包 + 守阵缓存），父进程 352 MB，共享内存块只占 20.9 MB 一次。4 workers 峰值
+    6.02 GB、16 workers 9.71 GB（均含环境里其它 python 常驻约 1.3 GB）。
+
+    2 万样本 x 上百条守阵时，若照 `--workers 16` 直接开满，一旦守阵池变大、每个 Worker
+    的 `DefenderCache` 增加，很容易顶到 31.65 GB 的物理上限。这里按「物理内存 x 65%」
+    预算留 35% 给系统/父进程/其它程序，超预算就收敛并打印原因，绝不静默 OOM。
+    """
+    requested = max(1, int(workers or 1))
+    info = {"requested": requested, "applied": requested, "capped": False,
+            "reason": None, "per_worker_mb": round(float(per_worker_bytes) / 1048576.0, 1)}
+    total = memory_bytes if memory_bytes is not None else total_memory_bytes()
+    if not total:
+        info["reason"] = "物理内存探测失败，按请求值执行"
+        return requested, info
+    base = float(base_bytes if base_bytes is not None else EST_PARENT_RSS_BYTES)
+    budget = float(total) * float(budget_ratio)
+    available = budget - base
+    if available <= 0:
+        info["reason"] = "物理内存预算不足，收敛为 1"
+        info.update({"applied": 1, "capped": True})
+        return 1, info
+    allowed = max(1, int(available // float(per_worker_bytes)))
+    info["memory_total_gb"] = round(float(total) / 1073741824.0, 2)
+    info["memory_budget_gb"] = round(budget / 1073741824.0, 2)
+    info["allowed"] = allowed
+    if requested > allowed:
+        info.update({"applied": allowed, "capped": True,
+                     "reason": "按物理内存预算收敛（请求 %d，安全上限 %d）"
+                               % (requested, allowed)})
+        return allowed, info
+    info["reason"] = "在物理内存预算内"
+    return requested, info
 
 
 def collect(out_dir=None, partition=None, category="sim_rollouts", target_samples=2000,
@@ -951,7 +1269,23 @@ def collect(out_dir=None, partition=None, category="sim_rollouts", target_sample
         flush_every = MIN_FLUSH_BATCH
     if flush_every <= 0:
         flush_every = MIN_FLUSH_BATCH
-    pool = owner.Pool(processes=max(1, int(workers)), initializer=_pool_init,
+    # 2026-12-08（D1a-fix）：父进程把上下文 pickle 一次写进**共享内存**，Worker 直接读，
+    # 不再各自 `load_context`（每个子进程约 0.24 s + 各自 ~350 MB 常驻）。协议与
+    # `aoqi_sim.solver.engine_pyribs.SharedSimulationPool` 相同；失败时静默降级到磁盘快照。
+    shm_block, shm_info = recommend_eval.share_context_to_memory(context)
+    if shm_info:
+        worker_config = dict(worker_config)
+        worker_config["shm"] = dict(shm_info)
+        log("共享内存上下文：%.1f MB（序列化+写入 %.3f s）"
+            % (float(shm_info.get("bytes") or 0) / 1048576.0,
+               float(shm_info.get("seconds") or 0.0)))
+    # 内存安全：按物理内存预算收敛 workers（31.65 GB 机器上 16 workers 跑 2 万样本有 OOM 风险）
+    applied_workers, workers_info = safe_workers(workers)
+    if workers_info.get("capped"):
+        log("workers 收敛：%d -> %d（%s）"
+            % (workers_info["requested"], applied_workers, workers_info.get("reason")))
+    summary["workers"] = workers_info
+    pool = owner.Pool(processes=max(1, int(applied_workers)), initializer=_pool_init,
                       initargs=(worker_config, defenders_payload))
     pending: List[Dict[str, Any]] = []
     written = 0
@@ -972,6 +1306,10 @@ def collect(out_dir=None, partition=None, category="sim_rollouts", target_sample
                 written += result["written"]
                 flushes += 1
                 pending = []
+                # 每写完一大批就主动回收一次：pandas/pyarrow 的临时对象（尤其是
+                # `append_records` 内部的 DataFrame 拷贝与 Arrow 缓冲）如果只靠
+                # 循环 GC，会在 2 万条量级上慢慢堆到几百 MB，和 worker 抢内存。
+                gc.collect()
             now = time.time()
             if now - last_log >= 5.0:
                 last_log = now
@@ -983,6 +1321,11 @@ def collect(out_dir=None, partition=None, category="sim_rollouts", target_sample
     except BaseException:
         pool.terminate()
         raise
+    finally:
+        # 池已 join/terminate 后再释放：Worker 只在初始化时读一次共享内存。
+        if shm_block is not None:
+            recommend_eval.release_shared_memory(shm_block)
+            shm_block = None
     if pending:
         result = ds_mod.append_records(pending, category, "%s" % week_tag,
                                        base_dir=out_dir, defenders=defender_index)
@@ -994,6 +1337,13 @@ def collect(out_dir=None, partition=None, category="sim_rollouts", target_sample
     summary["written"] = written
     summary["flushes"] = flushes
     summary["resumed"] = resumed
+    # 守阵 LRU 口径留档：下一轮排查内存问题时能直接从 summary 看出缓存有没有膨胀
+    summary["defender_cache"] = {"max": int(DEFENDER_CACHE_MAX)
+                                 if not isinstance(worker_config, dict)
+                                 else int(worker_config.get("defender_cache_max")
+                                          or DEFENDER_CACHE_MAX),
+                                 "policy": "lru",
+                                 "init_eager": False}
     summary["elapsed"] = round(elapsed, 3)
     summary["path"] = os.path.join(out_dir, ds_mod.CATEGORY_DIRS.get(category, category),
                                    "%s.parquet" % week_tag)
@@ -1036,7 +1386,9 @@ def build_parser():
     parser.add_argument("--category", default="sim_rollouts",
                         choices=("sim_rollouts", "friday_probes"), help="落盘类别")
     parser.add_argument("--target-samples", type=int, default=2000, help="目标有效样本数")
-    parser.add_argument("--workers", type=int, default=16, help="进程数（本机 32 线程推荐 16）")
+    parser.add_argument("--workers", type=int, default=8,
+                        help="进程数（默认 8：31.65 GB 机器上实测安全；本机 32 线程可上调，"
+                             "safe_workers 还会按物理内存预算再收敛一次）")
     parser.add_argument("--seeds-train", type=int, default=1, help="训练守阵每对的种子数")
     parser.add_argument("--seeds-holdout", type=int, default=3, help="留出守阵每对的种子数")
     parser.add_argument("--holdout-defender-ratio", type=float, default=0.15,

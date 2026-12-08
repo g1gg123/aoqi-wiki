@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import time
+import uuid
 
 import numpy as np
 import pytest
@@ -45,7 +46,11 @@ def context():
         pytest.skip("缺少 output/roster.json")
     if not os.path.isdir(CAPTURE_DIR):
         pytest.skip("缺少 capture/ 目录")
-    ctx = recommend_eval.load_context(reuse=False, log=lambda *_a, **_k: None)
+    # 2026-12-08（D3a-fix）：**用 reuse=True 复用进程级只读资源**。
+    # 官方资源解析 + 背包读入一份就占 300 MB 量级；本文件里多个用例都要 context，
+    # 每处 `reuse=False` 都会再加载一整份 SWF 字典（几份并行就吃掉一个 GB）。
+    # 只有真正要验证「非缓存加载路径」时才该用 reuse=False。
+    ctx = recommend_eval.load_context(reuse=True, log=lambda *_a, **_k: None)
     ctx = dict(ctx)
     ctx["capture_dir"] = CAPTURE_DIR
     return ctx
@@ -54,12 +59,14 @@ def context():
 # ---------------------------------------------------------------- 1. CLI / 参数
 
 def test_cli_parser_defaults(collect_mod):
-    """默认参数与任务书一致：workers=16、seeds 1/3、holdout 0.15、batch 1000。"""
+    """默认参数与安全口径一致：workers=8、seeds 1/3、holdout 0.15、batch 1000。"""
     parser = collect_mod.build_parser()
     args = parser.parse_args([])
     assert args.out_dir is None
     assert args.category == "sim_rollouts"
-    assert args.workers == 16
+    # 2026-12-08（D3a-fix）：默认并发从 16 下调到 8。旧默认在 31.65 GB 机器上
+    # 叠加 184 条守阵缓存会把内存吃光（详见 ml_collect.DEFENDER_CACHE_MAX 注释）。
+    assert args.workers == 8
     assert args.seeds_train == 1
     assert args.seeds_holdout == 3
     assert args.holdout_defender_ratio == 0.15
@@ -161,12 +168,29 @@ def test_pool_mix_ratio(collect_mod):
     assert collect_mod.TASK_CHUNK > 0
 
 
+def test_resolve_pool_size_scales_beyond_160(collect_mod):
+    """攻方池规模不再硬卡 160：2.2 万样本时必须能摊到远超 160 套。"""
+    # 保留旧行为的上限语义：小目标仍给保底 24
+    assert collect_mod.resolve_pool_size(60, 7) == collect_mod.POOL_MIN_SIZE
+    # 2.2 万样本 / 100 条守阵 = 220 套/守阵 x 1.35 -> 297；旧的 min(160, ...) 会截成 160
+    assert collect_mod.resolve_pool_size(22000, 100) == 297
+    assert collect_mod.resolve_pool_size(22000, 100) > 160
+    # 显式请求值优先
+    assert collect_mod.resolve_pool_size(22000, 100, requested=42) == 42
+    # 上限只做防爆保护，不参与常态截断
+    assert collect_mod.resolve_pool_size(10 ** 7, 1) == collect_mod.POOL_SIZE_CEILING
+
+
 # ---------------------------------------------------------------- 4. worker 跑批
 
 def _scratch_dir(name):
-    """临时目录一律落 D 盘仓库 tmp/（C 盘红线：不让 pytest 的 tmp_path 写 C 盘）。"""
-    path = os.path.join(ROOT, "tmp", "ml_test_scratch", name)
-    shutil.rmtree(path, ignore_errors=True)
+    """临时目录一律落 D 盘仓库 tmp/（C 盘红线：不让 pytest 的 tmp_path 写 C 盘）。
+
+    目录名带上进程号与随机后缀：多份测试（或并行会话）同时跑时各用各的目录，
+    否则一方 rmtree 会把另一方刚写好的 Parquet 一起删掉（实测过这种假失败）。
+    """
+    unique = "%s-%d-%s" % (name, os.getpid(), uuid.uuid4().hex[:8])
+    path = os.path.join(ROOT, "tmp", "ml_test_scratch", unique)
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -213,6 +237,54 @@ def test_worker_runs_and_produces_clean_records(collect_mod, context):
         assert normalized["defender_json_ref"].startswith("defenders_index.json#")
 
 
+def test_worker_defender_cache_is_lazy_and_bounded(collect_mod, context):
+    """守阵缓存必须「懒加载 + LRU 封顶」：这是「跑测试爆内存闪退」的核心修复。
+
+    2026-12-08（D3a-fix）之前的行为：`worker_init` 为 defenders_payload 里的**每一条**
+    守阵都建 `recommend_eval.DefenderCache`。184 条守阵 x 14 workers 就是十几 GB，
+    31.65 GB 的机器在跑全量 ML 单测时直接闪退。现在 init 只存元数据，真正装配推迟到
+    第一次用到，并且单进程只留 `DEFENDER_CACHE_MAX`（默认 4）条。
+
+    本用例同时核验三件事：① init 后缓存为空；② 连续访问多于上限的守阵后，缓存大小
+    严格 <= 上限；③ 重复访问同一守阵命中缓存、不再重建。
+    """
+    limit = int(collect_mod.DEFENDER_CACHE_MAX)
+    assert 1 <= limit <= 8, "LRU 上限应当是个小而具体的数（实测 4 就够）"
+    defenders = collect_mod.load_defenders(context, limit=limit + 3, log=lambda *_a: None)
+    if len(defenders) < limit + 1:
+        pytest.skip("capture/ 里的可用守阵不足 %d 条" % (limit + 1,))
+    payload = [{"hash": item["hash"], "defender": item["defender"],
+                "scene": item["scene"], "buff_id": item.get("buff_id")}
+               for item in defenders]
+    config = {"source_type": "sim", "engine_tag": "unit-test", "week_tag": "2026-12-W2"}
+    collect_mod.worker_init(config, collect_mod._context_payload(context), payload)
+    state = collect_mod.defender_cache_state()
+    assert state["size"] == 0, "init 阶段绝不能急切构建 DefenderCache（实际 %d 条）" % (
+        state["size"],)
+    assert state["meta"] >= len(payload), "元数据应当全部登记下来（轻量）"
+    assert state["max"] == limit
+    # 依次访问 limit + 3 条守阵：缓存必须被裁到上限以内
+    for item in payload:
+        entry = collect_mod._defender_entry(item["hash"])
+        assert "cache" in entry or "error" in entry
+        assert collect_mod.defender_cache_state()["size"] <= limit, \
+            "守阵缓存条数必须严格 <= %d（实际 %d）" % (
+                limit, collect_mod.defender_cache_state()["size"])
+    state = collect_mod.defender_cache_state()
+    assert state["size"] == limit, "连续访问超过上限后应当稳定在 %d 条" % (limit,)
+    assert state["evictions"] >= 3, "超出的部分必须被 LRU 淘汰（实际 %d）" % (
+        state["evictions"],)
+    # 重复访问最近用过的守阵：命中缓存，不重建
+    builds_before = collect_mod.defender_cache_state()["builds"]
+    collect_mod._defender_entry(payload[-1]["hash"])
+    assert collect_mod.defender_cache_state()["builds"] == builds_before, \
+        "已在缓存里的守阵不该被重建"
+    assert collect_mod.defender_cache_state()["hits"] >= 1
+    # 未知守阵给可读失败（不炸、不偷偷建一份空缓存）
+    missing = collect_mod._defender_entry("deadbeefdeadbeef")
+    assert "error" in missing
+
+
 def test_summary_histogram_and_text(collect_mod):
     """统计摘要：直方图分档、runaway 丢弃计数、文本渲染。"""
     records = [{"win_rate": 0.0, "runaway_rate": 0.0, "scene": "排位赛"},
@@ -236,14 +308,85 @@ def test_summary_histogram_and_text(collect_mod):
 SMOKE_DIR = os.path.join(ROOT, "tmp", "ml_collect_smoke")
 
 
+def test_safe_workers_respects_memory_budget(collect_mod):
+    """workers 内存安全收敛：小内存机器必须被压下来，大内存机器按请求值执行。"""
+    gib = 1024 ** 3
+    # 32 GB 机器：16 workers 在预算内，原样执行
+    applied, info = collect_mod.safe_workers(16, memory_bytes=32 * gib)
+    assert applied == 16
+    assert info["capped"] is False
+    assert info["requested"] == 16 and info["applied"] == 16
+    # 8 GB 机器：必须收敛，且收敛值 >= 1（绝不返回 0 导致建不出池）
+    applied, info = collect_mod.safe_workers(16, memory_bytes=8 * gib)
+    assert info["capped"] is True
+    assert 1 <= applied < 16
+    assert applied == info["allowed"]
+    # 极小内存也不崩：只保证 >= 1
+    applied, info = collect_mod.safe_workers(32, memory_bytes=2 * gib)
+    assert applied >= 1 and info["capped"] is True
+    # 探测不到物理内存时按请求值执行（不猜、不误杀）
+    applied, info = collect_mod.safe_workers(12, memory_bytes=None)
+    assert applied == 12
+    # 常驻估算常数必须落在实测区间内（实测单 worker 边际 330~450 MB）
+    assert 300 * 1024 * 1024 <= collect_mod.EST_WORKER_RSS_BYTES <= 512 * 1024 * 1024
+    assert 0.4 < collect_mod.MEMORY_BUDGET_RATIO < 0.9
+
+
+def test_import_real_species_lookup_is_cached(collect_mod, context):
+    """真实战报归体索引只建一次：同一 src 复用同一个 SpeciesFeatureBank（曾每条战报重建）。"""
+    from aoqi_sim.ml import dataset as ds_mod
+
+    first = ds_mod._species_base_bank(context["src"])
+    second = ds_mod._species_base_bank(context["src"])
+    assert first is second, "同一 src 必须复用同一个归体索引（否则 55 条战报要建 55 次）"
+    # 归体结果与「每次新建一份」的口径完全一致
+    for race in (7740, 7692, 7558):
+        assert first.base_of(race) == second.base_of(race)
+
+
+def test_resume_skips_collected_pairs(collect_mod, context):
+    """--resume 真的跳过已采对局（任务包必须带 scene/buff_id 才能与 DEDUPE_KEYS 对齐）。
+
+    2026-12-08 实测过的两个坑，任何一处回归都会让 --resume 形同虚设：
+    1. `_build_jobs` 不写 `scene` / `buff_id` -> 拿 None 去比真实场景名，永远不匹配；
+    2. `_existing_keys` 用 `load_dataset`（跨全部分区）-> 换个周标签也会被跳过。
+    """
+    defenders = collect_mod.load_defenders(context, limit=4, log=lambda *_a: None)
+    if not defenders:
+        pytest.skip("capture/ 里没有可用守阵")
+    genomes, _stats = collect_mod.build_attacker_pool(
+        context, scene_name=defenders[0]["scene"], pool_size=6, seed=11, log=lambda *_a: None)
+    assert genomes, "攻方候选池不能为空"
+    jobs = collect_mod._build_jobs(defenders[:2], genomes[:2], (0,), "2026-50-W02")
+    for job in jobs:
+        assert job.get("scene") == defenders[0]["scene"], "job 必须带 scene"
+        assert "buff_id" in job, "job 必须带 buff_id"
+    # 同守阵同场景：已有 7 条、配额 7 -> 全部跳过
+    dkey = (str(defenders[0]["hash"]), defenders[0]["scene"],
+            None if defenders[0].get("buff_id") is None else int(defenders[0]["buff_id"]))
+    done = set((("sig%d" % i), dkey[0], dkey[1], dkey[2]) for i in range(7))
+    assert collect_mod._done_count_of_defender_job(dkey, done) == 7
+    kept, dropped_jobs, dropped_pairs = collect_mod._filter_jobs_by_resume(jobs, done)
+    assert dropped_jobs >= 1 and dropped_pairs >= 1
+    assert all(len(job["genomes"]) <= 7 for job in kept)
+    # 空集合时原样返回（不做误跳）
+    same, dj, dp = collect_mod._filter_jobs_by_resume(jobs, set())
+    assert len(same) == len(jobs) and dj == 0 and dp == 0
+
+
 def test_end_to_end_smoke_collect(collect_mod):
-    """端到端冒烟：--target-samples 60 --workers 4 + 真实战报导入，产物可读可抽特征。"""
+    """端到端冒烟：--target-samples 60 --workers 2 + 真实战报导入，产物可读可抽特征。
+
+    2026-12-08（D3a-fix）：workers 从 4 降到 2。冒烟只验证「多进程链路能跑通」，
+    2 个进程完全够用；父进程 + 2 worker 的内存峰值约为 4 进程时的一半，
+    串行跑整批 ML 单测时不会再和其它用例的峰值叠加。
+    """
     if not os.path.isdir(CAPTURE_DIR) or not os.path.isfile(ROSTER_JSON):
         pytest.skip("缺少 capture/ 或 output/roster.json")
     out_dir = _scratch_dir("ml_collect_smoke")
     started = time.perf_counter()
     summary = collect_mod.collect(
-        out_dir=out_dir, target_samples=60, workers=4, defender_limit=8, seed=42,
+        out_dir=out_dir, target_samples=60, workers=2, defender_limit=8, seed=42,
         import_real=True, log=lambda *_a, **_k: None, verbose=False)
     elapsed = time.perf_counter() - started
     assert elapsed < 600, "冒烟采集耗时 %.1f s（应 < 600 s）" % elapsed
@@ -278,7 +421,7 @@ def test_end_to_end_smoke_collect(collect_mod):
     assert len(real) == 55 - summary["real_import"]["deduped"]
     assert not real.duplicated(subset=list(D.DEDUPE_KEYS)).any()
     # 全部记录都能转成 MatchupFeatures 与表格特征矩阵，且无 NaN
-    context = recommend_eval.load_context(reuse=False, log=lambda *_a, **_k: None)
+    context = recommend_eval.load_context(reuse=True, log=lambda *_a, **_k: None)
     bank = F.SpeciesFeatureBank(context["src"], context["roster"], plugins=context["plugins"])
     index = D.load_defenders_index(out_dir)
     matchups = []

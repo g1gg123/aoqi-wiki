@@ -695,21 +695,50 @@ def _read_json(path):
         return json.load(stream)
 
 
+#: 进程级 `SpeciesFeatureBank(src, {})` 缓存（2026-12-08，D1a-fix）。
+#:
+#: `_attacker_species` 原先在**每一只 fighter 的循环体内**新建一次 `SpeciesFeatureBank`，
+#: 而建这个簿等于把整份图鉴索引（数千只本体）重建一遍 —— 单条战报 1.6~2.9 s、55 条真实
+#: 战报累计 84 s，是 `--import-real` 端到端耗时的唯一瓶颈（实测：仿真只占 25 s）。
+#: 改成按 `id(src)` 缓存后，整批导入只建一次索引。
+_SPECIES_BASE_BANK_CACHE = {}
+
+
+def _species_base_bank(src):
+    """按 `src` 对象复用一份空背包的 `SpeciesFeatureBank`（拿 `base_of` 归体用）。"""
+    key = id(src)
+    cached = _SPECIES_BASE_BANK_CACHE.get(key)
+    if cached is not None and cached[0] is src:
+        return cached[1]
+    from .features import SpeciesFeatureBank
+
+    bank = SpeciesFeatureBank(src, {})
+    # 只保留最近一份：调用方几乎总是用同一个 context 的 src
+    _SPECIES_BASE_BANK_CACHE.clear()
+    _SPECIES_BASE_BANK_CACHE[key] = (src, bank)
+    return bank
+
+
 def _attacker_species(record, src=None):
     """战报 attacker_summary.fighters -> 攻方本体 race_id 列表（去重保序）。"""
     out = []
     fighters = ((record.get("attacker_summary") or {}).get("fighters")) or []
+    bank = None
+    if src:
+        try:
+            bank = _species_base_bank(src)                 # 索引只建一次，不再逐 fighter 重建
+        except Exception:                                  # noqa: BLE001 - 归体失败按原值
+            bank = None
     for fighter in fighters:
         if not isinstance(fighter, dict):
             continue
         race = _coerce_int(fighter.get("race_id"))
         if race is None:
             continue
-        if src:
+        if bank is not None:
             try:
-                from .features import SpeciesFeatureBank
-                race = SpeciesFeatureBank(src, {}).base_of(race) or race
-            except Exception:                                  # noqa: BLE001 - 归体失败按原值
+                race = bank.base_of(race) or race
+            except Exception:                              # noqa: BLE001 - 单只归体失败按原值
                 pass
         if race not in out:
             out.append(int(race))
