@@ -21,6 +21,10 @@ web/assets/official/*
 .venv-solver/
 data/pvp_experience/
 
+# 深度学习数据集与模型权重（C 盘空间保护：一律落 D 盘、不入库）
+data/ml_datasets/
+models/
+
 
 # pytest tmp_path 落在仓库根目录时产生的临时目录（测试自检用，不入库）
 pytest-of-*/
