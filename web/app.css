@@ -1160,6 +1160,11 @@ tr.arena-active td { background: var(--mid); }
 .rec-badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
 .rec-badge { border: 1px solid var(--line); border-radius: 999px; padding: 1px 9px;
   font-size: 11px; color: var(--accent); background: var(--panel-2); }
+/* 背包快照过期横幅（Phase 2 修复 4）：醒目但仍属「告警」而非「错误」，自动换行不撑坏布局。 */
+.rec-warn { margin: 6px 0; padding: 7px 10px; border: 1px solid var(--mid);
+  border-left: 4px solid var(--warn); border-radius: var(--radius);
+  background: var(--panel-2); color: var(--warn); font-size: 12px; line-height: 1.5;
+  white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
 .rec-portfolio { border: 1px solid var(--line-soft); border-radius: var(--radius);
   padding: 6px 10px; margin: 8px 0; background: var(--panel); }
 .rec-portfolio h4 { margin: 0 0 4px; font-size: 13px; color: var(--accent); }

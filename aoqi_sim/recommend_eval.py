@@ -371,6 +371,10 @@ def aggregate_runs(runs, speed_margin=None):
         "max_turns_per_round": max((int(row.get("max_turns_per_round") or 0) for row in ok), default=0),
         "max_psychic_per_round": max((int(row.get("max_psychic_per_round") or 0) for row in ok), default=0),
     }
+    # 单回合出手余量（Phase 2 修复 2，2026-12-09）：把「离刷分阈值还差几次出手」写成显式字段，
+    # 让报告/经验池直接看得到余量，而不用反推 `RUNAWAY_ACTIONS_PER_TURN - max_actions_per_turn`。
+    # 阈值本身**不改**（RUNAWAY_ACTIONS_PER_TURN = 5，保护 ML 清洗管线）。
+    stats["runaway_headroom"] = int(RUNAWAY_ACTIONS_PER_TURN - stats["max_actions_per_turn"])
     # 2026-12-03（B-3）：四项鲁棒性指标，全部从**已有**场次结果直接算，不额外跑模拟。
     # - worst_alive：非报错场次里的最低我方存活数（防团灭下限；越大越稳）
     # - worst_rounds：非报错场次里的最大回合数（最差拖局风险；越小越干脆）

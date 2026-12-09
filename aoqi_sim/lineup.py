@@ -2437,7 +2437,8 @@ def calibrate_opening_hp(units, real_hp, base_of=None, tolerance=PANEL_CALIBRATI
 
 def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instance_choice=None,
               handler_races=(), left_extras=None, left_spec=None, mode=None, bans=None,
-              mode_rule=None, unowned_policy="drop", calibrate_from_report=None):
+              mode_rule=None, unowned_policy="drop", calibrate_from_report=None,
+              report_units=None):
     """PVP：我方阵型代码 + 背包，敌方对手阵容消息 → (战斗输入, warnings, 敌方 formation)。
 
     `left_spec` 是左阵 Side（`affix`/`scene_plugins_off`/`scene_plugins_add`/`extras`）：
@@ -2452,6 +2453,11 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
     `{格子: max_hp}`）时，逐只比对装配后的开战生命，偏差 > 1% 的按真值精确校准，明细写进
     `sources.panel_calibrated`；只作用于我方（阵营 0），不碰 `unit.panel` 的攻防属性，
     并同时改 `initial` 的展示值与运行时基值（见 `calibrate_opening_hp`）。
+
+    `report_units`（Phase 2 修复 1，2026-12-09）默认 `None` = **零行为变化**：真实 PVP
+    重放/校准链路把战报单位表（`battle["fighters"]`）传进来，装配期按
+    `(阵营, 本体 raceId, 出现序号)` 把天觉/伴生 uid 换成战报 uid，明细写进
+    `sources.report_uid_remap`；推荐器/试用模拟器不传，编号体系保持原样。
     """
     _mode, _rule, _bans = _resolve_mode(mode, bans, mode_rule)
     if _rule is not None:
@@ -2537,7 +2543,7 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
                                 entry_ids=entry_ids, handler_races=handler_races, plugins=plugins,
                                 extras=roster_extras, panel_info=panel_info,
                                 element_casts=extra.get("element_casts") or (),
-                                unowned_policy=unowned_policy)
+                                unowned_policy=unowned_policy, report_units=report_units)
     except (ValueError, FormationCodeError) as e:
         raise LineupError("我方阵型代码或背包无法使用：%s" % e)
     warnings += w

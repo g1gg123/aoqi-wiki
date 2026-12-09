@@ -750,6 +750,14 @@ export async function render(c, query) {
       + ((result.bans || {}).banned_psychics || []).length + " 个；"
       + "口径：" + D.REFERENCE_NOTE)];
     // M4：求解器后端 / 帕累托前沿 / 网格覆盖率与 QD / 经验池已记录条数
+    // Phase 2 修复 4（2026-12-09）：背包快照过期横幅。后端已把 `result.roster_freshness`
+    // 透传到 /api/recommend/jobs；这里只在真正过期时画一条告警，stale=false 或缺字段
+    // **不插入空节点**（`freshnessView` 的 available/stale 两级判定）。
+    const freshness = D.freshnessView(result);
+    if (freshness.available && freshness.stale) {
+      nodes.push(el("div", { class: "rec-warn", "data-role": "roster-freshness" },
+        "⚠ " + freshness.text));
+    }
     const badges = D.solverBadges(result);
     if (badges.length) {
       nodes.push(el("div", { class: "rec-badges" }, badges.map((item) =>

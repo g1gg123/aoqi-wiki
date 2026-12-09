@@ -33,6 +33,7 @@ from aoqi_sim.pvp_calibration import (                                   # noqa:
     GATE_MIN_SAMPLES, SCENES, SCENE_NAMES, SCHEMA_VERSION, build_report, diagnose_mispredictions,
     ensure_valid, evaluate_calibration, load_plugins, make_engine_runner, render_report_json,
     render_report_markdown, validate_sample)
+from aoqi_sim.pvp_calibration import affix_sensitivity, AFFIX_SENSITIVITY_VALUES   # noqa: E402
 
 #: `eval` / `diagnose` 的默认种子串（2026-12-09：3 → 10 颗）。
 #:
@@ -149,6 +150,79 @@ def _print_warnings(warnings):
     """统一打印警告。"""
     for warning in warnings or []:
         _print("  警告：%s" % warning)
+
+
+def _print_affix_sensitivity(block):
+    """打印阵型加成敏感性摘要（--affix-sensitivity）。"""
+    block = block or {}
+    _print("攻方阵型加成敏感性（只含战报代码里真的写了 a=0 的样本）：受影响 %s 场"
+           % block.get("affected_count", 0))
+    baseline = block.get("baseline") or {}
+    if not block.get("affected_count"):
+        _print("  没有可对照的样本（战报反编代码缺 a 或档位不是 0）")
+        return
+    _print("  a=0 基线均值胜率：%s（%s 场）"
+           % (_fmt_pct(baseline.get("mean_win_rate")), baseline.get("evaluated", 0)))
+    for value in block.get("values") or ():
+        key = str(value)
+        item = (block.get("by_value") or {}).get(key) or {}
+        delta = item.get("delta_win_rate")
+        _print("  a=%s：均值胜率 %s，Δ %s，胜负翻转 %s 场%s"
+               % (key, _fmt_pct(item.get("mean_win_rate")), _fmt_signed_pct(delta),
+                  item.get("flip_count", 0),
+                  ("，失败 %d 场" % len(item.get("errors") or {}))
+                  if item.get("errors") else ""))
+        for flip in (item.get("flips") or [])[:5]:
+            _print("    - %s：%s → %s（%s → %s）"
+                   % (flip.get("sample_id"), _winner_text(flip.get("baseline_winner")),
+                      _winner_text(flip.get("value_winner")),
+                      _fmt_pct(flip.get("baseline_prob")), _fmt_pct(flip.get("value_prob"))))
+    _print("  口径：%s" % (block.get("note") or ""))
+
+
+def _fmt_pct(value):
+    """0~1 的比率 → 百分数文本（None → —）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "—"
+    return "%.2f%%" % (float(value) * 100.0)
+
+
+def _fmt_signed_pct(value):
+    """带符号的百分点差（None → —）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "—"
+    return "%+.2fpp" % (float(value) * 100.0)
+
+
+def _winner_text(value):
+    """预测胜方 → 中文（0 我方 / 1 敌方 / None 平局 / 其他按原值）。"""
+    if value == 0:
+        return "我方"
+    if value == 1:
+        return "敌方"
+    if value is None:
+        return "平局"
+    return str(value)
+
+
+def _attach_affix_sensitivity(args, samples, evaluation, src, plugins, presets):
+    """--affix-sensitivity：对「代码里真的写了 a=0」的已评估样本补跑 a=3 / a=6。
+
+    默认关闭 = 一次仿真都不多跑；开了但没有 --run-sim / 资源不可用时只留一条警告。
+    """
+    if not getattr(args, "affix_sensitivity", False):
+        return
+    if not getattr(args, "run_sim", False) or src is None:
+        evaluation.setdefault("warnings", []).append(
+            "--affix-sensitivity 需要 --run-sim 与可用官方资源，本次只做常规评估")
+        return
+    baseline = {row.get("sample_id"): row.get("prob")
+                for row in evaluation.get("rows") or []}
+    block = affix_sensitivity(samples, src=src, plugins=plugins, presets=presets,
+                              seeds=_parse_seeds(getattr(args, "seeds", "0,1,2")),
+                              baseline_probs=baseline)
+    evaluation["affix_sensitivity"] = block
+    _print_affix_sensitivity(block)
 
 
 # ---------------------------------------------------------------- 子命令
@@ -306,6 +380,7 @@ def cmd_eval(args):
         message = "实时引擎资源加载失败，本次只评估已有预测值：%s" % degraded
         if not any(str(w).startswith("实时引擎资源加载失败") for w in evaluation["warnings"]):
             evaluation["warnings"].append(message)
+    _attach_affix_sensitivity(args, samples, evaluation, src, plugins, presets)
     report = build_report(evaluation, None)
     _print("已评估 %d / 总样本 %d 场" % (evaluation["evaluated"], evaluation["total_samples"]))
     _print("判对率：%s（判对 %d、判错 %d、平局 %d）"
@@ -385,6 +460,7 @@ def cmd_diagnose(args):
         seeds=_parse_seeds(getattr(args, "seeds", "0,1,2")),
         engine_runner=engine_runner if getattr(args, "run_sim", False) else None,
         src=src, plugins=plugins, presets=presets)
+    _attach_affix_sensitivity(args, samples, evaluation, src, plugins, presets)
     report = build_report(evaluation, diagnosis)
     _print("总样本 %d 场，错判 %d 场（其中平局 %d 场）"
            % (diagnosis["total_samples"], diagnosis["mispredicted"], diagnosis["tie_cases"]))
@@ -460,6 +536,11 @@ def build_parser():
     # 11 个档位，分桶与 ECE 才真正有区分度。仍可用 --seeds 覆盖（诊断时想快就传 0,1,2）。
     evaluator.add_argument("--seeds", default=DEFAULT_EVAL_SEEDS,
                            help="跑批种子，逗号分隔（默认 %s）" % DEFAULT_EVAL_SEEDS)
+    # Phase 2 修复 3（2026-12-09）：默认关闭 = 零性能开销；开启后对「代码里真的写了 a=0」
+    # 的样本额外跑 a=3 / a=6，报告里多一块 affix_sensitivity（Δwin_rate 与胜负翻转）。
+    evaluator.add_argument("--affix-sensitivity", action="store_true", default=False,
+                           help="攻方阵型加成敏感性诊断：对代码里真的写了 a=0 的样本额外跑 a=3/6"
+                                "（默认 %s，需 --run-sim）" % (",".join(str(v) for v in AFFIX_SENSITIVITY_VALUES),))
     evaluator.add_argument("--plugins", help="插件目录（默认仓库 plugins/）")
     evaluator.add_argument("--cache", help="官方资源缓存目录（默认仓库 cache/）")
     evaluator.add_argument("--out-json", help="输出 JSON 报告路径")
@@ -472,6 +553,8 @@ def build_parser():
     diagnosis.add_argument("--run-sim", action="store_true",
                            help="用实时引擎重新预测（错判归因才看得到首个分叉）")
     diagnosis.add_argument("--seeds", default="0,1,2", help="跑批种子，逗号分隔（默认 0,1,2）")
+    diagnosis.add_argument("--affix-sensitivity", action="store_true", default=False,
+                           help="攻方阵型加成敏感性诊断（同 eval；默认关闭）")
     diagnosis.add_argument("--cache", help="官方资源缓存目录（默认仓库 cache/）")
     diagnosis.add_argument("--bench-dir", default=os.path.join(ROOT, "data", "pvp_benchmarks"),
                            help="实采基准目录（默认 data/pvp_benchmarks）：样本缺战报时按"

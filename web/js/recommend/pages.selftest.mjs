@@ -232,7 +232,8 @@ globalThis.fetch = async (url, options) => {
         phase: "粗筛", message: "已完成粗筛", done: 1, total: 9, elapsed_s: 1.5 };
     } else {
       body = { job_id: "job1", kind: "recommend", status: "completed", percent: 100,
-        phase: "完成", message: "推荐完成", elapsed_s: 3.2, result: RECOMMEND_RESULT };
+        phase: "完成", message: "推荐完成", elapsed_s: 3.2,
+        result: scenario.result || RECOMMEND_RESULT };
     }
   } else if (target === "/api/recommend/sweep/jobs" && method === "POST") {
     body = { job_id: "sweep1", kind: "sweep", status: "running", percent: 10, phase: "准备" };
@@ -464,6 +465,47 @@ eq("点选传奇守阵后规则区显示持久化禁用精灵",
 eq("点选传奇守阵后规则区显示持久化禁用英雄技",
   legendInputs.find((node) => String(node.attrs.placeholder || "").includes("禁用英雄技")).value,
   "307605");
+
+// M4：求解器切换 / 必带精灵 / 先速余量 / 零模板 / 经验池
+// 背包快照过期横幅（Phase 2 修复 4）：stale=true 才渲染，stale=false / 缺字段不画空节点
+scenario.jobPolls = 0;
+timers.length = 0;
+scenario.result = Object.assign({}, RECOMMEND_RESULT, { roster_freshness: {
+  stale: true, age_days: 3.84, generated_at: "2026-12-05T10:00:00", source: "generated_at",
+  note: "背包快照已过期 3.8 天（2026-12-05），面板可能存在偏差，建议重新抓取最新背包" } });
+const freshBox = new FakeNode("div");
+await home.render(freshBox, new URLSearchParams(""));
+findByClass(freshBox, "rec-opponent-row")[0].fire("click");
+button(freshBox, "开始推荐").fire("click");
+await flushTicks(12);
+await runTimers(4);
+const warnNodes = findByClass(freshBox, "rec-warn");
+eq("过期快照渲染 1 条横幅", warnNodes.length, 1);
+eq("横幅带 data-role", warnNodes[0].getAttribute("data-role"), "roster-freshness");
+has("横幅带醒目图标", text(warnNodes[0]), "⚠");
+has("横幅文案用后端 note", text(warnNodes[0]), "背包快照已过期 3.8 天");
+scenario.jobPolls = 0;
+timers.length = 0;
+scenario.result = Object.assign({}, RECOMMEND_RESULT, { roster_freshness: {
+  stale: false, age_days: 0.4, generated_at: "2026-12-09T08:00:00", source: "generated_at",
+  note: null } });
+const freshBox2 = new FakeNode("div");
+await home.render(freshBox2, new URLSearchParams(""));
+findByClass(freshBox2, "rec-opponent-row")[0].fire("click");
+button(freshBox2, "开始推荐").fire("click");
+await flushTicks(12);
+await runTimers(4);
+eq("未过期快照不渲染横幅", findByClass(freshBox2, "rec-warn").length, 0);
+scenario.jobPolls = 0;
+timers.length = 0;
+scenario.result = RECOMMEND_RESULT;                    // 没有 roster_freshness 字段
+const freshBox3 = new FakeNode("div");
+await home.render(freshBox3, new URLSearchParams(""));
+findByClass(freshBox3, "rec-opponent-row")[0].fire("click");
+button(freshBox3, "开始推荐").fire("click");
+await flushTicks(12);
+await runTimers(4);
+eq("缺 roster_freshness 不渲染横幅", findByClass(freshBox3, "rec-warn").length, 0);
 
 // M4：求解器切换 / 必带精灵 / 先速余量 / 零模板 / 经验池
 scenario.jobPolls = 0;

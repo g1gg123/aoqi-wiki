@@ -64,10 +64,13 @@ SIM_STATS_FIELDS = ("wins", "total", "win_rate", "wilson_lower", "wilson_upper",
                      "rank_score", "first_side_rate", "avg_rounds", "worst_alive",
                      "speed_margin", "runaway_rate", "unsupported_avg", "errors",
                      "max_round_rate", "progress_score", "avg_enemy_kill_rate",
-                     "avg_enemy_hp_dealt_rate", "wipe_rate", "holdout")
+                     "avg_enemy_hp_dealt_rate", "wipe_rate", "max_actions_per_turn",
+                     "max_turns_per_round", "max_psychic_per_round", "runaway_headroom",
+                     "holdout")
 
 #: 整数口径的统计字段（其余走浮点）
-_INT_STATS = ("wins", "total", "errors", "worst_alive")
+_INT_STATS = ("wins", "total", "errors", "worst_alive", "max_actions_per_turn",
+              "max_turns_per_round", "max_psychic_per_round", "runaway_headroom")
 
 #: 文件名安全字符（job_id 来自任务管理器，仍然要防目录穿越）
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]+")

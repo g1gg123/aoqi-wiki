@@ -1017,15 +1017,18 @@ def load_roster(path):
     return None
 
 
-def make_engine_runner(src, plugins, presets=None, scene_names=None):
-    """官方资源 + 插件库 → engine_runner(sample, seeds)（惰性 import 引擎与 lineup）。"""
+def make_engine_runner(src, plugins, presets=None, scene_names=None, affix=None):
+    """官方资源 + 插件库 → engine_runner(sample, seeds)（惰性 import 引擎与 lineup）。
+
+    `affix`（Phase 2 修复 3）：显式指定攻方阵型加成，仅 `--affix-sensitivity` 的敏感性
+    重跑使用；默认 None 时与旧行为逐位相同（仍按战报代码/默认 0 装配）。
+    """
 
     def runner(sample, seeds):
         return engine_predict(sample, src=src, plugins=plugins, presets=presets, seeds=seeds,
-                              scene_names=scene_names)
+                              scene_names=scene_names, affix_override=affix)
 
     return runner
-
 
 def _age_days(newer, older):
     """两个 ISO 时间 → 相差天数（newer − older）；任一解析失败返回 None。
@@ -1047,15 +1050,19 @@ def _age_days(newer, older):
         return None
 
 
-def opening_hp_from_report(sample, src=None, notes=None):
+def opening_hp_from_report(sample, src=None, notes=None, battle=None):
     """样本 → 我方战报真实开战 `max_hp`（R2-SIM-1）；取不到返回 None。
 
     来源优先级与 `_resolve_real_battle` 一致（内嵌 `real_battle` > `real_battle_path` >
     按 `record_key` 只读回查 `<bench>/battles/<key>/battle-inspection.json`），**严格只读**。
     只收我方（team 0）主精灵、排除 `ias`/`ibs` 伴生，键是 `(本体 raceId, 格子)`。
+
+    `battle` 传入已解析好的战报时不再重复读盘（调用方通常还要拿 `battle["fighters"]`
+    做战报 uid 对号，两次读同一份文件纯属浪费）。
     """
     notes = notes if notes is not None else []
-    battle = _resolve_real_battle(sample, notes)
+    if battle is None:
+        battle = _resolve_real_battle(sample, notes)
     if battle is None:
         return None
     from .lineup import report_opening_hp
@@ -1178,7 +1185,8 @@ def _input_check_of(roster, sample, inp, runs, warnings):
             "attacker_psychic": psychic,
             "attacker_psychic_inferred": bool(psychic_inferred)}
 
-def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_names=None):
+def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_names=None,
+                   affix_override=None):
     """按样本阵容跑批 → {"predicted_win_prob", "wins", "total", "seeds", "sim_battle", "warnings", "input_check"}。
 
     需要 attacker_formation_code、可读的 attacker_roster_path、defender 里的
@@ -1207,6 +1215,9 @@ def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_na
     # run_batch 只能跑「从 start 开始的连续 count 个种子」。非连续的种子（如 [0, 5, 10]）
     # 必须逐种子跑，否则实际执行的是 0/1/2 —— 把一个假的种子集合报成真实跑批结果。
     contiguous = seed_list == list(range(seed_list[0], seed_list[0] + len(seed_list)))
+    # 样本的真实战报只解析一次：开战生命校准（R2-SIM-1）与战报 uid 对号（Phase 2 修复 1）
+    # 都要用它。没有战报时两者都保持 None → 与旧行为逐位相同。
+    report_battle = _resolve_real_battle(sample, [])
     try:
         from .lineup import pvp_input                 # 惰性 import：单测不触发
         from .batch import run_batch
@@ -1226,11 +1237,25 @@ def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_na
         # R2-SIM-1（2026-12-05）：战报真实开战 max_hp 校准。样本对应目录有
         # battle-inspection.json（或样本自带 real_battle）时自动提取我方真值；取不到就传 None，
         # 与旧行为逐位相同（默认参数零行为变化）。
-        report_hp = opening_hp_from_report(sample, src)
+        report_hp = (opening_hp_from_report(sample, src, battle=report_battle)
+                     if report_battle is not None else None)
+        report_units = (report_battle.get("fighters")
+                        if isinstance(report_battle, dict) else None)
+        # Phase 2 修复 3（2026-12-09）：`--affix-sensitivity` 用显式档位重跑，走 left_spec 的
+        # 「显式 > 代码 > 0」优先级链；默认 None 时 left_spec 保持 None，与旧行为逐位相同。
+        left_spec = None
+        if affix_override is not None:
+            left_spec = {"affix": int(affix_override),
+                         "scene_plugins_off": [], "scene_plugins_add": []}
+        call_kwargs = {"handler_races": handler_races, "unowned_policy": "template",
+                       "calibrate_from_report": report_hp or None,
+                       "report_units": report_units}
+        if left_spec is not None:
+            # 只有 --affix-sensitivity 的显式档位才传 left_spec：默认不传时与旧调用逐位相同，
+            # 既有断言（`"left_spec" not in kwargs`）与攻方代码口径都不受影响。
+            call_kwargs["left_spec"] = left_spec
         inp, warnings, _formation = pvp_input(src, code.strip(), roster, opponent, scene_name,
-                                              presets or {}, plugins, handler_races=handler_races,
-                                              unowned_policy="template",
-                                              calibrate_from_report=report_hp or None)
+                                              presets or {}, plugins, **call_kwargs)
         if contiguous:
             runs = [run_batch(inp, plugins, len(seed_list), seed_list[0])]
         else:
@@ -1373,6 +1398,122 @@ def evaluate_calibration(samples, predictor=None, min_samples=GATE_MIN_SAMPLES, 
 
 
 # ---------------------------------------------------------------- 战报 / 模拟事件口径
+
+#: `--affix-sensitivity` 的对照组档位（攻方阵型加成）。只做诊断，不改默认求解口径。
+AFFIX_SENSITIVITY_VALUES = (3, 6)
+
+
+def _mean(values):
+    """有限数值均值；空列表返回 None（不拿 0 冒充）。"""
+    numbers = [float(value) for value in values or () if _is_number(value)]
+    return (sum(numbers) / float(len(numbers))) if numbers else None
+
+
+def affix_sensitivity(samples, src, plugins, presets=None, seeds=(0, 1, 2), scene_names=None,
+                      values=AFFIX_SENSITIVITY_VALUES, baseline_probs=None):
+    """攻方阵型加成敏感性诊断（Phase 2 修复 3，2026-12-09；**只有 `--affix-sensitivity` 才调用**）。
+
+    背景：求解器在未显式指定 `--affix` 时默认按守阵同款，而战报反编缺失时写 `a=0`；
+    Phase 1 实测 `affix ∈ {0,3,6}` 非单调且会真实翻转胜负。这里只对「代码里**真的写了**
+    `a=0`」的已评估样本（`affix_source == "code"`），用同组 seeds 额外跑 `a=3` / `a=6`，
+    给出受影响场次、`Δwin_rate`（我方预测胜率均值 − a=0 基线均值）与胜负翻转场次列表。
+
+    默认不调用 = **零性能开销**；本函数不写盘、不抛异常（逐场失败写进 `by_value.errors`）。
+    """
+    samples = list(samples or ())
+    seed_list = [int(seed) for seed in (seeds or ()) if _is_int(seed)] or [0]
+    values = [int(value) for value in (values or ()) if _is_int(value)]
+    baseline_probs = baseline_probs if isinstance(baseline_probs, dict) else {}
+    warnings = []
+    rows = []
+    for sample in samples:
+        if not isinstance(sample, dict):
+            continue
+        affix = attacker_affix_of(sample)
+        source = _affix_source_of(sample)
+        if source != "code" or affix != 0:
+            continue                                   # 只诊断「代码里真的写了 a=0」的样本
+        sample_id = sample.get("sample_id") or "样本%d" % (len(rows) + 1)
+        row = {"sample_id": sample_id, "actual_winner": sample.get("actual_winner"),
+               "attacker_affix": affix, "attacker_affix_source": source,
+               "baseline_prob": None, "by_value": {}}
+        base = baseline_probs.get(sample_id)
+        if not _is_number(base):
+            try:
+                reply = engine_predict(sample, src=src, plugins=plugins, presets=presets,
+                                       seeds=seed_list, scene_names=scene_names)
+                base = reply.get("predicted_win_prob")
+            except Exception as e:                     # noqa: BLE001 - 诊断失败不中断整批
+                row["error"] = "%s：%s" % (type(e).__name__, e)
+                base = None
+        row["baseline_prob"] = float(base) if _is_number(base) else None
+        if row["baseline_prob"] is None:
+            warnings.append("%s：拿不到 a=0 基线预测，已跳过敏感性对照" % sample_id)
+            rows.append(row)
+            continue
+        for value in values:
+            try:
+                reply = engine_predict(sample, src=src, plugins=plugins, presets=presets,
+                                       seeds=seed_list, scene_names=scene_names,
+                                       affix_override=value)
+                row["by_value"][str(value)] = float(reply.get("predicted_win_prob"))
+            except Exception as e:                     # noqa: BLE001 - 逐档失败只记这一场
+                row["by_value"][str(value)] = None
+                row.setdefault("errors", {})[str(value)] = "%s：%s" % (type(e).__name__, e)
+        rows.append(row)
+    affected = [row["sample_id"] for row in rows]
+    baseline_values = [row.get("baseline_prob") for row in rows]
+    baseline_mean = _mean(baseline_values)
+    by_value = {}
+    for value in values:
+        key = str(value)
+        probs = [row["by_value"].get(key) for row in rows]
+        value_mean = _mean(probs)
+        pairs = [(row.get("baseline_prob"), row["by_value"].get(key)) for row in rows
+                 if _is_number(row.get("baseline_prob")) and _is_number(row["by_value"].get(key))]
+        flips = []
+        for row in rows:
+            base_prob = row.get("baseline_prob")
+            value_prob = row["by_value"].get(key)
+            if not (_is_number(base_prob) and _is_number(value_prob)):
+                continue
+            try:
+                base_winner = predicted_winner(base_prob)
+                value_winner = predicted_winner(value_prob)
+            except ValueError:
+                continue
+            if base_winner != value_winner:
+                flips.append({"sample_id": row["sample_id"],
+                              "baseline_winner": base_winner, "value_winner": value_winner,
+                              "baseline_prob": float(base_prob), "value_prob": float(value_prob)})
+        errors = {row["sample_id"]: row["errors"][key] for row in rows
+                  if isinstance(row.get("errors"), dict) and key in row["errors"]}
+        by_value[key] = {
+            "evaluated": len(pairs),
+            "mean_win_rate": value_mean,
+            "delta_win_rate": ((value_mean - baseline_mean)
+                               if (value_mean is not None and baseline_mean is not None) else None),
+            "flips": flips,
+            "flip_count": len(flips),
+            "errors": errors,
+        }
+    if not rows:
+        warnings.append("没有「战报代码里真的写了 a=0」的已评估样本，敏感性对照为空")
+    return {
+        "enabled": True,
+        "values": values,
+        "seeds": seed_list,
+        "affix_source": "code",
+        "base_affix": 0,
+        "affected": affected,
+        "affected_count": len(affected),
+        "baseline": {"evaluated": len(rows), "mean_win_rate": baseline_mean},
+        "by_value": by_value,
+        "rows": rows,
+        "warnings": warnings,
+        "note": ("Δwin_rate = 该档位下我方预测胜率均值 − a=0 基线均值（正 = 更看好我方）；"
+                 "与本报告主口径（按战报代码 a=0 装配）不是同一套假设，不能直接互比胜负"),
+    }
 def _uid_text(team_id, fighter_id):
     """队:号 形式的 uid；任一项缺失时 None（不拼半个 uid）。"""
     team = _as_int(team_id)
@@ -2862,6 +3003,49 @@ def render_report_markdown(report):
     else:
         lines.append("没有可用的预测样本，无法分桶。")
     lines.append("")
+    sensitivity = evaluation.get("affix_sensitivity") or {}
+    if sensitivity.get("enabled"):
+        lines.append("## 攻方阵型加成敏感性（a=0 基线 vs a=3 / a=6）")
+        lines.append("")
+        lines.append("> %s" % (sensitivity.get("note") or ""))
+        lines.append("")
+        _baseline = sensitivity.get("baseline") or {}
+        _rows = [["a=0（基线）", _baseline.get("evaluated", 0),
+                  _fmt_rate(_baseline.get("mean_win_rate")), "—", "—"]]
+        for value in sensitivity.get("values") or ():
+            item = (sensitivity.get("by_value") or {}).get(str(value)) or {}
+            delta = item.get("delta_win_rate")
+            _rows.append(["a=%s" % value, item.get("evaluated", 0),
+                          _fmt_rate(item.get("mean_win_rate")),
+                          ("%+.2fpp" % (float(delta) * 100.0)
+                           if isinstance(delta, (int, float)) else "—"),
+                          item.get("flip_count", 0)])
+        lines.append(_table(["档位", "已评估", "我方预测胜率均值", "Δ 胜率", "胜负翻转场次"], _rows))
+        lines.append("")
+        flips = []
+        for value in sensitivity.get("values") or ():
+            item = (sensitivity.get("by_value") or {}).get(str(value)) or {}
+            for flip in item.get("flips") or []:
+                flips.append(["a=%s" % value, flip.get("sample_id"),
+                              WINNER_TEXT.get(flip.get("baseline_winner"), "平局"),
+                              WINNER_TEXT.get(flip.get("value_winner"), "平局"),
+                              _fmt_rate(flip.get("baseline_prob")),
+                              _fmt_rate(flip.get("value_prob"))])
+        if flips:
+            lines.append("胜负翻转场次：")
+            lines.append("")
+            lines.append(_table(["档位", "样本", "a=0 判", "该档判", "a=0 概率", "该档概率"], flips))
+        else:
+            lines.append("没有样本因档位改变而翻转胜负。")
+        errors = []
+        for value in sensitivity.get("values") or ():
+            item = (sensitivity.get("by_value") or {}).get(str(value)) or {}
+            for sample_id, message in (item.get("errors") or {}).items():
+                errors.append(["a=%s" % value, sample_id, message])
+        if errors:
+            lines.append("")
+            lines.append(_table(["档位", "样本", "失败原因"], errors))
+        lines.append("")
     lines.append("## 错判场归因")
     lines.append("")
     cases = diagnosis.get("cases") or []

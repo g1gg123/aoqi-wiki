@@ -589,6 +589,37 @@ export function sweepBody(form) {
 
 // ---------------------------------------------------------------- M4 结果徽章
 
+/**
+ * 背包快照新鲜度 → 前端横幅视图（纯函数，不读 DOM）。
+ *
+ * 后端 `result.roster_freshness` 形如 {age_days, generated_at, stale, source, note}；
+ * 缺字段/非对象时返回 `{available:false, stale:false, text:""}`，页面据此不画空节点。
+ * 文案优先级：后端 `note` > 用 `age_days`/`generated_at` 拼简体中文提示。
+ */
+export function freshnessView(payload) {
+  const block = (payload && typeof payload === "object") ? payload.roster_freshness : null;
+  if (!block || typeof block !== "object" || Array.isArray(block)) {
+    return { available: false, stale: false, ageDays: null, generatedAt: null, text: "" };
+  }
+  const ageValue = block.age_days;
+  const ageDays = (ageValue === null || ageValue === undefined || ageValue === "")
+    ? null : (Number.isFinite(Number(ageValue)) ? Number(ageValue) : null);
+  const generatedAt = (typeof block.generated_at === "string" && block.generated_at.trim())
+    ? block.generated_at.trim() : null;
+  const stale = Boolean(block.stale);
+  const note = (typeof block.note === "string") ? block.note.trim() : "";
+  let text = note;
+  if (!text) {
+    const ageText = ageDays === null ? "" : (ageDays.toFixed(1) + " 天");
+    const atText = generatedAt ? ("，生成于 " + generatedAt) : "";
+    text = stale
+      ? ("背包快照已过期" + (ageText ? " " + ageText : "") + atText
+        + "：面板可能有偏差，建议重新抓取最新背包")
+      : ("背包快照生成于 " + (ageText ? ageText + "前" : (generatedAt || "未知时间")));
+  }
+  return { available: true, stale: stale, ageDays: ageDays, generatedAt: generatedAt, text: text };
+}
+
 /** 报告 → 求解器/帕累托/网格/经验池徽章（没字段就给空数组，页面不画空块）。 */
 export function solverBadges(payload) {
   const source = payload || {};

@@ -273,6 +273,32 @@ eq("Oracle 提升百分点", portfolio.oracle.gainPp, 33.34);
 has("Oracle 文案含单套与互补包", portfolio.oracle.text, "单套最佳 33.3% → 互补包 66.7%");
 
 // ---------------------------------------------------------------- 宫格 / 转义
+// ---------------------------------------------------------------- 背包快照新鲜度（Phase 2 修复 4）
+const freshMissing = D.freshnessView({});
+eq("缺 roster_freshness → 不可用", [freshMissing.available, freshMissing.stale, freshMissing.text],
+  [false, false, ""]);
+eq("空 payload → 不可用", D.freshnessView(null).available, false);
+eq("roster_freshness 不是对象 → 不可用",
+  D.freshnessView({ roster_freshness: "过期" }).available, false);
+const freshStale = D.freshnessView({ roster_freshness: { stale: true, age_days: 3.84,
+  generated_at: "2026-12-05T10:00:00", source: "generated_at",
+  note: "背包快照已过期 3.8 天（2026-12-05），面板可能存在偏差，建议重新抓取最新背包" } });
+eq("过期快照可用且 stale", [freshStale.available, freshStale.stale], [true, true]);
+eq("过期快照年龄与生成时间透传", [freshStale.ageDays, freshStale.generatedAt],
+  [3.84, "2026-12-05T10:00:00"]);
+has("过期快照文案优先用后端 note", freshStale.text, "背包快照已过期 3.8 天");
+const freshNoNote = D.freshnessView({ roster_freshness: { stale: true, age_days: 2.5,
+  generated_at: "2026-12-07T09:00:00", note: null } });
+has("缺 note 时按 age_days 拼文案", freshNoNote.text, "背包快照已过期 2.5 天");
+has("缺 note 文案带生成时间", freshNoNote.text, "2026-12-07T09:00:00");
+const freshOk = D.freshnessView({ roster_freshness: { stale: false, age_days: 0.4,
+  generated_at: "2026-12-09T08:00:00", note: null } });
+eq("未过期快照 stale=false", [freshOk.available, freshOk.stale], [true, false]);
+has("未过期快照文案是中性描述", freshOk.text, "背包快照生成于");
+eq("字符串年龄也能转数值", D.freshnessView({ roster_freshness: { stale: true,
+  age_days: "4.2", note: null } }).ageDays, 4.2);
+
+// ---------------------------------------------------------------- 宫格 / 转义
 const formation = D.formationFromLineup({ mains: [{ slot: 0, race: 11, name: "甲" },
   { slot: 1, race: 12, name: "乙" }], links: [{ kind: "契约", owner_slot: 0, slot: 8, race: 13, name: "丙" }] });
 eq("阵容转阵型主格（含契约自己的格子）", formation.ps.length, 3);

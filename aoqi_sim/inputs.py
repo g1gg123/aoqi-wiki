@@ -3282,7 +3282,207 @@ def _roster_unit(src, pet, slot, warnings, extra=None, cfg_out=None):
 
 
 
-def _restore_cppl_carries(src, placed, pet_of_instance, units, progressions, warnings):
+# ---------------------------------------------------------------- 战报 uid 对号（Phase 2 修复 1）
+#
+# 2026-12-09 取证：32 场真实 PVP 的 `queue_init` 只有 13/116，103 条失配里 82.5% 是
+# 「输入侧天觉/伴生 uid 与战报 uid 字面不同」——战报里天觉召唤是服务器下发的独立 uid
+# （如 `0:2213`），而输入装配用的是背包携带记录 id（`cppl.id`，如 `0:2203`）。两者是
+# **同一只精灵、两套编号体系**；引擎与队列实现（`engine.py`，含 RUNAWAY_ACTIONS_PER_TURN）
+# 完全不用改，只需在输入侧把编号对上。
+#
+# 匹配键严格为 `(阵营, 本体 raceId（沿 groupRaceId 到根）, 出现序号)`：天觉 `summon.slot`
+# 恒为 None，**绝不能用 slot**（Phase 1 结论）。`report_units=None` 时整段不执行——推荐器、
+# 试用模拟器与 95 场固定输入的装配/重放行为逐位不变。
+_REPORT_TEAM_KEYS = ("team", "team_id", "teamId")
+_REPORT_FIGHTER_KEYS = ("fighter_id", "fighterId", "fid", "uid", "id")
+_REPORT_RACE_KEYS = ("race_id", "raceId", "race", "r")
+
+
+def _report_uid_pair(value):
+    """`"0:2213"` / `2213` / `"2213"` → (队伍号或 None, 单位号或 None)。"""
+    text = str(value).strip()
+    if ":" in text:
+        head, _, tail = text.partition(":")
+        return _first_int(head), _first_int(tail)
+    return None, _first_int(text)
+
+
+def _report_unit_row(item):
+    """战报单位一行 → `{"team", "fighter_id", "race_id", "uid"}`；认不出就返回 None（不猜）。"""
+    if isinstance(item, (list, tuple)):
+        if len(item) < 3:
+            return None
+        team, fighter_id, race_id = (_first_int(part) for part in item[:3])
+        if team not in (0, 1) or fighter_id is None or race_id is None or race_id <= 0:
+            return None
+        return {"team": team, "fighter_id": fighter_id, "race_id": race_id,
+                "uid": uid_of(team, fighter_id)}
+    if not isinstance(item, dict):
+        return None
+    team = fighter_id = race_id = None
+    for key in _REPORT_TEAM_KEYS:
+        if key in item and item.get(key) is not None:
+            team = _first_int(item.get(key))
+            break
+    for key in _REPORT_FIGHTER_KEYS:
+        if key not in item or item.get(key) is None:
+            continue
+        if key == "uid":
+            prefix, value = _report_uid_pair(item.get(key))
+            if team is None:
+                team = prefix
+            if value is not None:
+                fighter_id = value
+                break
+            continue
+        fighter_id = _first_int(item.get(key))
+        if fighter_id is not None:
+            break
+    for key in _REPORT_RACE_KEYS:
+        if key in item and item.get(key) is not None:
+            race_id = _first_int(item.get(key))
+            if race_id is not None:
+                break
+    if team not in (0, 1) or fighter_id is None or race_id is None or race_id <= 0:
+        return None
+    return {"team": team, "fighter_id": fighter_id, "race_id": race_id,
+            "uid": uid_of(team, fighter_id)}
+
+
+def _normalize_report_units(report_units):
+    """战报单位来源 → 归一列表（保留**战报出现顺序**）。
+
+    接受：`fighters` 表（dict 行）、`(阵营, 单位号, raceId)` 元组、`{"0:2213": raceId}`
+    形式的战报队列单位表，以及带 `fighters`/`units` 键的容器对象。认不出的行直接跳过。
+    """
+    items = report_units
+    if isinstance(items, dict):
+        inner = items.get("fighters")
+        if inner is None:
+            inner = items.get("units")
+        if inner is None:
+            # 战报队列单位表：{uid: raceId}（或 {uid: {"race_id": ...}}）
+            rows = []
+            for key, value in items.items():
+                team, fighter_id = _report_uid_pair(key)
+                if team not in (0, 1) or fighter_id is None:
+                    continue
+                race_id = None
+                if isinstance(value, dict):
+                    for name in _REPORT_RACE_KEYS:
+                        if value.get(name) is not None:
+                            race_id = _first_int(value.get(name))
+                            break
+                else:
+                    race_id = _first_int(value)
+                if race_id is None or race_id <= 0:
+                    continue
+                rows.append({"team": team, "fighter_id": fighter_id,
+                             "race_id": race_id, "uid": uid_of(team, fighter_id)})
+            return rows
+        items = inner
+    rows = []
+    for item in items or ():
+        row = _report_unit_row(item)
+        if row is not None:
+            rows.append(row)
+    return rows
+
+
+def _iter_carried_units(units):
+    """遍历单位与它们的嵌套召唤模板（只读）。"""
+    for unit in units or ():
+        if not isinstance(unit, dict):
+            continue
+        yield unit
+        summon = unit.get("summon")
+        if isinstance(summon, dict):
+            for nested in _iter_carried_units([summon]):
+                yield nested
+
+
+class _ReportCarryMatcher(object):
+    """把输入侧「天觉/伴生」uid 对到战报 uid（`(阵营, 本体 raceId, 出现序号)`）。
+
+    战报里已经能在输入中找到的 uid（主精灵等）**不是对号目标**，构造时排除；每命中一次按
+    出现顺序消费一个，绝不重复分配。`applied` 记逐条明细，供 `sources.report_uid_remap`
+    与报告追溯（`old` → `new`）。
+    """
+
+    def __init__(self, src, report_units, existing_units=()):
+        from .lineup import _base_lookup
+
+        self._base_of = _base_lookup(src)
+        taken = {unit.get("uid") for unit in _iter_carried_units(existing_units)}
+        self.available = {}
+        for row in _normalize_report_units(report_units):
+            if row["uid"] in taken:
+                continue
+            key = (row["team"], self._base_of(row["race_id"]))
+            self.available.setdefault(key, []).append(row)
+        self.cursor = {}
+        self.applied = []
+        self.assigned = set()
+
+    def match(self, team, race):
+        """取该 (阵营, 本体) 下一个还没用过的战报单位；没有就返回 None（调用方回退原 uid）。"""
+        try:
+            team, race = int(team), int(race)
+        except (TypeError, ValueError):
+            return None
+        key = (team, self._base_of(race))
+        bucket = self.available.get(key) or []
+        index = self.cursor.get(key, 0)
+        if index >= len(bucket):
+            return None
+        row = bucket[index]
+        self.cursor[key] = index + 1
+        self.assigned.add(row["uid"])
+        return row
+
+    def record(self, hit, old_uid, race):
+        self.applied.append({"uid": hit["uid"], "from": old_uid, "team": hit["team"],
+                             "fighter_id": hit["fighter_id"], "race_id": race,
+                             "report_race_id": hit["race_id"]})
+
+
+def _apply_report_uid(unit, hit, progressions):
+    """把一只单位（或其嵌套召唤模板）的 uid/fighter_id 换成战报值，并搬移养成编码。"""
+    old = unit.get("uid")
+    new = hit["uid"]
+    if not new or old == new:
+        return None
+    if old in progressions:
+        progressions[new] = progressions.pop(old)
+    unit["uid"] = new
+    unit["fighter_id"] = hit["fighter_id"]
+    return old
+
+
+def _remap_report_carries(matcher, units, progressions):
+    """把还没对号的伴生/天觉召唤 uid 换成战报 uid（`matcher` 为 None 时零行为）。"""
+    if matcher is None:
+        return
+    for unit in units or ():
+        if not isinstance(unit, dict) or unit.get("uid") in matcher.assigned:
+            continue
+        relation = unit.get("relation") or {}
+        if relation.get("kind") == "天觉契约":
+            hit = matcher.match(unit.get("team"), unit.get("race_id"))
+            if hit is not None:
+                old = _apply_report_uid(unit, hit, progressions)
+                matcher.record(hit, old, unit.get("race_id"))
+            continue
+        summon = unit.get("summon")
+        if isinstance(summon, dict) and summon.get("uid") not in matcher.assigned:
+            hit = matcher.match(unit.get("team"), summon.get("race_id"))
+            if hit is not None:
+                old = _apply_report_uid(summon, hit, progressions)
+                matcher.record(hit, old, summon.get("race_id"))
+
+
+def _restore_cppl_carries(src, placed, pet_of_instance, units, progressions, warnings,
+                          report_units=None, matcher=None):
     """从背包记录 raw.cppl 忠实恢复我方「天觉召唤」（B1，Phase 2 实证）。
 
     战报反编的攻阵码只写主精灵、不携带 `sc.p`/天觉模板，而服务器背包记录里 `raw.cppl` 是
@@ -3292,10 +3492,18 @@ def _restore_cppl_carries(src, placed, pet_of_instance, units, progressions, war
 
     Phase 2 实证：`output/roster.json` 的 `2207`(7588 星光入怀·路因加德) 的 `raw.cppl.r = 7574`，
     装配后 `0:2203 (7574)` 的 `base_hp = 4,635,897` 与 `bi_44722972598` 逐位 ±0 一致。
+
+    `report_units`（Phase 2 修复 1，默认 `None` = 零行为变化）：战报单位表/队列单位表。
+    传入时按 `(0, 本体 raceId, 出现序号)` 把恢复出来的天觉召唤 uid 换成战报 uid
+    （背包记录 id `cppl.id` 与服务器 uid 是两套编号）；`matcher` 是同一次装配共享的
+    对号器（`from_formation` 传入，敌方伴生也用它），不传就按本函数的单位表自建一个。
     """
     if not isinstance(placed, dict) or not placed:
         return
     from .lineup import _fill_attack_kind, _opponent_skill_id, _panel_keys
+
+    if matcher is None and report_units is not None:
+        matcher = _ReportCarryMatcher(src, report_units, units)
     for owner in list(placed.values()):
         if not isinstance(owner, dict) or owner.get("team") != 0:
             continue
@@ -3314,6 +3522,11 @@ def _restore_cppl_carries(src, placed, pet_of_instance, units, progressions, war
             continue                                   # 书灵/神使等不动
         fighter_id = _first_int(cppl.get("id")) or (pet.get("instance_id") or 0) + 100000
         uid = uid_of(0, fighter_id)
+        old_uid = uid
+        hit = matcher.match(0, race) if matcher is not None else None
+        if hit is not None:
+            # 战报 uid 对号（Phase 2 修复 1）：背包携带记录 id 与服务器 uid 不是同一套编号
+            fighter_id, uid = hit["fighter_id"], hit["uid"]
         if uid in {u.get("uid") for u in units if isinstance(u, dict)}:
             warnings.append("我方 %s：天觉召唤实例 %s 与阵型单位冲突，已跳过" % (owner["uid"], fighter_id))
             continue
@@ -3340,6 +3553,8 @@ def _restore_cppl_carries(src, placed, pet_of_instance, units, progressions, war
         # attach_carry 对天觉召唤返回 False ＝「不占初始战斗单位」（由引擎开战创建），不是失败。
         attach_carry(src, owner, linked, "天觉召唤")
         progressions[uid] = _progression_codes(cppl)
+        if hit is not None:
+            matcher.record(hit, old_uid, race)
         warnings.append("我方 %s：按背包记录 raw.cppl 恢复天觉召唤 %s（race %d）"
                         % (owner["uid"], uid, race))
 
@@ -3430,7 +3645,8 @@ def _unowned_template_unit(src, race, slot, fighter_id, warnings, where):
     return unit, template.get("codes") or {}
 
 def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, entry_ids=(), handler_races=(),
-                   plugins=None, extras=None, panel_info=None, element_casts=(), unowned_policy="drop"):
+                   plugins=None, extras=None, panel_info=None, element_casts=(), unowned_policy="drop",
+                   report_units=None):
     """阵型代码 + 背包导出 + 敌方阵容 → BattleInput。
 
     站位、关联关系、英雄技来自阵型代码；面板来自背包。同一本体有多只时默认取战斗力最高者，
@@ -3447,6 +3663,10 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
     警告并跳过，推荐器「不能上阵未拥有精灵」依赖它）；`"template"` 时按官方图鉴 + 养成模板 5
     降级装配，保留格号/速度/技能与关联契约/神使，并把结构化记录写进 `sources.unowned_degraded`
     （战报校准/PVP 诊断用；bi_44822651087 因此不再丢 7722、先手不再翻转）。
+
+    `report_units`（Phase 2 修复 1，默认 `None` = 零行为变化）：战报单位表（`battle["fighters"]`）
+    或战报队列单位表（`{uid: raceId}`）。传入时把双方天觉/伴生单位的 uid 按
+    `(阵营, 本体 raceId, 出现序号)` 对到战报 uid，明细写进 `sources.report_uid_remap`。
     """
     policy = _normalize_unowned_policy(unowned_policy)
     decoded = decode(code)
@@ -3597,7 +3817,12 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
                 panel_info[s["link_pet"]["instance_id"]] = detail
         if not attach_carry(src, owner, linked, kind):
             units.remove(linked)
-    _restore_cppl_carries(src, placed, pet_of_instance, units, progressions, warnings)
+    # 战报 uid 对号（Phase 2 修复 1）：对号器在装配前建一次，我方 cppl 天觉与敌方伴生共用，
+    # 避免同一只战报单位被分配两次；`report_units=None` 时为 None，后续全部跳过（零行为变化）。
+    carry_matcher = (_ReportCarryMatcher(src, report_units, units + list(lineup.get("units") or ()))
+                     if report_units is not None else None)
+    _restore_cppl_carries(src, placed, pet_of_instance, units, progressions, warnings,
+                          report_units=report_units, matcher=carry_matcher)
     battle_scene = _scene(scene)
     # 第一遍只改属性并记 cast（defer_plugins），第二遍等敌我单位合并、装配完 base_race_id 后统一挂。
     formation_result = _apply_formation_code(src, code, decoded, units, warnings, scene=battle_scene,
@@ -3608,6 +3833,15 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
     for unit in enemy:
         if "element" not in unit:
             unit["element"] = _dictionary_element(src, unit.get("race_id"))
+    # 敌方伴生/天觉召唤（以及阵型代码里显式写的天觉）也要对号：敌方单位这里是深拷贝，
+    # 必须在对号之后再交给 _assemble，否则进度编码会挂在旧 uid 上。
+    if carry_matcher is not None:
+        _remap_report_carries(carry_matcher, units + enemy, progressions)
+        if carry_matcher.applied:
+            warnings.append("战报 uid 对号：%d 个天觉/伴生单位改用战报 uid（%s）"
+                            % (len(carry_matcher.applied),
+                               "、".join("%s→%s" % (item["from"], item["uid"])
+                                         for item in carry_matcher.applied[:6])))
     arena_adjust_sources = _arena_adjust_plugins(src, units + enemy, battle_scene, warnings)
     assembled = _assemble(src, units + enemy, entry_ids, handler_races, progressions, plugins)
     # 第二遍：我方阵型代码 + 外部（PVP 右阵 tsd）的 cast 一起挂；此时敌我双方第一遍都已完成。
@@ -3637,6 +3871,9 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
                "arena_adjust": arena_adjust_sources,
                "enemy": copy.deepcopy(lineup.get("sources", {})), "unmodeled": unmodeled,
                "handler_aliases": handler_aliases, "power_max": power_max_sources}
+    if carry_matcher is not None and carry_matcher.applied:
+        # 战报 uid 对号明细（Phase 2 修复 1）：报告与诊断可逐条核对「哪只从哪个编号换成哪个」
+        sources["report_uid_remap"] = [dict(item) for item in carry_matcher.applied]
     if hero_sources:
         sources["hero_skill"] = hero_sources
     if unowned_degraded:

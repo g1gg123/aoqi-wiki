@@ -1610,6 +1610,37 @@ def _holdout_block(scorer, objective, rows, seeds, config):
 
 # ---------------------------------------------------------------- 报告
 
+def _runaway_payload(stats):
+    """单回合峰值与刷分余量（Phase 2 修复 2，2026-12-09）。
+
+    只做「从 stats 透传到对外字段」这一件事：缺字段的旧数据一律写 None（不拿 0/5 冒充），
+    有余量字段就直接用、没有就按 `RUNAWAY_ACTIONS_PER_TURN - max_actions_per_turn` 补。
+    阈值本身不改（RL/ML 清洗管线依赖 5 这条线）。
+    """
+    stats = stats if isinstance(stats, dict) else {}
+    out = {}
+    for name in ("max_actions_per_turn", "max_turns_per_round",
+                 "max_psychic_per_round", "runaway_headroom"):
+        value = stats.get(name)
+        out[name] = (int(value) if isinstance(value, (int, float))
+                     and not isinstance(value, bool) else None)
+    if out["runaway_headroom"] is None and out["max_actions_per_turn"] is not None:
+        from .. import recommend_eval as eval_mod
+        out["runaway_headroom"] = int(
+            eval_mod.RUNAWAY_ACTIONS_PER_TURN - out["max_actions_per_turn"])
+    return out
+
+
+#: 攻方阵型加成「双链路」冲突说明（Phase 2 修复 3，2026-12-09）。
+#:
+#: 求解器未显式指定 `--affix` 时默认按**守阵同款**（对称假设），而战报反编在缺 a 时写 0；
+#: 两条链路的 "0" 含义并不相同，报告必须显式标出来，避免把默认假设当成用户选择、
+#: 或拿求解结论与战报反编结论直接互比。
+AFFIX_CONFLICT_NOTE = (
+    "我方阵型加成来自「守阵同款」默认假设（未显式指定 --affix）：与战报反编缺 a 时写 0 的"
+    "口径不同，两套结论（胜率/排序）不可直接互比；要与战报对齐请显式传 --affix。")
+
+
 def _recommendation(item, holdout_stats=None):
     """一条候选 → 对外推荐项（与 `recommend.public_row` 的字段口径兼容）。"""
     score = item.get("score")
@@ -1637,6 +1668,10 @@ def _recommendation(item, holdout_stats=None):
         "avg_rounds": (score.avg_rounds if score is not None else None),
         "worst_alive": (score.worst_alive if score is not None else None),
         "runaway_rate": float((score.runaway_rate if score is not None else 0.0) or 0.0),
+        # Phase 2 修复 2（2026-12-09）：单回合峰值与刷分余量透传到候选顶层。
+        # 阈值 `RUNAWAY_ACTIONS_PER_TURN = 5` 一个字都没改，只是让下游 JSON/报告
+        # 直接看得到「离上限还差几次出手」。旧报告缺这些 stats 时一律写 None（不冒充）。
+        **_runaway_payload(stats),
         "unsupported_avg": float((score.unsupported_avg if score is not None else 0.0) or 0.0),
         "errors": int((score.errors if score is not None else 0) or 0),
         # 2026-12-09 透传修复：这三项本来就由 `aggregate_runs` 算出来了（`ScoreResult` 也有），
@@ -1680,6 +1715,17 @@ def _recommendation(item, holdout_stats=None):
             and not isinstance(item.get("effective_rank_score"), bool):
         payload["effective_rank_score"] = float(item["effective_rank_score"])
     return payload
+
+
+def affix_conflict_block(affix_source):
+    """攻方档位双链路冲突（Phase 2 修复 3）：报告顶层 `affix_conflict` 与中文说明。
+
+    `affix_source == "defender_same_as_attacker"` 表示「调用方没给 --affix，求解器按守阵同款
+    默认」——此时攻方档位与战报反编缺 a 时写 0 的口径不同，不能互比；显式档位（`explicit`）
+    或其它来源时不标记冲突，说明为 None。"""
+    conflict = affix_source == "defender_same_as_attacker"
+    return {"affix_conflict": bool(conflict),
+            "affix_conflict_note": (AFFIX_CONFLICT_NOTE if conflict else None)}
 
 
 def _report(context, primary, specs, config, run, scorer, model, features, counter_tags,
@@ -1802,6 +1848,8 @@ def _report(context, primary, specs, config, run, scorer, model, features, count
     report = {
         "ok": bool(ranked),
         "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        # Phase 2 修复 3：攻方档位双链路冲突显性化（报告顶层，一眼可见）
+        **affix_conflict_block(affix_source),
         "scene": primary.scene_name,
         "mode": mode,
         "mode_label": (mode_rule.label if mode_rule else None),
@@ -2705,6 +2753,8 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
     report = {
         "ok": bool(finalists),
         "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        # Phase 2 修复 3：环境池报告同样标出攻方档位来源冲突
+        **affix_conflict_block(affix_source),
         "target": "pool",
         "scene": specs[0].scene_name if specs else None,
         "mode": mode,
@@ -2828,6 +2878,8 @@ def _pool_row(item, specs, model=None):
         "speed_risk": stats.get("speed_risk"),
         "wipe_hits": stats.get("wipe_hits"),
         "wipe_rate": stats.get("wipe_rate"),
+        # Phase 2 修复 2（2026-12-09）：环境池排行行同样带单回合峰值与刷分余量
+        **_runaway_payload(stats),
         "worst_alive": (score.worst_alive if score is not None else None),
         "draw_rate": float(metrics.get("draw_rate") or 0.0),
         "weighted_progress": metrics.get("weighted_progress"),

@@ -161,6 +161,60 @@ def robustness_of(stats, team_size=6, max_rounds_ref=20.0):
             + 0.20 * min(1.0, rounds_value))
 
 
+#: 多守阵合并时要取「最大值」的单回合峰值字段（`runaway_headroom` 由合并后的最大值反算）。
+_MAX_STATS_FIELDS = ("max_actions_per_turn", "max_turns_per_round", "max_psychic_per_round")
+
+
+def _weighted_average(per_defender, weights, weight_sum, name):
+    """按守阵权重加权平均某个字段；一个证据都没有时返回 None（不拿 0 冒充）。"""
+    if weight_sum <= 0:
+        return None
+    acc = 0.0
+    seen = False
+    for item, weight in zip(per_defender, weights):
+        value = (item.get("stats") or {}).get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            acc += weight * float(value)
+            seen = True
+    return (acc / weight_sum) if seen else None
+
+
+def _max_stat(per_defender, name):
+    """多守阵取最大值（缺字段按 0，与 `aggregate_runs` 的单守阵缺省口径一致）。"""
+    values = [int((item.get("stats") or {}).get(name) or 0) for item in per_defender]
+    return max(values) if values else 0
+
+
+def merged_penalty_stats(per_defender, weights, weight_sum, merged, speed_margin):
+    """多守阵 → `stability_penalty` 的加权输入（Phase 2 修复 2，2026-12-09）。
+
+    旧写法把 `per_defender[0]["stats"]["stability_penalty"]` 直接当合并结果，而
+    `rank_score` / `wilson_lower` 走多守阵加权，于是核心等式
+    `rank_score == wilson_lower - stability_penalty["total"]` 被打破（实测偏差 0.02）。
+    这里把各分项还原到「同一个守阵池」的加权口径：报错率、不支持机制、打满回合、
+    刷分率、团灭风险全部按权重合并；速度临界项由**合并后的 speed_margin**重算，
+    保证 `speed_margin` / `speed_risk` / `speed_borderline` 三者同口径。
+    """
+    total = _weighted_average(per_defender, weights, weight_sum, "total")
+    total_count = int(round(total)) if total is not None else 0
+    wipe_hits = _weighted_average(per_defender, weights, weight_sum, "wipe_hits")
+    return {
+        "total": total_count,
+        "errors": _weighted_average(per_defender, weights, weight_sum, "errors"),
+        "unsupported_avg": float(merged.get("unsupported_avg") or 0.0),
+        "max_round_rate": float(merged.get("max_round_rate") or 0.0),
+        "max_round_hits": _weighted_average(per_defender, weights, weight_sum, "max_round_hits"),
+        "runaway_rate": float(merged.get("runaway_rate") or 0.0),
+        "wipe_hits": wipe_hits,
+        # `wipe_rate` 与 `wipe_hits` 必须同口径（有 hits 时按 hits/total），
+        # 不能直接继承第 1 条守阵的比例。
+        "wipe_rate": (wipe_hits / float(total_count)
+                      if (wipe_hits is not None and total_count > 0) else None),
+        "worst_alive": merged.get("worst_alive"),
+        "speed_margin": speed_margin,
+    }
+
+
 # ---------------------------------------------------------------- 协议
 
 try:                                                    # Python 3.8+
@@ -434,8 +488,11 @@ class SimulatorScorer(object):
 
         seed_key = tuple(int(seed) for seed in budget.seeds)
         per_defender = []
+        weights = []
         weighted = {}
         total_weight = 0.0
+        speed_weight = 0.0
+        speed_weighted = 0.0
         for defender in defenders:
             defender_id = str(defender.defender_id)
             runs = []
@@ -468,18 +525,32 @@ class SimulatorScorer(object):
             }
             weight = max(0.0, float(item.get("weight") or 0.0)) or 1.0
             total_weight += weight
+            weights.append(weight)
             # 反平局（2026-12-08）：`max_round_rate` / `progress_score` / `shaping_bonus`
             # 同样按守阵权重加权；`progress_score` 为 None 的守阵不参与加权（不拿 0 冒充）。
+            # Phase 2 修复 2（2026-12-09）：`speed_margin` **不在这里**按全部守阵合并 ——
+            # 没速度证据（None）的守阵必须从分母里剔除，否则 [None, 82] 会被稀释成 41
+            # （safe 误判成 borderline）。它单独累计，见下面的 merged_speed_margin。
             for name in ("rank_score", "win_rate", "wilson_lower", "wilson_upper",
                          "runaway_rate", "unsupported_avg", "errors",
-                         "first_side_rate", "avg_rounds", "worst_alive", "speed_margin",
+                         "first_side_rate", "avg_rounds", "worst_alive",
                          "max_round_rate", "progress_score", "shaping_bonus"):
                 value = item.get(name)
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
                     weighted[name] = weighted.get(name, 0.0) + weight * float(value)
+            margin = item.get("speed_margin")
+            if isinstance(margin, (int, float)) and not isinstance(margin, bool):
+                speed_weight += weight
+                speed_weighted += weight * float(margin)
             per_defender.append(item)
         weight_sum = total_weight or 1.0
         merged = dict((name, value / weight_sum) for name, value in weighted.items())
+        # 合并后的全队速度差：只按**有证据**的守阵权重和做分母；全无证据时保持 None。
+        merged_speed_margin = (speed_weighted / speed_weight) if speed_weight > 0 else None
+        if merged_speed_margin is None:
+            merged.pop("speed_margin", None)
+        else:
+            merged["speed_margin"] = merged_speed_margin
 
         stats_merged = {}
         if per_defender:
@@ -507,6 +578,35 @@ class SimulatorScorer(object):
                         stats_merged[name] = round(float(merged.get(name) or 0.0), 9)
                     else:
                         stats_merged.pop(name, None)
+                # ---- Phase 2 修复 2（2026-12-09）：多守阵下把「合并口径」补全 ----
+                # 1) 速度：分母只算有证据的守阵；speed_risk 必须由合并后的 margin 推出。
+                stats_merged["speed_margin"] = merged_speed_margin
+                stats_merged["speed_risk"] = eval_mod.speed_risk_of(merged_speed_margin)
+                # 2) 稳定性惩罚按守阵权重合并，并让核心等式严格成立：
+                #    rank_score == wilson_lower - stability_penalty["total"]（误差 < 1e-9）。
+                penalty_stats = merged_penalty_stats(per_defender, weights, weight_sum,
+                                                     merged, merged_speed_margin)
+                penalty = eval_mod.stability_penalty(penalty_stats)
+                stats_merged["stability_penalty"] = penalty
+                # wilson_lower 不做 9 位四舍五入：rank_score 直接由它减 total 得到，
+                # 保留原值才能让 `rank_score == wilson_lower - total` 逐位成立（误差 0）。
+                stats_merged["wilson_lower"] = float(merged.get("wilson_lower", 0.0))
+                stats_merged["wilson_upper"] = round(float(merged.get("wilson_upper", 0.0)), 9)
+                stats_merged["win_rate"] = round(float(merged.get("win_rate", 0.0)), 9)
+                stats_merged["runaway_rate"] = round(float(merged.get("runaway_rate", 0.0)), 9)
+                stats_merged["unsupported_avg"] = round(
+                    float(merged.get("unsupported_avg", 0.0)), 9)
+                merged_rank = float(stats_merged["wilson_lower"]) - float(penalty.get("total") or 0.0)
+                stats_merged["rank_score"] = merged_rank
+                # 团灭风险与刷分字段也换成合并口径（此前直接继承第 1 条守阵）
+                stats_merged["wipe_hits"] = penalty.get("wipe_hits")
+                stats_merged["wipe_rate"] = penalty.get("wipe_rate")
+                merged["rank_score"] = merged_rank
+                # 3) 单回合峰值：多守阵取最大值，余量由最大值反算（下游 JSON/报告可见）。
+                for name in _MAX_STATS_FIELDS:
+                    stats_merged[name] = _max_stat(per_defender, name)
+                stats_merged["runaway_headroom"] = int(
+                    eval_mod.RUNAWAY_ACTIONS_PER_TURN - stats_merged["max_actions_per_turn"])
         result = ScoreResult(
             genome=genome, code=code, signature=signature, stats=stats_merged,
             rank_score=float(merged.get("rank_score", 0.0)),
@@ -519,8 +619,8 @@ class SimulatorScorer(object):
                         else float(merged.get("avg_rounds") or 0.0)),
             worst_alive=(None if "worst_alive" not in weighted
                          else int(round(merged.get("worst_alive") or 0.0))),
-            speed_margin=(None if "speed_margin" not in weighted
-                          else float(merged.get("speed_margin") or 0.0)),
+            speed_margin=(None if merged_speed_margin is None
+                          else float(merged_speed_margin)),
             runaway_rate=float(merged.get("runaway_rate", 0.0)),
             unsupported_avg=float(merged.get("unsupported_avg", 0.0)),
             errors=int(round(merged.get("errors", 0.0))),
