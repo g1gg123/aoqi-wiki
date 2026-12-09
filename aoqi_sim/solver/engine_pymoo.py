@@ -70,20 +70,23 @@ EVOLVE_MIN_BUDGET_RATIO = 0.45
 WARM_SCREEN_SEED1_MAX_CALLS = 600
 
 
-#: **高平局自适应调度**（anti-draw，2026-12-08）的阈值。
+#: **高平局自适应调度**的阈值（2026-12-09 去职业化后只调探索比例）。
 #:
 #: 背景：主流守阵普遍偏肉/高盾，热启动池里的守阵迁移骨架大量打满 20 回合平局
 #: （攻方判负）。此时「热启动一个都赢不了 + 高平局」说明旧模板对当前守阵整体失效，
-#: 继续把预算灌给它们只会拖垮搜索；同时进化本身也容易陷进「盾打盾」的同一个盆地。
+#: 继续把预算灌给它们只会拖垮搜索。
 #:
-#: 两个触发条件（都按**实测**统计，不猜）：
+#: 触发条件（都按**实测**统计，不猜）：
 #:
 #: 1. 热启动粗筛：winning_warm == 0 **且** draw_rate >= WARM_DRAW_ALERT_RATE(0.4)
-#:    -> 压低 effective_warm_ratio 到 <= WARM_RATIO_HIGH_DRAW(0.25)，并抬升
-#:    deshield_to_attack 的算子权重；
+#:    -> 压低 effective_warm_ratio 到 <= WARM_RATIO_HIGH_DRAW(0.25)，
+#:    把预算让给 CP-SAT 冷启动从零探索；
 #: 2. 进化代间：代内 avg_max_round_rate >= GEN_DRAW_ALERT_RATE(0.35) **且** 该代
-#:    没有任何高胜解 -> 把 deshield_to_attack 权重按代际梯次抬到
-#:    DESHIELD_HIGH_DRAW_WEIGHT，让搜索主动去破僵。
+#:    没有任何高胜解 -> 记录一次「僵局」事件，供报告与 A/B 观测。
+#:
+#: **一律不涉及职业判断或职业替换**：去盾转矛（按职业换人）已停用，
+#: 反平局靠纯实战结果梯度（`progress_score` / `progress_shaping_bonus`）
+#: 与纯技能机制对策（`counter_sub` / `shield_break` / `dispel`）。
 WARM_DRAW_ALERT_RATE = 0.40
 WARM_RATIO_HIGH_DRAW = 0.25
 GEN_DRAW_ALERT_RATE = 0.35
@@ -356,16 +359,20 @@ class LineupProblem(Problem):
         out["F"] = np.array(matrix, dtype=float)
 
     def _note_generation(self, results):
-        """代间自适应（anti-draw，2026-12-08）：检测「大面积僵局」并抬升去盾转矛权重。
+        """代间自适应（anti-draw，2026-12-09 去职业化）：检测「大面积僵局」并记账。
 
         触发口径（与规格一致，只读**已有**的 ScoreResult，零额外仿真）：
 
         - 本代有效候选的 `max_round_rate` 均值 >= GEN_DRAW_ALERT_RATE（0.35）；
         - **且**本代没有任何「高胜解」（最高 win_rate < GEN_DRAW_ALERT_MAX_WIN_RATE = 0.35）。
 
-        两条同时成立 = 整代都陷在盾打盾的同一个盆地里，此时把 deshield_to_attack 的抽样
-        权重抬到 DESHIELD_HIGH_DRAW_WEIGHT，让下一代主动往「去盾转矛」的方向跳。
-        抬到位后不重复改动（幂等：报告里的权重就是最终生效值）。
+        两条同时成立 = 整代都陷在盾打盾的同一个盆地里。
+
+        **不再抬升 `deshield_to_attack`**（按职业把纯盾位换成神攻/神速核心）——那是
+        职业歧视，已停用。僵局由纯实战结果梯度（`progress_score` /
+        `progress_shaping_bonus`）与纯技能机制对策（`counter_sub` 的破盾/驱散/降魂）
+        推动；这里只做**实测记账**，供报告与 A/B 观测「僵局到底有没有发生」。
+        幂等：同一代重复调用不重复计数。
         """
         valid = [item for item in (results or ()) if item is not None and item.is_valid()]
         if not valid:
@@ -380,18 +387,16 @@ class LineupProblem(Problem):
         self.last_best_win_rate = round(float(best), 9)
         if rate < GEN_DRAW_ALERT_RATE or best >= GEN_DRAW_ALERT_MAX_WIN_RATE:
             return
-        mutation = self.mutation
-        if mutation is None:
+        # 幂等：**同一代重复调用只记一次**（`batches` 是代际编号）。
+        if self.draw_boosts_history \
+                and int(self.draw_boosts_history[-1].get("batch") or -1) == int(self.batches):
             return
-        current = float(mutation.operator_weights.get("deshield_to_attack", 0.0) or 0.0)
-        target = float(DESHIELD_HIGH_DRAW_WEIGHT)
-        if current >= target:
-            return
-        mutation.operator_weights["deshield_to_attack"] = target
         self.draw_boosts += 1
         self.draw_boosts_history.append(
             {"batch": int(self.batches), "draw_rate": round(float(rate), 6),
-             "best_win_rate": round(float(best), 6), "weight": float(target)})
+             "best_win_rate": round(float(best), 6),
+             # 去职业化：这里只留痕，不再改任何算子权重
+             "role_based_replacement": False})
 
 
 # ---------------------------------------------------------------- 求解结果
@@ -587,7 +592,7 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
     run.search_stats["evolve_max_sim_calls"] = search_limit
     warm_genomes, warm_screen = _screen_warm_start(target, objective, warm_genomes, config,
                                                    recorder, progress,
-                                                   search_limit=search_limit)
+                                                   search_limit=search_limit, model=model)
     # 粗筛已经给出「谁最强」的实测排序，**就该让它占满初始种群**：
     # 旧口径 `warm_ratio=0.5` 意味着另外一半是未评分的 CP-SAT 冷启动，等于把
     # 「已经证明能赢的骨架」换成「完全没打过的新阵」，实测 fast 档因此仍然 0%（2026-12-06）。
@@ -702,6 +707,11 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
     # ---- 候选合并：帕累托 + 历史最优 + 热启动精英 ----
     phase = time.perf_counter()
     finalists = _merge_finalists(recorder, pareto, warm_genomes, config)
+    # **龙尊上限（硬约束）**：进化与帕累托里同样可能有超限解（修复被超时跳过等），
+    # 进精评之前再统一过一次闸，保证最终推荐 100% <= max_dragons。
+    finalists = _gate_finalists(model, finalists,
+                                run.search_stats.setdefault("dragon_gate_final", {}),
+                                progress=progress)
     run.finalists = finalists
     progress("精评：%d 套晋级到 %d 颗种子…" % (len(finalists), len(fine_seeds)))
 
@@ -815,29 +825,84 @@ def _warm_screen_seeds(config):
     return seeds
 
 
+def _gate_dragons(model, genomes, stats=None, progress=None):
+    """**龙尊上限（硬约束）闸门**：超限热启动先修复、修不动就丢弃（2026-12-09）。
+
+    为什么必须放在**进入评估之前**：粗筛/精评/推荐只看打分结果，一套 3 龙尊阵容
+    在模拟里照样能打出分数，一旦进了池子就会原样出现在最终推荐里
+    （实测 2026-12-09 job `e7b2bac8e2eb`：7/14 套推荐含 3 只龙尊）。
+
+    口径：`model._accept(genome, ())` 覆盖全部求解器硬约束（含龙尊上限）；
+    复核时再用 `count_dragons <= model.max_dragons` 二次确认，双保险。
+    `model` 为 None（夹具替身/无约束场景）时原样返回。
+    """
+    items = list(genomes or ())
+    if model is None or not items:
+        return items
+    cap = getattr(model, "max_dragons", None)
+    if cap is None:
+        return items
+    from .constraints import count_dragons
+
+    src = getattr(model, "src", None) or {}
+    by_base = getattr(model, "by_base", None)
+    accept = getattr(model, "_accept", None)
+    repair = getattr(model, "repair", None)
+    kept = []
+    repaired = 0
+    dropped = 0
+    for genome in items:
+        try:
+            healthy = bool(accept(genome, ())) if callable(accept) else True
+        except Exception:                                    # noqa: BLE001 - 判定失败按不合法
+            healthy = False
+        if healthy:
+            kept.append(genome)
+            continue
+        fixed = None
+        if callable(repair):
+            try:
+                fixed = repair(genome)
+            except Exception:                                # noqa: BLE001 - 修复失败按丢弃
+                fixed = None
+        if fixed is None:
+            dropped += 1
+            continue
+        try:
+            ok = count_dragons(src, fixed.bases(), by_base=by_base) <= int(cap)
+            ok = ok and (bool(accept(fixed, ())) if callable(accept) else True)
+        except Exception:                                    # noqa: BLE001
+            ok = False
+        if ok:
+            repaired += 1
+            kept.append(fixed)
+        else:
+            dropped += 1
+    if isinstance(stats, dict):
+        stats["dragon_repaired"] = int(stats.get("dragon_repaired") or 0) + repaired
+        stats["dragon_dropped"] = int(stats.get("dragon_dropped") or 0) + dropped
+        stats["dragon_cap"] = int(cap)
+    if (repaired or dropped) and callable(progress):
+        progress("龙尊上限：热启动修复 %d 套、丢弃 %d 套（上限 %d 只）"
+                 % (repaired, dropped, int(cap)))
+    return kept
+
+
 def _adaptive_operator_weights(weights, high_draw=False, anti_tank=False):
-    """高平局 / 多盾守阵时抬升 deshield_to_attack 的算子权重（anti-draw，2026-12-08）。
+    """**高平局 / 多盾守阵时不再抬升任何按职业替换的算子权重**（2026-12-09 去职业化）。
 
-    只改**抽样权重**；不动任何硬约束，也不重排其它算子的相对比例：
+    历史：2026-12-08 这里在 high_draw / anti_tank 时把 `deshield_to_attack`
+    （按职业把纯盾位换成神攻/神速核心）抬到 0.22~0.32。主人 2026-12-09 明确要求
+    **不搞职业限制/职业歧视**，因此这条自我调整被彻底停用：
 
-    - high_draw=True（热启动 0 胜 + 平均打满回合率 >= 0.4）：直接抬到
-      DESHIELD_HIGH_DRAW_WEIGHT（0.32）；
-    - anti_tank=True（守阵多盾/高续航，由 runner 判定）：至少抬到 0.22，
-      但不超过 0.32——即使守阵本身不肉，遇到高平局也还有上一条兜底；
-    - 两条都不满足时**原样返回**（行为逐位不变）。
+    - 入参原样返回（**行为逐位不变**，只是不再注入任何职业相关算子）；
+    - `high_draw` / `anti_tank` 参数保留只为向后兼容调用方签名；
+    - 高平局真正生效的温和调度是**压低热启动占比、增加冷启动探索**
+      （`effective_warm_ratio`，见 `solve()`）与纯技能机制对策（`counter_sub`）。
 
     返回新 dict（不改入参），调用方把它交给 LineupMutation(operator_weights=...)。
     """
-    out = dict(weights or ())
-    current = float(out.get("deshield_to_attack", 0.0) or 0.0)
-    target = current
-    if anti_tank:
-        target = max(target, min(0.22, DESHIELD_HIGH_DRAW_WEIGHT))
-    if high_draw:
-        target = max(target, DESHIELD_HIGH_DRAW_WEIGHT)
-    if target > current:
-        out["deshield_to_attack"] = float(target)
-    return out
+    return dict(weights or ())
 
 
 def _warm_screen_budget(search_limit, config):
@@ -867,7 +932,7 @@ def _warm_screen_budget(search_limit, config):
 
 
 def _screen_warm_start(target, objective, warm_genomes, config, recorder, progress,
-                       search_limit=None):
+                       search_limit=None, model=None):
     """热启动粗筛：把模板/守阵迁移候选先跑一遍 `coarse_seeds`，按 `rank_score` 排好序。
 
     **返回 `(排好序的热启动基因组, 记账 dict)`**。为什么必须做：初始种群只有 `pop_size`
@@ -878,10 +943,16 @@ def _screen_warm_start(target, objective, warm_genomes, config, recorder, progre
     预算：最多 `warm_screen_ratio × max_sim_calls` 场（标准档 1000 场里给 250 场）；
     超出上限时**按原顺序截断**（候选来源本身带优先级：本人模板 > 高频核心注入 >
     守阵迁移），绝不随机丢。
+
+    **龙尊上限（硬约束，2026-12-09）**：`model` 给了就在**进入评估之前**逐套过闸——
+    违反 `model._accept(genome, ())`（含龙尊数 `> model.max_dragons`）的先
+    `model.repair()`，复核龙尊数仍超限的直接丢弃。绝不让超限候选进入粗筛/精评/推荐。
     """
     stats = {"enabled": False, "candidates": len(warm_genomes or ()), "evaluated": 0,
              "kept": 0, "skipped": 0, "best_win_rate": None, "budget": 0,
-             "winning": 0, "reason": None}
+             "winning": 0, "reason": None,
+             "dragon_repaired": 0, "dragon_dropped": 0}
+    warm_genomes = _gate_dragons(model, warm_genomes, stats, progress=progress)
     if not config.warm_screen or config.zero_template or not warm_genomes:
         stats["reason"] = ("zero_template" if config.zero_template
                            else ("disabled" if not config.warm_screen else "no_warm_genomes"))
@@ -1086,6 +1157,65 @@ def _fine_reserve(config, target):
     if full >= 4 * FINE_BUDGET_RESERVE_MIN:
         reserve = max(reserve, FINE_BUDGET_RESERVE_MIN)
     return max(0, min(full // 2, reserve))
+
+
+def _gate_finalists(model, finalists, stats=None, progress=None):
+    """**龙尊上限（硬约束）终闸**：进精评前把超限候选修回或剔除（2026-12-09）。
+
+    `_gate_dragons` 只认基因组列表，而 `finalists` 是带打分记录的 dict；
+    这里逐条判定并保持原来的顺序与打分记录不丢（修复成功的换基因组，丢弃的移除）。
+    """
+    items = list(finalists or ())
+    if model is None or not items:
+        return items
+    if getattr(model, "max_dragons", None) is None:
+        return items
+    accept = getattr(model, "_accept", None)
+    repair = getattr(model, "repair", None)
+    repaired = 0
+    dropped = 0
+    out = []
+    for item in items:
+        genome = item.get("genome")
+        if genome is None:
+            dropped += 1
+            continue
+        try:
+            healthy = bool(accept(genome, ())) if callable(accept) else True
+        except Exception:                                    # noqa: BLE001 - 判定失败按不合法
+            healthy = False
+        if healthy:
+            out.append(item)
+            continue
+        fixed = None
+        if callable(repair):
+            try:
+                fixed = repair(genome)
+            except Exception:                                # noqa: BLE001
+                fixed = None
+        if fixed is None:
+            dropped += 1
+            continue
+        try:
+            ok = bool(accept(fixed, ())) if callable(accept) else True
+        except Exception:                                    # noqa: BLE001
+            ok = False
+        if ok:
+            # 修复得到的是一套新基因：去掉旧打分（那是另一套阵的分数），
+            # 但保留来源标签，让后续 `_rank` 按「跑满程」的规则重新定序。
+            out.append(dict(item, genome=fixed, signature=fixed.signature(),
+                            score=None, fine=None, repaired=True))
+            repaired += 1
+        else:
+            dropped += 1
+    if isinstance(stats, dict):
+        stats["dragon_repaired"] = int(stats.get("dragon_repaired") or 0) + repaired
+        stats["dragon_dropped"] = int(stats.get("dragon_dropped") or 0) + dropped
+        stats["dragon_cap"] = int(getattr(model, "max_dragons", 0) or 0)
+    if (repaired or dropped) and callable(progress):
+        progress("龙尊上限：精评候选修复 %d 套、丢弃 %d 套（上限 %d 只）"
+                 % (repaired, dropped, int(getattr(model, "max_dragons", 0) or 0)))
+    return out
 
 
 def _merge_finalists(recorder, pareto, warm_genomes, config):

@@ -61,19 +61,24 @@ SKELETON_CROSSOVER_RATE = 0.55
 #: 变异时「从零探索」算子的触发比例（其余走领域算子）
 EXPLORE_MUTATION_RATE = 0.30
 
-#: 「去盾转矛」算子（anti-draw，2026-12-08）的默认权重。
+#: 「去盾转矛」算子**已停用**（2026-12-09 主人口径：不搞职业限制/职业歧视）。
 #:
-#: 为什么需要它：主流守阵普遍偏肉/高盾，从守阵迁移出来的攻阵骨架天然带着 3-4 个纯盾位，
-#: 于是「盾打盾 -> 打满 20 回合平局（攻方判负）」。这条算子**定向**把纯盾位换成背包里的
-#: 高输出 / 破盾 / 驱散核心，而不是靠随机变异去撞。
-#: 权重给 0.10 时与 hero_guard 同量级：默认会在每代里稳定出现，但不至于压过主力算子；
-#: 高平局率场景由引擎把权重抬到 DESHIELD_HIGH_DRAW_WEIGHT（见 engine_pymoo / engine_pyribs）。
-DESHIELD_WEIGHT = 0.10
+#: 历史：2026-12-08 引入时默认权重 0.10，高平局时抬到 0.32，按官方职业把「纯盾位」
+#: （神盾/肉盾且无破盾无驱散）定向换成神攻/神速核心。但这是**按职业筛选与替换**，
+#: 与主人的口径直接冲突：守阵强不强应该由实战结果（`enemy_kill_rate` /
+#: `enemy_hp_dealt_rate` / `progress_score`）和纯技能机制对策（`shield_break` /
+#: `dispel` / `counter_sub`）决定，而不是按职业贴标签。
+#:
+#: 现状：`DESHIELD_WEIGHT = 0.0`、`deshield_to_attack` **不在** `DEFAULT_OPERATOR_WEIGHTS`
+#: 里，默认变异算子池完全不包含任何按职业筛选/替换的算子；`deshield_genome` 与
+#: `DESHIELD_MAX_SWAP` 保留导出只为向后兼容，**默认运行链路绝不调用**。
+DESHIELD_WEIGHT = 0.0
 
-#: 高平局（draw_rate >= 0.4 且没有胜出解）时把「去盾转矛」抬到的权重
-DESHIELD_HIGH_DRAW_WEIGHT = 0.32
+#: 历史常量（已停用）：高平局时曾把「去盾转矛」抬到的权重。保留只为外部 import 兼容，
+#: 默认链路没有任何地方读它来改算子权重（引擎改为温和调整探索比例）。
+DESHIELD_HIGH_DRAW_WEIGHT = 0.0
 
-#: 一次「去盾转矛」最多替换几个纯盾位（>=2 才可能在一步内破开 3-4 盾的龟缩阵）
+#: 历史常量（已停用）：一次「去盾转矛」最多替换几个纯盾位。
 DESHIELD_MAX_SWAP = 2
 
 #: 「从零探索」一次最多换掉几只主力（大跨度，但别把好骨架全丢掉）
@@ -452,12 +457,13 @@ class LineupMutation(Mutation):
 
     #: 领域算子 ↔ `recommend_search` 的计划级算子（`crossover` 走 Crossover 组件，不在这里）
     #:
-    #: `deshield_to_attack`（anti-draw，2026-12-08）是本仓库自定义的算子：
-    #: 它不依赖 `SearchContext`（直接读约束模型的职业分类），因此即使算子上下文缺失
-    #: 也照样能跑——高平局场景里这条韧性最重要。
+    #: **2026-12-09 去职业化**：`deshield_to_attack`（按职业把纯盾位换成神攻/神速核心）
+    #: 已从算子池移除——它按职业筛选、按职业替换，与主人口径直接冲突。
+    #: 反平局改由纯实战结果梯度（`progress_score` / `progress_shaping_bonus`）
+    #: 与纯技能机制对策（`counter_sub` / `skill_switch`）承担。
+    #: 保留 `_deshield` 方法仅供外部显式调用（默认链路不抽它，见 `DEFAULT_OPERATOR_WEIGHTS`）。
     DOMAIN_OPERATORS = ("position_swap", "counter_sub", "skill_switch",
-                        "affix_switch", "speed_boost", "hero_guard",
-                        "deshield_to_attack")
+                        "affix_switch", "speed_boost", "hero_guard")
 
     def __init__(self, model, search_context=None, explore_rate=EXPLORE_MUTATION_RATE,
                  operator_weights=None, seed=42, log=None, prob=0.9, **kwargs):
@@ -521,8 +527,9 @@ class LineupMutation(Mutation):
     def _domain(self, genome, operator, rng):
         """调 `SearchContext` 的对应算子，取第一条方案转回基因组（失败返回 None）。
 
-        `deshield_to_attack` 是**唯一不需要 SearchContext** 的领域算子：它直接读
-        `ConstraintModel` 的职业分类做定向替换，因此算子上下文缺失时仍然可用。
+        `deshield_to_attack` **已停用**（2026-12-09 去职业化）：它按官方职业筛选纯盾位
+        并定向换成神攻/神速核心，属于「按职业替换」。这里保留入口只为外部显式调用，
+        `DEFAULT_OPERATOR_WEIGHTS` 里没有它，`_pick_operator` 抽不到它。
         """
         context = self.search_context
         if operator == "deshield_to_attack":
@@ -826,11 +833,11 @@ def _accepts_genome(model, genome):
         return False
 
 
-#: 领域算子的默认权重（与 `recommend_search.OPERATORS` 的档位配额同量级）
+#: 领域算子的默认权重（与 `recommend_search.OPERATORS` 的档位配额同量级）。
 #:
-#: `deshield_to_attack`（anti-draw，2026-12-08）：默认 0.10，与 `hero_guard` 同量级——
-#: 每代稳定出现但不至于压过主力算子；高平局场景由引擎抬到 `DESHIELD_HIGH_DRAW_WEIGHT`
-#: （0.32），这一步由 `engine_pymoo` / `engine_pyribs` 的 draw_rate 自适应调度完成。
+#: **2026-12-09 去职业化**：`deshield_to_attack` 已从默认池剔除——默认变异里
+#: **0 个**按职业筛选/替换的算子。反平局靠纯实战结果梯度（`progress_score`）与
+#: 纯技能机制对策（`counter_sub` 的对策标签轮转）推进，不按职业贴标签换人。
 DEFAULT_OPERATOR_WEIGHTS = {
     "position_swap": 0.24,
     "counter_sub": 0.26,
@@ -838,7 +845,6 @@ DEFAULT_OPERATOR_WEIGHTS = {
     "affix_switch": 0.10,
     "speed_boost": 0.12,
     "hero_guard": 0.10,
-    "deshield_to_attack": DESHIELD_WEIGHT,
 }
 
 
@@ -856,7 +862,9 @@ def _role_of(model, base):
 
 
 def _deshield_candidates(model, banned=()):
-    """背包里可以拿来「转矛」的高价值核心，按优先级排好。
+    """**已停用**：背包里可以拿来「转矛」的高价值核心（按职业筛选）。
+
+    2026-12-09 去职业化：`deshield_genome` 不在默认运行链路里，本函数同属停用路径。
 
     优先级（同分再看战力）：
 
@@ -889,7 +897,19 @@ def _deshield_candidates(model, banned=()):
 
 def deshield_genome(model, genome, rng, banned=(), max_swap=DESHIELD_MAX_SWAP,
                     affix_lock=None):
-    """「去盾转矛」：把阵容里的**纯盾位**定向换成背包里的高输出/破盾核心。
+    """**已停用**：「去盾转矛」把阵容里的**纯盾位**按职业定向换成高输出/破盾核心。
+
+    2026-12-09 主人口径：**不搞职业限制/职业歧视**。本函数属于「按职业筛选 + 按职业
+    替换」，因此：
+
+    - 从 `LineupMutation.DOMAIN_OPERATORS` 与 `DEFAULT_OPERATOR_WEIGHTS` 移除；
+    - `engine_pymoo._adaptive_operator_weights` / `engine_pyribs._deshield_variants`
+      不再调用它；
+    - `runner.warm_start_genomes` 的 `deshield_ratio` 默认 0.0（等于不生成变体）。
+
+    保留导出与函数体只为**向后兼容外部 import 与单测**；默认运行链路绝不调用。
+    反平局改由纯实战结果梯度（`progress_score` / `progress_shaping_bonus`）与
+    纯技能机制对策（`counter_sub` / `shield_break` / `dispel`）承担。
 
     这是 anti-draw 的主力算子（规格：守阵 -> 攻阵的定向改写）。口径：
 
@@ -1062,6 +1082,6 @@ __all__ = ["LineupSampling", "LineupCrossover", "LineupMutation", "LineupRepair"
            "LineupDuplicateElimination", "genome_array", "genomes_of",
            "DEFAULT_OPERATOR_WEIGHTS", "DEFAULT_WARM_RATIO",
            "SKELETON_CROSSOVER_RATE", "EXPLORE_MUTATION_RATE", "HAS_PYMOO",
-           # anti-draw（2026-12-08）：守阵 -> 攻阵的定向改写
+           # 已停用（2026-12-09 去职业化）：保留导出只为外部 import 兼容，默认链路不调用
            "deshield_genome", "DESHIELD_WEIGHT", "DESHIELD_HIGH_DRAW_WEIGHT",
            "DESHIELD_MAX_SWAP", "is_legal_genome"]

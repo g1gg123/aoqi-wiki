@@ -79,24 +79,25 @@ FINE_MIN_DISTANCE = 0.20
 FINE_POOL_FACTOR = 2.5
 FINE_POOL_MAX = 40
 
-#: 初始池里「去盾转矛」变体的占比上限（anti-draw，2026-12-08）。
+#: 「去盾转矛」变体占比**已停用**（2026-12-09 去职业化）。
 #:
-#: 痛点：热启动池 60-120 套里大部分是**守阵迁移**（源 B），而主流守阵普遍偏肉/高盾，
-#: 直接把这些龟缩阵灌进初始池，等于让搜索从「盾打盾」的盆地里起跑。
-#: 这里给每条热启动骨架再生成一个「去盾转矛」变体（把纯盾位换成破盾/高输出核心），
-#: 并按下面的比例混进初始池——既保留原骨架（它可能本来就对），又给搜索一条**明显不同**
-#: 的起跑线。上限按 batch_size 的比例给，避免把冷启动名额挤掉。
-DESHIELD_VARIANT_RATIO = 0.5
+#: 历史：2026-12-08 给每条热启动骨架再生成一个「纯盾位 -> 破盾/高输出核心」变体，
+#: 按 0.5 的比例混进初始池。这属于**按职业筛选与替换**，与主人「不搞职业限制/职业歧视」
+#: 的口径直接冲突，因此彻底停用：
+#:
+#: - 常量保留为 0.0（外部 import 兼容），`_initial_genomes` **不再生成任何变体**；
+#: - 反平局改用纯实战结果梯度（`progress_score` / `progress_shaping_bonus`）与
+#:   纯技能机制对策（`counter_sub` 的破盾/驱散/降魂）。
+DESHIELD_VARIANT_RATIO = 0.0
 
-#: 代间高平局检测阈值（anti-draw，2026-12-08）：与 `engine_pymoo` 的
-#: GEN_DRAW_ALERT_* 同一口径，两个后端的行为必须一致。
+#: 代间高平局检测阈值（anti-draw）：与 `engine_pymoo` 的 GEN_DRAW_ALERT_*
+#: 同一口径，两个后端的行为必须一致。**只用于记账**，不再改任何按职业替换的算子权重。
 GEN_DRAW_ALERT_RATE = 0.35
 GEN_DRAW_ALERT_MAX_WIN_RATE = 0.35
 
-#: 高平局时把去盾转矛抬到的权重（与 operators.DESHIELD_HIGH_DRAW_WEIGHT 同值）。
-#: 这里显式写一份而不是 import：engine_pyribs 的常量区在 import 段之前定义，
-#: 而这条权重只是「目标值」，重复一份比把 import 提前更安全（有单测锁两者一致）。
-DESHIELD_HIGH_DRAW_WEIGHT = 0.32
+#: 历史常量（已停用）：高平局时曾把「去盾转矛」抬到的权重。
+#: 保留导出只为外部 import 兼容，默认链路不再读它改算子权重。
+DESHIELD_HIGH_DRAW_WEIGHT = 0.0
 
 #: 速度分位采样数（确定性随机，用于估计「背包可选阵容总速度」的分布）
 SPEED_SAMPLES = 1024
@@ -1232,6 +1233,11 @@ def solve(objective, model, config, defenders, anchor, warm_genomes=(),
     for position, item in enumerate(finalists, 1):
         item["rank"] = position
     run.timings["fine"] = time.perf_counter() - phase
+    # **龙尊上限（硬约束，2026-12-09）**：进化与归档里同样可能有超限解
+    # （修复被超时跳过、外部热启动绕过采样等），进定序/组合/推荐之前统一过闸。
+    finalists = _gate_finalists(model, finalists,
+                                run.search_stats.setdefault("dragon_gate_final", {}),
+                                progress=progress)
 
     # ---- 4. 定序 + 互补阵容包 ----
     phase = time.perf_counter()
@@ -1406,12 +1412,18 @@ def _initial_genomes(config, model, warm_genomes, operators, rng, log=None):
     `warm_ratio` 因此只用于**冷启动数量**（1 - warm_ratio 的份额），不再切热启动名单。
 
     zero_template=True 时热启动恒为 0（零模板验收用）。返回 (基因组列表, 记账)。
+
+    **龙尊上限（硬约束，2026-12-09）**：热启动在**进入初始池/评估之前**逐套过闸——
+    违反 `model._accept`（含龙尊数 > `model.max_dragons`）的先 `model.repair()`，
+    复核仍超限的直接丢弃，记账 `dragon_repaired` / `dragon_dropped`。
     """
     warm = [genome.canonical() for genome in (warm_genomes or ())]
     want = max(int(config.batch_size), int(config.anchor_size))
     stats = {"warm": 0, "cold": 0, "requested": want,
              "warm_available": len(warm), "warm_ratio": float(config.warm_ratio),
-             "deshielded": 0, "deshield_available": 0}
+             "deshielded": 0, "deshield_available": 0,
+             "dragon_repaired": 0, "dragon_dropped": 0}
+    warm = _gate_dragons(model, warm, stats, log=log)
     # 热启动：全量注入（`zero_template` 时跳过）
     warm_n = 0 if (config.zero_template or not warm) else len(warm)
     out = []
@@ -1426,21 +1438,12 @@ def _initial_genomes(config, model, warm_genomes, operators, rng, log=None):
         seen.add(signature)
         out.append(genome)
     stats["warm"] = len(out)
-    # ---- 去盾转矛变体（anti-draw，2026-12-08）----
-    # 对每条热启动骨架再生成一个「纯盾位 -> 破盾/高输出核心」的变体，按比例混进初始池。
-    # 这样即使整批热启动都来自高盾守阵，初始池里也必然有一批**明显不同**的起跑线，
-    # 而不是把预算全花在「盾打盾」的同一个盆地里。
-    if warm and not config.zero_template:
-        seeded = _deshield_variants(model, out, operators, rng,
-                                    limit=max(1, int(round(want * DESHIELD_VARIANT_RATIO))),
-                                    stats=stats)
-        for genome in seeded:
-            signature = genome.signature()
-            if signature in seen:
-                continue
-            seen.add(signature)
-            out.append(genome)
-        stats["deshielded"] = len(seeded)
+    # ---- 去盾转矛变体**已停用**（2026-12-09 去职业化）----
+    # 旧口径按 `DESHIELD_VARIANT_RATIO` 生成「纯盾位 -> 破盾/高输出核心」变体，
+    # 那是**按职业筛选与替换**。现在恒为 0 套；反平局改由纯实战结果梯度
+    # （`progress_score` / `progress_shaping_bonus`）与纯技能机制对策承担。
+    stats["deshielded"] = 0
+    stats["deshield_available"] = 0
     # 冷启动：按 `1 - warm_ratio` 的份额补（热启动已满额时也要给冷启动留口子，
     # 否则搜索完全没有从零探索的种子）
     cold_share = max(int(round(want * (1.0 - float(config.warm_ratio)))),
@@ -1476,8 +1479,131 @@ def _best_weighted(history):
     return best
 
 
+def _gate_dragons(model, genomes, stats=None, log=None):
+    """**龙尊上限（硬约束）闸门**：超限热启动先修复、修不动就丢弃（2026-12-09）。
+
+    与 `engine_pymoo._gate_dragons` 同一口径（两个后端行为必须一致）：粗筛/精评/推荐
+    只看打分结果，3 龙尊阵容在模拟里照样打得出来，一旦进池就会出现在最终推荐里
+    （实测 2026-12-09 job `e7b2bac8e2eb`：7/14 套推荐含 3 只龙尊）。
+
+    口径：`model._accept(genome, ())` 覆盖全部求解器硬约束（含龙尊上限）；
+    复核时再用 `count_dragons <= model.max_dragons` 二次确认，双保险。
+    `model` 为 None / 不限制龙尊时原样返回。
+    """
+    items = list(genomes or ())
+    if model is None or not items:
+        return items
+    cap = getattr(model, "max_dragons", None)
+    if cap is None:
+        return items
+    from .constraints import count_dragons
+    src = getattr(model, "src", None) or {}
+    by_base = getattr(model, "by_base", None)
+    accept = getattr(model, "_accept", None)
+    repair = getattr(model, "repair", None)
+    kept = []
+    repaired = 0
+    dropped = 0
+    for genome in items:
+        try:
+            healthy = bool(accept(genome, ())) if callable(accept) else True
+        except Exception:                                    # noqa: BLE001 - 判定失败按不合法
+            healthy = False
+        if healthy:
+            kept.append(genome)
+            continue
+        fixed = None
+        if callable(repair):
+            try:
+                fixed = repair(genome)
+            except Exception:                                # noqa: BLE001 - 修复失败按丢弃
+                fixed = None
+        if fixed is None:
+            dropped += 1
+            continue
+        try:
+            ok = count_dragons(src, fixed.bases(), by_base=by_base) <= int(cap)
+            ok = ok and (bool(accept(fixed, ())) if callable(accept) else True)
+        except Exception:                                    # noqa: BLE001
+            ok = False
+        if ok:
+            repaired += 1
+            kept.append(fixed)
+        else:
+            dropped += 1
+    if isinstance(stats, dict):
+        stats["dragon_repaired"] = int(stats.get("dragon_repaired") or 0) + repaired
+        stats["dragon_dropped"] = int(stats.get("dragon_dropped") or 0) + dropped
+        stats["dragon_cap"] = int(cap)
+    if (repaired or dropped) and callable(log):
+        log("龙尊上限：热启动修复 %d 套、丢弃 %d 套（上限 %d 只）"
+            % (repaired, dropped, int(cap)))
+    return kept
+
+
+def _gate_finalists(model, finalists, stats=None, progress=None):
+    """**龙尊上限（硬约束）终闸**：进定序/组合前把超限候选修回或剔除（2026-12-09）。
+
+    与 `engine_pymoo._gate_finalists` 同一口径：`finalists` 是带打分记录的 dict，
+    逐条判定并保持原顺序；修复成功的换基因组（旧分数作废），丢弃的直接移除。
+    """
+    items = list(finalists or ())
+    if model is None or not items:
+        return items
+    if getattr(model, "max_dragons", None) is None:
+        return items
+    accept = getattr(model, "_accept", None)
+    repair = getattr(model, "repair", None)
+    repaired = 0
+    dropped = 0
+    out = []
+    for item in items:
+        genome = item.get("genome")
+        if genome is None:
+            dropped += 1
+            continue
+        try:
+            healthy = bool(accept(genome, ())) if callable(accept) else True
+        except Exception:                                    # noqa: BLE001 - 判定失败按不合法
+            healthy = False
+        if healthy:
+            out.append(item)
+            continue
+        fixed = None
+        if callable(repair):
+            try:
+                fixed = repair(genome)
+            except Exception:                                # noqa: BLE001
+                fixed = None
+        if fixed is None:
+            dropped += 1
+            continue
+        try:
+            ok = bool(accept(fixed, ())) if callable(accept) else True
+        except Exception:                                    # noqa: BLE001
+            ok = False
+        if ok:
+            out.append(dict(item, genome=fixed, signature=fixed.signature(),
+                            score=None, repaired=True))
+            repaired += 1
+        else:
+            dropped += 1
+    if isinstance(stats, dict):
+        stats["dragon_repaired"] = int(stats.get("dragon_repaired") or 0) + repaired
+        stats["dragon_dropped"] = int(stats.get("dragon_dropped") or 0) + dropped
+        stats["dragon_cap"] = int(getattr(model, "max_dragons", 0) or 0)
+    if (repaired or dropped) and callable(progress):
+        progress("龙尊上限：精评候选修复 %d 套、丢弃 %d 套（上限 %d 只）"
+                 % (repaired, dropped, int(getattr(model, "max_dragons", 0) or 0)))
+    return out
+
+
 def _deshield_variants(model, genomes, operators, rng, limit=0, stats=None):
-    """给热启动骨架生成「去盾转矛」变体（anti-draw，2026-12-08）。
+    """**已停用**：给热启动骨架生成「去盾转矛」变体（按职业把纯盾位换成高输出核心）。
+
+    2026-12-09 主人口径：**不搞职业限制/职业歧视**。本函数属于按职业筛选 + 按职业替换，
+    因此 `_initial_genomes` 不再调用它（`DESHIELD_VARIANT_RATIO` 恒 0.0）。
+    保留导出与函数体只为向后兼容外部 import 与单测。
 
     口径（与 Noto：仅对**含纯盾位**的骨架生成，最多 limit 条）：
 
@@ -1521,21 +1647,24 @@ def _deshield_variants(model, genomes, operators, rng, limit=0, stats=None):
 
 
 def _note_generation_draw(pairs, operators):
-    """代间高平局检测 + 去盾转矛权重自适应（anti-draw，2026-12-08）。
+    """代间高平局检测（anti-draw）：**只记账，不改任何按职业替换的算子权重**。
 
     触发口径与 engine_pymoo.LineupProblem._note_generation **完全一致**：
 
     - 本代有效候选的 max_round_rate 均值 >= GEN_DRAW_ALERT_RATE（0.35）；
     - **且**本代最高 win_rate < GEN_DRAW_ALERT_MAX_WIN_RATE（0.35）。
 
-    两条同时成立时把 mutation.operator_weights["deshield_to_attack"] 抬到
-    DESHIELD_HIGH_DRAW_WEIGHT（幂等，抬到位后不再重复计数）。
+    两条同时成立 = 整代都陷在盾打盾的同一个盆地里。2026-12-09 去职业化后
+    **不再抬升 `deshield_to_attack`**（按职业换人）；僵局由纯实战结果梯度
+    （`progress_score` / `progress_shaping_bonus`）与纯技能机制对策推进。
+    幂等：同一代重复调用不重复计数。
 
     返回本代的记账 dict（写进 search_stats.generations[i].draw）。
     """
     results = [pair[1] for pair in (pairs or ()) if len(pair) > 1]
     valid = [item for item in results if item is not None and item.is_valid()]
-    entry = {"draw_rate": None, "best_win_rate": None, "boosted": False}
+    entry = {"draw_rate": None, "best_win_rate": None, "boosted": False,
+             "role_based_replacement": False}
     if not valid:
         return entry
     draws = [float(item.max_round_rate or 0.0) for item in valid
@@ -1548,16 +1677,21 @@ def _note_generation_draw(pairs, operators):
     entry["best_win_rate"] = round(float(best), 6)
     if rate < GEN_DRAW_ALERT_RATE or best >= GEN_DRAW_ALERT_MAX_WIN_RATE:
         return entry
-    mutation = getattr(operators, "mutation", None)
-    if mutation is None:
+    # 幂等：**同一代重复调用只记一次**。pyribs 的 `_Operators.counter` 就是代数；
+    # 桩对象没有它时退回「整场只记一次」（与旧口径的幂等行为一致）。
+    stats = getattr(operators, "stats", None)
+    if not isinstance(stats, dict):
+        stats = None
+    marker = getattr(operators, "counter", None)
+    if marker is None:
+        marker = "once"
+    if stats is not None and stats.get("_draw_alert_marker") == marker:
         return entry
-    current = float(mutation.operator_weights.get("deshield_to_attack", 0.0) or 0.0)
-    if current >= float(DESHIELD_HIGH_DRAW_WEIGHT):
-        return entry
-    mutation.operator_weights["deshield_to_attack"] = float(DESHIELD_HIGH_DRAW_WEIGHT)
-    operators.stats["deshield_boosts"] = int(operators.stats.get("deshield_boosts") or 0) + 1
+    # 只记账「僵局发生了」，绝不改算子权重（职业歧视已停用）
+    if stats is not None:
+        stats["deshield_boosts"] = int(stats.get("deshield_boosts") or 0) + 1
+        stats["_draw_alert_marker"] = marker
     entry["boosted"] = True
-    entry["weight"] = float(DESHIELD_HIGH_DRAW_WEIGHT)
     return entry
 
 

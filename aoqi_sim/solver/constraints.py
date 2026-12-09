@@ -45,6 +45,140 @@ WHITEBOARD_RACE = 166645
 #: 场景名 ↔ 模式（与 `lineup.SCENE_LINEUPS` 同口径）
 SCENE_MODES = {"排位赛": "ranked", "经典竞技场": "arena_classic", "传奇竞技场": "arena_legend"}
 
+# ---------------------------------------------------------------- 龙尊上限（硬约束）
+#
+# 官方[龙尊权能]口径（`aoqi_sim/engine.py` 的 `_dragon_units` 分配）：一套阵容里
+# **最多 2 只**拥有 `[龙尊觉醒]` 的龙尊拿权能。2026-12-09 实测（job `e7b2bac8e2eb`）
+# 求解器产出 7/14 套 3 龙尊阵容 —— 因为约束核、热启动、进化评估与周五嫁接管线
+# 全都缺少这条上限。这里把它落成**硬约束**，所有路径（CP-SAT / 贪心降级 / 修复 /
+# 热启动 / 嫁接）共用同一套判定。
+
+#: 一套阵容最多允许上阵几只拥有 `[龙尊觉醒]` 的龙尊。
+DEFAULT_MAX_DRAGONS = 2
+
+#: `[龙尊觉醒]` 的官方词条标记（与 `assemble._DRAGON` 同源）。
+DRAGON_LEGEND_MARK = "[龙尊觉醒]"
+
+
+def _record_of(src, race):
+    """按 raceId 取图鉴记录（兼容 `str` / `int` 两种键；取不到返回空 dict）。"""
+    dictionary = (src or {}).get("dictionary") or {}
+    if race is None or isinstance(race, bool):
+        return {}
+    try:
+        key = int(race)
+    except (TypeError, ValueError):
+        return {}
+    for candidate in (str(key), key):
+        record = dictionary.get(candidate)
+        if isinstance(record, dict):
+            return record
+    return {}
+
+
+def _skill_text_of(src, skill_id):
+    """按技能号取技能描述文本（兼容 `str`/`int` 键、dict 的 `desc`/`description`、纯字符串）。"""
+    if skill_id in (None, "", 0, "0") or isinstance(skill_id, bool):
+        return ""
+    skills = (src or {}).get("skills") or {}
+    keys = []
+    try:
+        keys.append(int(skill_id))
+    except (TypeError, ValueError):
+        pass
+    if isinstance(skill_id, str):
+        keys.append(skill_id)
+        try:
+            keys.append(str(int(skill_id)))
+        except (TypeError, ValueError):
+            pass
+    elif isinstance(skill_id, int):
+        keys.append(str(skill_id))
+    item = None
+    for key in keys:
+        try:
+            item = skills.get(key)
+        except TypeError:
+            item = None
+        if item is not None:
+            break
+    if item is None:
+        return ""
+    if isinstance(item, dict):
+        for field in ("desc", "description"):
+            text = item.get(field)
+            if isinstance(text, str):
+                return text
+        return ""
+    return item if isinstance(item, str) else ""
+
+
+def is_dragon_race(src, race, base=None):
+    """该本体是否拥有 `[龙尊觉醒]`（**唯一权威判定口径**，与 `assemble.py`/`inputs.py` 同源）。
+
+    判据唯一：图鉴 `legendSkillNo` 指向的神运技描述里含 `[龙尊觉醒]`。
+
+    **绝不按名字含「龙尊」判定**：
+
+    - 名字**不含**「龙尊」但确实觉醒的：7580 断界终湮·路因加德、6984 殛灭战神·雷、
+      7545/7546 圣意解神·赤/亦、7403 虚构神权·奈非利塔、7264 初启神源·斐希司、
+      7078 终愿希望·夏因、6764 终骸噬神·薄伽丘、6576/6581/6586/6591 无尽天命·我自不休；
+    - 名字**含**「龙尊」却没有 `[龙尊觉醒]` 的 SSS（7213 / 7502 / 7514 / 7134 / 6711）
+      不是龙尊觉醒单位，**不得误算**。
+    """
+    for value in (race, base):
+        record = _record_of(src, value)
+        if not record:
+            continue
+        skill_id = record.get("legendSkillNo")
+        if skill_id in (None, "", 0, "0"):
+            continue
+        if DRAGON_LEGEND_MARK in _skill_text_of(src, skill_id):
+            return True
+    return False
+
+
+def count_dragons(src, bases, by_base=None):
+    """一组本体里拥有 `[龙尊觉醒]` 的数量（去重；`by_base` 命中时直接读预计算标记）。
+
+    `by_base` 未命中（外部热启动里的本体、夹具替身）时回退调 `is_dragon_race`，
+    **绝不漏判**。
+    """
+    index = by_base if isinstance(by_base, dict) else {}
+    seen = set()
+    total = 0
+    for value in bases or ():
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            key = int(value)
+        except (TypeError, ValueError):
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        item = index.get(key)
+        flag = getattr(item, "is_dragon", None) if item is not None else None
+        if isinstance(flag, bool):
+            if flag:
+                total += 1
+            continue
+        if is_dragon_race(src, key):
+            total += 1
+    return total
+
+
+def _resolve_max_dragons(constraints):
+    """`SolverConstraints.max_dragons` -> `None`（不限制）或非负整数。"""
+    value = getattr(constraints, "max_dragons", DEFAULT_MAX_DRAGONS)
+    if value is None:
+        return None
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return int(DEFAULT_MAX_DRAGONS)
+    return max(0, value)
+
 #: 守阵机制标签 → 我方对策标签（`enemy_features` → `build_counter_pool`）
 COUNTER_MAP = {
     "heal": ("anti_heal", "soul_drain"),
@@ -141,6 +275,8 @@ class Candidate:
     has_shield_break: bool = False
     #: 有没有**驱散**手段（`dispel` 对策标签）：打掉敌方增益，也是高价值输出位。
     has_dispel: bool = False
+    #: 是否拥有 `[龙尊觉醒]`（龙尊上限硬约束的判定来源，见 `is_dragon_race`）。
+    is_dragon: bool = False
 
     @property
     def is_attacker(self) -> bool:
@@ -225,6 +361,12 @@ class SolverConstraints:
     prefer_full_team: bool = True
     max_time_in_seconds: float = 0.05
     affix: int = 0
+    #: **每套阵容最多几只龙尊**（`[龙尊觉醒]` 硬上限）。
+    #:
+    #: 官方[龙尊权能]只分给「极限战斗力最高的 2 位」，第 3 只拿不到任何权能，
+    #: 因此 3 龙尊阵容在实战里等于白占一个位置。默认 2（硬约束）；
+    #: `None` 表示不限制，整数 >= 0 表示硬上限。
+    max_dragons: Optional[int] = DEFAULT_MAX_DRAGONS
     #: 契约/召唤上限；缺省按模式规则（6+1 / 5+1 的第二个数字）
     link_limit: Optional[int] = None
     #: 是否允许同格携带（神使/天觉召唤/书灵）；缺省允许
@@ -386,6 +528,8 @@ class ConstraintModel(object):
         self.mapping = RosterMap(self.roster, self.src)
         self.main_limit, self.link_limit = self.constraints.limits()
         self.team_min, self.team_max = self.constraints.team_size()
+        # 龙尊上限（默认 2）：`None` = 不限制；整数 = 硬上限。
+        self.max_dragons: Optional[int] = _resolve_max_dragons(self.constraints)
         self.pool: List[Candidate] = []
         self.by_base: Dict[int, Candidate] = {}
         self.banned_bases: Set[int] = set()
@@ -549,6 +693,7 @@ class ConstraintModel(object):
                 role_class=role,
                 has_shield_break=(COUNTER_TAGS.index("shield_break") in tags),
                 has_dispel=(COUNTER_TAGS.index("dispel") in tags),
+                is_dragon=is_dragon_race(self.src, race, base),
             ))
         self.pool = pool
         self.by_base = dict((item.base_race_id, item) for item in pool)
@@ -647,7 +792,14 @@ class ConstraintModel(object):
                 return False
         whiteboards = [base for base in (set(locked) | set(must))
                        if self.by_base[base].is_whiteboard]
-        return len(whiteboards) <= 1
+        if len(whiteboards) > 1:
+            return False
+        # 龙尊上限（硬约束）：必带 + 锁定里的龙尊数超过上限 -> 直接不可解
+        if self.max_dragons is not None:
+            dragons = count_dragons(self.src, set(locked) | set(must), by_base=self.by_base)
+            if dragons > int(self.max_dragons):
+                return False
+        return True
 
     def _new_model(self) -> Tuple[Any, Any, Any, Any]:
         """建 CP-SAT 模型，返回 (model, y, hero_vars, psychic_vars)。
@@ -674,6 +826,11 @@ class ConstraintModel(object):
         whiteboards = [y[item.index] for item in self.pool if item.is_whiteboard]
         if whiteboards:
             model.Add(sum(whiteboards) <= 1)
+        if self.max_dragons is not None:
+            # 龙尊上限（硬约束）：拥有 `[龙尊觉醒]` 的本体最多上阵 `max_dragons` 只。
+            dragons = [y[item.index] for item in self.pool if item.is_dragon]
+            if dragons:
+                model.Add(sum(dragons) <= int(self.max_dragons))
         forced = [int(base) for base in self._must]
         forced.extend(int(base) for _slot, base in self._locked)
         for base in forced:
@@ -730,7 +887,10 @@ class ConstraintModel(object):
                tuple(self.constraints.required_counter_tags),
                tuple(int(base) for base in self._must),
                tuple((int(slot), int(base)) for slot, base in self._locked),
-               tuple(self.contract_pairs), tuple(self.carry_pairs))
+               tuple(self.contract_pairs), tuple(self.carry_pairs),
+               # 龙尊上限必须进缓存键：否则换一个 `max_dragons` 会拿到旧模型原型，
+               # 硬约束形同不存在（实测这种坑最容易出现在 A/B 与单测里）。
+               self.max_dragons)
         if self._proto_key != key or self._proto is None:
             self._proto = self._new_model()
             self._proto_key = key
@@ -774,6 +934,8 @@ class ConstraintModel(object):
         self.constraints = constraints
         self.main_limit, self.link_limit = self.constraints.limits()
         self.team_min, self.team_max = self.constraints.team_size()
+        # 龙尊上限：默认 2（硬约束）；`None` 表示不限制，整数按 `max(0, int(...))` 读。
+        self.max_dragons: Optional[int] = _resolve_max_dragons(constraints)
         self._build_pool()
         self._build_pairs()
         self._clamp_team_size()
@@ -1028,6 +1190,8 @@ class ConstraintModel(object):
             chosen: List[int] = []
             picked: Set[int] = set()
             whiteboard = False
+            dragon_count = 0
+            dragon_cap = self.max_dragons
             seeds = [int(base) for base in self._must]
             seeds.extend(int(base) for _slot, base in self._locked)
             for base in seeds:
@@ -1037,6 +1201,7 @@ class ConstraintModel(object):
                 chosen.append(item.index)
                 picked.add(item.index)
                 whiteboard = whiteboard or item.is_whiteboard
+                dragon_count += 1 if item.is_dragon else 0
             for item in sorted(self.pool, key=self._greedy_key(rng, attempt)):
                 if len(chosen) >= self.team_max:
                     break
@@ -1044,9 +1209,13 @@ class ConstraintModel(object):
                     continue
                 if item.is_whiteboard and whiteboard:
                     continue
+                # 龙尊上限（硬约束）：降级路径同样必须守住
+                if item.is_dragon and dragon_cap is not None and dragon_count >= dragon_cap:
+                    continue
                 chosen.append(item.index)
                 picked.add(item.index)
                 whiteboard = whiteboard or item.is_whiteboard
+                dragon_count += 1 if item.is_dragon else 0
             if len(chosen) < self.team_min:
                 continue
             packed = tuple(sorted(int(self.pool[index].base_race_id) for index in chosen))
@@ -1098,6 +1267,12 @@ class ConstraintModel(object):
         if genome.link_count() > int(self.link_limit):
             return False
         present = set(genome.bases())
+        # 龙尊上限（硬约束，**统一门禁**）：`_fallback_samples` 与 `_is_legal_genome`
+        # 都走这里，因此 3 龙尊基因绝不可能被当成「已经合法」直接放过。
+        # 口径是 `genome.bases()`（主精灵 + 契约/召唤 + 同格携带的全部上阵本体）。
+        if self.max_dragons is not None:
+            if self.dragon_count(genome) > int(self.max_dragons):
+                return False
         for base in self._must:
             if int(base) not in present:
                 return False
@@ -1143,6 +1318,13 @@ class ConstraintModel(object):
             item = self.by_base.get(int(value))
             total += item.speed if item is not None else 0.0
         return total
+
+    def dragon_count(self, genome: LineupGenome) -> int:
+        """这套基因里拥有 `[龙尊觉醒]` 的龙尊数（`genome.bases()` 口径，去重）。"""
+        if genome is None:
+            return 0
+        return count_dragons(self.src, genome.bases(), by_base=self.by_base)
+
     # ---- 修复 ----
 
     def repair(self, raw_genome: LineupGenome, seed: int = 0,
@@ -1280,6 +1462,18 @@ class ConstraintModel(object):
             keep = whiteboards[0]
             bases = [base for base in bases
                      if not self.by_base[base].is_whiteboard or base == keep]
+        # 龙尊上限（硬约束）：剔除多余龙尊。排序口径「受保护 > 战力高 > 本体号小」，
+        # 即先保 `must_include_species` / `locked_slots` 里的龙尊，再按战力从高到低留。
+        if self.max_dragons is not None:
+            dragons = [base for base in bases if self.by_base[base].is_dragon]
+            if len(dragons) > int(self.max_dragons):
+                protected_set = set(protected)
+                ordered = sorted(dragons, key=lambda base: (base not in protected_set,
+                                                            -self.by_base[base].power,
+                                                            base))
+                kept_dragons = set(ordered[:int(self.max_dragons)])
+                bases = [base for base in bases
+                         if not self.by_base[base].is_dragon or base in kept_dragons]
         if len(bases) > self.team_max:
             keep = set(protected)
             ordered = sorted(bases, key=lambda base: (base not in keep,
@@ -1288,6 +1482,8 @@ class ConstraintModel(object):
             bases = [base for base in bases if base in chosen_set]
         if len(bases) < self.team_min:
             have_whiteboard = any(self.by_base[base].is_whiteboard for base in bases)
+            dragon_count = 0 if self.max_dragons is None else sum(
+                1 for base in bases if self.by_base[base].is_dragon)
             for item in sorted(self.pool, key=lambda it: (-it.power, it.base_race_id)):
                 if len(bases) >= self.team_min:
                     break
@@ -1295,8 +1491,13 @@ class ConstraintModel(object):
                     continue
                 if item.is_whiteboard and have_whiteboard:
                     continue
+                # 龙尊上限（硬约束）：补位时同样不能把龙尊补超
+                if item.is_dragon and self.max_dragons is not None \
+                        and dragon_count >= int(self.max_dragons):
+                    continue
                 bases.append(item.base_race_id)
                 have_whiteboard = have_whiteboard or item.is_whiteboard
+                dragon_count += 1 if item.is_dragon else 0
         if not bases:
             return raw
         genes = [self.by_base[base].index for base in bases]
@@ -1315,6 +1516,11 @@ class ConstraintModel(object):
                 code = None
             legal = (code is not None and not self.validator().errors(code)
                      and genome_roundtrip_ok(code))
+            # 龙尊上限（硬约束）：官方门禁不管龙尊数量，必须在这里再拦一次，
+            # 绝不能因为「官方校验通过」就把超限解当成最终结果放出去。
+            if legal and self.max_dragons is not None \
+                    and self.dragon_count(current) > int(self.max_dragons):
+                legal = False
             if legal:
                 return current
             if current.transforms:

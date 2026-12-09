@@ -394,18 +394,24 @@ def sample_probe_genomes(context, species, count, mode=None, seed=42, log=None):
     用 Plan 1 的 `ConstraintModel.sample_diverse` + `SolverConstraints(must_include_species=...)`，
     与求解器同一套合法性门禁；`sample_diverse` 多给 30% 再截断（它会去重/跳过非法）。
     """
-    from ..solver.constraints import ConstraintModel, SolverConstraints
+    from ..solver.constraints import (DEFAULT_MAX_DRAGONS, ConstraintModel,
+                                      SolverConstraints, count_dragons)
     from ..solver.genome import LineupGenome
 
     log = log or (lambda *_a, **_k: None)
     wanted = [int(item) for item in (species or ()) if _as_int(item) is not None]
     if not wanted:
         raise FridayPipelineError("探针采样需要至少一只新精灵")
-    constraints = SolverConstraints(mode=mode, must_include_species=tuple(wanted))
+    constraints = SolverConstraints(mode=mode, must_include_species=tuple(wanted),
+                                     max_dragons=DEFAULT_MAX_DRAGONS)
     ask = max(int(count), int(math.ceil(float(count) * 1.3)))
     with ConstraintModel(context["src"], context["roster"], constraints) as model:
         genomes = model.sample_diverse(ask, seed=int(seed))
     genomes = [item for item in (genomes or ()) if isinstance(item, LineupGenome)]
+    # 龙尊上限（硬约束）双保险：`sample_diverse` 已守，这里再拦一次（防外部热启动漏判）
+    src = context.get("src") or {}
+    genomes = [item for item in genomes
+               if count_dragons(src, item.bases()) <= int(DEFAULT_MAX_DRAGONS)]
     if len(genomes) > int(count):
         genomes = genomes[:int(count)]
     log("探针候选：%d 套（要求必含 %s，实际采样 %d 套）"
@@ -923,10 +929,19 @@ def build_control_group(context, config, species, count=None, seed=None, log=Non
     唯一差别是「阵容里不许出现新精灵本体」。用 `ConstraintModel` 采样后逐条剔除，
     拿到 `count` 套为止（采不到就如实少给，绝不冻结用空列表充数）。
     """
-    from ..solver.constraints import ConstraintModel, SolverConstraints
+    from ..solver.constraints import (DEFAULT_MAX_DRAGONS, ConstraintModel,
+                                      SolverConstraints, count_dragons)
     from ..solver.genome import LineupGenome
 
     log = log or (lambda *_a, **_k: None)
+    src = context.get("src") or {}
+
+    def dragon_count(genome):
+        try:
+            return count_dragons(src, genome.bases())
+        except Exception:                                      # noqa: BLE001 - 判定失败按超限
+            return int(DEFAULT_MAX_DRAGONS) + 1
+
     wanted = set(int(item) for item in (species or ()))
     allowed = set()
     for race in wanted:
@@ -934,7 +949,7 @@ def build_control_group(context, config, species, count=None, seed=None, log=Non
     count = int(count or config.control_samples)
     if count <= 0:
         return []
-    constraints = SolverConstraints(mode=config.mode)
+    constraints = SolverConstraints(mode=config.mode, max_dragons=DEFAULT_MAX_DRAGONS)
     ask = max(count * 4, count + 32)
     out: List[Any] = []
     seen = set()
@@ -946,6 +961,9 @@ def build_control_group(context, config, species, count=None, seed=None, log=Non
                 genomes = []
             for genome in genomes or ():
                 if not isinstance(genome, LineupGenome):
+                    continue
+                # 龙尊上限（硬约束）双保险：对照组同样不许出现 3 龙尊
+                if dragon_count(genome) > int(DEFAULT_MAX_DRAGONS):
                     continue
                 bases = set(int(base) for base in genome.bases())
                 if bases & allowed:
@@ -1212,10 +1230,21 @@ def run_friday_discover(config, log=None, context=None, predictor=None, dry_run=
 
 def _graft_elite_genomes(context, wanted, limit, mode=None, scene_name="排位赛",
                          seed=42, log=None):
-    """把新精灵嫁接到热启动主流强阵上（先保留天然含新精灵的精英，再把新精灵换入强阵空/替补格并校验合法）。"""
+    """把新精灵嫁接到热启动主流强阵上（先保留天然含新精灵的精英，再把新精灵换入强阵空/替补格并校验合法）。
+
+    **龙尊上限（硬约束，2026-12-09）**：官方[龙尊权能]只分给极限战斗力最高的 2 位，
+    第 3 只龙尊拿不到任何权能（等于白占一格）。因此：
+
+    1. 嫁接**新龙尊**时，若原精英阵已有 `>= DEFAULT_MAX_DRAGONS` 只龙尊，
+       优先替换原阵里的**龙尊位**（而不是换非龙尊位导致变 3 龙尊）；
+    2. 最终校验除了 `validator.errors(code)`，**强制校验**
+       `count_dragons(src, cand.bases()) <= DEFAULT_MAX_DRAGONS`，超限一律丢弃。
+    """
     import random
 
     from ..solver.constraints import CachedValidator
+    from ..solver.constraints import (DEFAULT_MAX_DRAGONS, count_dragons,
+                                      is_dragon_race)
     from ..solver.genome import LineupGenome
     from ..solver import runner as runner_mod
 
@@ -1226,11 +1255,20 @@ def _graft_elite_genomes(context, wanted, limit, mode=None, scene_name="排位�
     roster = context.get("roster") or {}
     if not src or not roster:
         return []
+
+    def dragon_count(genome):
+        """这套基因的龙尊数（`genome.bases()` 口径，皮肤已在基因里归本体）。"""
+        try:
+            return count_dragons(src, genome.bases())
+        except Exception:                                      # noqa: BLE001 - 判定失败按超限
+            return int(DEFAULT_MAX_DRAGONS) + 1
+
     try:
         elites, _stats = runner_mod.warm_start_genomes(
             src, roster, capture_dir=context.get("capture_dir"),
             scene_name=scene_name, mode=mode, max_candidates=max(48, int(limit * 2)),
-            include_capture=True, log=lambda *_a, **_k: None)
+            include_capture=True, log=lambda *_a, **_k: None,
+            max_dragons=DEFAULT_MAX_DRAGONS)
     except Exception:                                          # noqa: BLE001 - 热启动失败不阻断
         return []
     if not elites:
@@ -1241,6 +1279,9 @@ def _graft_elite_genomes(context, wanted, limit, mode=None, scene_name="排位�
     seen = set()
     for genome in elites:
         if not isinstance(genome, LineupGenome):
+            continue
+        # 热启动骨架自身就要合规（理论上前一步已经过滤，这里是双保险）
+        if dragon_count(genome) > int(DEFAULT_MAX_DRAGONS):
             continue
         bases = set(int(base) for base in genome.bases())
         if bases & wanted:
@@ -1253,7 +1294,16 @@ def _graft_elite_genomes(context, wanted, limit, mode=None, scene_name="排位�
             if not occupied:
                 continue
             target_sp = wanted_list[len(raw) % len(wanted_list)]
-            for pos in rng.sample(occupied, min(2, len(occupied))):
+            # **新精灵本身是龙尊**时优先替换原阵的龙尊位（原阵已有 2 只龙尊时，
+            # 换非龙尊位会直接变成 3 龙尊）。原阵没有龙尊位可换时才退回随机位。
+            target_is_dragon = bool(is_dragon_race(src, target_sp))
+            existing_dragons = [idx for idx in occupied
+                                if is_dragon_race(src, genome.slots[idx])]
+            if target_is_dragon and existing_dragons:
+                positions = existing_dragons[:1]
+            else:
+                positions = rng.sample(occupied, min(2, len(occupied)))
+            for pos in positions:
                 slots = list(genome.slots)
                 slots[pos] = int(target_sp)
                 cand = LineupGenome(
@@ -1272,6 +1322,9 @@ def _graft_elite_genomes(context, wanted, limit, mode=None, scene_name="排位�
     try:
         with CachedValidator(src, roster, mode=mode) as validator:
             for cand in raw:
+                # **龙尊上限硬校验**：官方门禁不管龙尊数量，必须在这里单独拦一次
+                if dragon_count(cand) > int(DEFAULT_MAX_DRAGONS):
+                    continue
                 try:
                     code = cand.to_formation_code(roster, src)
                     if not validator.errors(code):
@@ -1281,7 +1334,8 @@ def _graft_elite_genomes(context, wanted, limit, mode=None, scene_name="排位�
                 if len(legal) >= int(limit):
                     break
     except Exception:                                          # noqa: BLE001
-        legal = raw[:int(limit)]
+        legal = [item for item in raw
+                 if dragon_count(item) <= int(DEFAULT_MAX_DRAGONS)][:int(limit)]
     if legal:
         log("精英嫁接池：%d 套（基于主流强阵融入新精灵）" % (len(legal),))
     return legal

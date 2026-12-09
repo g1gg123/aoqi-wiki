@@ -695,20 +695,42 @@ def run_self_play(context, surrogate=None, initial_defenders=(), candidate_gener
 
 def _generate_candidates(candidate_generator, round_index, league, rng, count,
                          context, mode):
-    """生成一轮候选：显式生成器优先，缺省用 CP-SAT `sample_diverse`。"""
+    """生成一轮候选：显式生成器优先，缺省用 CP-SAT `sample_diverse`。
+
+    **龙尊上限（硬约束，2026-12-09）**：两条路径都必须守住 `<= DEFAULT_MAX_DRAGONS`。
+
+    - 缺省路径：`SolverConstraints` 显式带上 `max_dragons`，`sample_diverse` 内部即硬约束；
+    - 显式生成器（调用方自定义）：**不信任**外部产物，逐套复核 `count_dragons` 后过滤。
+    """
+    from ..solver.constraints import DEFAULT_MAX_DRAGONS, count_dragons
+
+    src = context.get("src") or {}
+
+    def _guard(genomes):
+        kept = []
+        for genome in genomes or ():
+            if not isinstance(genome, LineupGenome):
+                continue
+            try:
+                if count_dragons(src, genome.bases()) > int(DEFAULT_MAX_DRAGONS):
+                    continue
+            except Exception:                                  # noqa: BLE001 - 判定失败按超限
+                continue
+            kept.append(genome)
+        return kept
+
     if candidate_generator is not None:
         produced = candidate_generator(round_index, league, rng)
-        return [genome for genome in (produced or ())
-                if isinstance(genome, LineupGenome)]
+        return _guard(produced)
     from ..solver.constraints import ConstraintModel, SolverConstraints
 
-    constraints = SolverConstraints(mode=mode)
+    constraints = SolverConstraints(mode=mode, max_dragons=DEFAULT_MAX_DRAGONS)
     with ConstraintModel(context["src"], context["roster"], constraints) as model:
         try:
             genomes = model.sample_diverse(int(count), seed=int(rng.randrange(100000)))
         except Exception:                                      # noqa: BLE001 - 采样失败就空轮
             genomes = []
-    return [genome for genome in (genomes or ()) if isinstance(genome, LineupGenome)]
+    return _guard(genomes)
 
 
 def _as_league_defender(item):

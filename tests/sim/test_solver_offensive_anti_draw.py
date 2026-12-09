@@ -11,8 +11,12 @@
    `progress_score`，且塑造分严格满足「0 胜高进度 > 0 胜低进度」与「1 胜 > 0 胜满进度」；
 3. CP-SAT **不做职业配比限制**（保护依赖特定职业数量触发通灵的体系）；
    `anti_tank_mode` 只对破盾/驱散机制加软偏置，不按职业加减分；
-4. `deshield_to_attack` 能把多盾阵容定向改成高输出/破盾阵容，严格守 `affix_lock` 与 `bans`；
-5. 高平局率下自适应抬高 `deshield_to_attack` 权重与压低热启动占比。
+4. **彻底取消按职业做的衰减、替换与偏置**（2026-12-09 主人口径：「不要搞职业限制/职业歧视」）：
+   `DEFENDER_TANK_DECAY` 恒 1.0、同出场率的神盾与神攻守阵次级先验权重一致、
+   默认算子池不含 `deshield_to_attack`、默认热启动不生成去盾变体；
+5. 高平局率下**只做温和调度**：压低热启动占比（增加冷启动探索）与纯技能机制对策加权，
+   **不触发任何职业替换**；反平局破阵进度梯度（`progress_score` /
+   `progress_shaping_bonus`）与纯机制对策（`shield_break` / `dispel` / `counter_sub`）继续锁死。
 
 测试策略：真实资源缺失时整份跳过并写明原因，不伪造通过。
 """
@@ -84,14 +88,16 @@ def _tank_heavy_genome(model, rng, tanks=4, attackers=2):
 
 @need_resources
 def test_core_prior_keeps_defenders_as_secondary(src, roster):
-    """**平衡口径**（主人 2026-12-08）：「守阵也能做参考，不要完全摒弃别人的守阵」。
+    """**平衡口径**（主人 2026-12-08 / 2026-12-09 去职业化）：
+    「守阵也能做参考，不要完全摒弃别人的守阵」，但**不按职业分层衰减**。
 
     断言：
 
     1. 只有守阵来源时，`core_prior_weights` 仍然产出权重（**不是空 dict**），
        且 `defender_excluded is False` / `defender_prior_mode == "secondary"`；
     2. 权重是**次级量级**：最大权重明显小于主来源归一后的量级；
-    3. 纯肉盾的权重严格低于同出场率的偏输出功能核心（`DEFENDER_TANK_DECAY` 生效）。
+    3. **不再按职业衰减**：`DEFENDER_TANK_DECAY == 1.0`，且记账里显式
+       `role_weighted is False`、`tank_decay == 1.0`。
     """
     from aoqi_sim.solver import runner
 
@@ -109,21 +115,29 @@ def test_core_prior_keeps_defenders_as_secondary(src, roster):
     prior = meta.get("defender_prior") or {}
     assert prior, "守阵次级先验没记账"
     assert int(prior.get("defends") or 0) > 0
-    assert int(prior.get("function_cores") or 0) > 0, "守阵里一个偏输出核心都没识别到"
-    assert float(prior.get("tank_decay") or 0.0) == pytest.approx(runner.DEFENDER_TANK_DECAY)
+    # **去职业化**（2026-12-09）：不再把本体切成 tank / function_core 来压分
+    assert int(prior.get("function_cores") or 0) == 0, "仍按职业把本体分成功能核心"
+    assert int(prior.get("tank_units") or 0) == 0, "仍按职业把本体分成肉盾"
+    assert prior.get("role_weighted") is False, "守阵先验仍然按职业加权"
+    assert float(prior.get("tank_decay") or 0.0) == pytest.approx(1.0), \
+        "DEFENDER_TANK_DECAY 必须恒为 1.0（不再按职业衰减）"
+    assert float(runner.DEFENDER_TANK_DECAY) == pytest.approx(1.0)
     assert weights, "只有守阵来源时权重为空——守阵被完全摒弃了"
     # 次级量级：只有守阵时归一化后最高是 1.0，但原始贡献必须远小于主来源的 2.0 量级
     assert float(runner.DEFENDER_PRIOR_GAIN) * float(runner.DEFENDER_PRIOR_SCALE) < 2.0, \
         "守阵次级基准权重不应接近主来源（战报 ×2.0）"
-    assert 0.0 < float(runner.DEFENDER_TANK_DECAY) < 1.0
+    assert 0.0 < float(runner.DEFENDER_TANK_DECAY) <= 1.0
 
 
 @need_resources
-def test_core_prior_tank_weight_lower_than_function_core(src, roster):
-    """纯肉盾的次级权重**严格低于**同出场率的偏输出功能核心（衰减但不屏蔽）。"""
+def test_core_prior_does_not_decay_by_role_class(src, roster):
+    """**去职业化**（2026-12-09）：同出场率的神盾与神攻在守阵次级先验里**权重一致**。
+
+    旧断言（`max(tank) < min(core)` + 比值 == `DEFENDER_TANK_DECAY`）已随职业衰减一起删除：
+    主人明确要求「不要搞职业限制/职业歧视」，守阵强不强只看实战结果，不按职业贴标签压分。
+    """
     from aoqi_sim.solver import runner
 
-    # 构造同出场率的合成频次：1 个纯盾 + 1 个输出核心，各出场 10/20 次
     from aoqi_sim import jobs as jobs_mod
 
     dictionary = src.get("dictionary") or {}
@@ -141,7 +155,7 @@ def test_core_prior_tank_weight_lower_than_function_core(src, roster):
         if len(tanks) >= 3 and len(cores) >= 3:
             break
     if not tanks or not cores:
-        pytest.skip("图鉴里找不到足够的纯盾/输出样本，无法验证分层衰减")
+        pytest.skip("图鉴里找不到足够的纯盾/输出样本，无法验证「同权」口径")
     frequency = {}
     for race in tanks[:3]:
         frequency[int(race)] = 10
@@ -151,13 +165,16 @@ def test_core_prior_tank_weight_lower_than_function_core(src, roster):
     tank_values = [out["weights"][race] for race in tanks[:3] if race in out["weights"]]
     core_values = [out["weights"][race] for race in cores[:3] if race in out["weights"]]
     assert tank_values and core_values
-    assert max(tank_values) < min(core_values), \
-        "同出场率的纯盾权重没有低于输出核心：tank=%r core=%r" % (tank_values, core_values)
-    assert min(tank_values) > 0.0, "纯盾被彻底屏蔽了（不符合「不过度衰减」口径）"
-    ratio = max(tank_values) / max(core_values)
-    assert ratio == pytest.approx(runner.DEFENDER_TANK_DECAY, abs=0.02), \
-        "纯盾衰减比例 %.3f 与 DEFENDER_TANK_DECAY=%.2f 不符" % (
-            ratio, runner.DEFENDER_TANK_DECAY)
+    # 同出场率 -> 同权重（**不按职业做任何衰减或放大**）
+    assert max(tank_values) == pytest.approx(max(core_values)), \
+        "同出场率的神盾与神攻权重不一致（仍按职业衰减）：tank=%r core=%r" % (
+            tank_values, core_values)
+    assert len(set(round(value, 9) for value in tank_values + core_values)) == 1, \
+        "同出场率本体的守阵次级权重出现了职业差异：%r + %r" % (tank_values, core_values)
+    assert min(tank_values) > 0.0, "肉盾被彻底屏蔽了（守阵参考不该完全摒弃）"
+    # 记账里不再有职业分层
+    assert out["function_core"] == [], "仍按职业把本体分成功能核心"
+    assert out["tank"] == [], "仍按职业把本体分成肉盾"
 
 
 @need_resources
@@ -645,28 +662,35 @@ def test_deshield_genome_noop_without_pure_tanks(model):
 
 @need_resources
 @need_solver
-def test_deshield_in_mutation_operator_pool(model):
-    """`deshield_to_attack` 已注册进 `LineupMutation` 的算子池，且能真的被抽到。"""
-    assert "deshield_to_attack" in operators_mod.LineupMutation.DOMAIN_OPERATORS
-    assert "deshield_to_attack" in operators_mod.DEFAULT_OPERATOR_WEIGHTS
-    assert operators_mod.DEFAULT_OPERATOR_WEIGHTS["deshield_to_attack"] > 0
-    rng = random.Random(20261208)
-    genome = _tank_heavy_genome(model, rng, tanks=4, attackers=2)
+def test_deshield_removed_from_default_operator_pool(model):
+    """**去职业化**（2026-12-09）：默认算子池**不含**任何按职业替换的算子。
+
+    旧断言锁的是「`deshield_to_attack` 已注册且能被抽到」；主人明确要求
+    「不要搞职业限制/职业歧视」，因此这条断言反向重写：
+
+    - `deshield_to_attack` **不在** `DOMAIN_OPERATORS` / `DEFAULT_OPERATOR_WEIGHTS`；
+    - `DESHIELD_WEIGHT == 0.0`；
+    - 无论抽多少次，`_pick_operator` 都不会返回它；
+    - 纯机制对策算子（`counter_sub` / `skill_switch`）仍在池里。
+    """
+    assert "deshield_to_attack" not in operators_mod.LineupMutation.DOMAIN_OPERATORS, \
+        "按职业替换的算子仍在默认算子池里"
+    assert "deshield_to_attack" not in operators_mod.DEFAULT_OPERATOR_WEIGHTS, \
+        "按职业替换的算子仍有默认权重"
+    assert float(operators_mod.DESHIELD_WEIGHT) == 0.0
+    assert operators_mod.DEFAULT_OPERATOR_WEIGHTS, "默认算子池空了"
+    # 纯技能机制对策算子必须还在（反平局靠它，而不是按职业换人）
+    for name in ("counter_sub", "skill_switch", "position_swap"):
+        assert name in operators_mod.DEFAULT_OPERATOR_WEIGHTS
+        assert operators_mod.DEFAULT_OPERATOR_WEIGHTS[name] > 0
     mutation = operators_mod.LineupMutation(
-        model, operator_weights={"deshield_to_attack": 1.0}, explore_rate=0.0, seed=42)
-    mutated = mutation._domain(genome, "deshield_to_attack", rng)
-    assert mutated is not None, "领域算子路径没有产出候选"
-    assert not list(model.validate(mutated))
-    # 走完整算子池也应该能抽到（权重 1.0 独占时必然命中）
-    mutation_forced = operators_mod.LineupMutation(
-        model, operator_weights={"deshield_to_attack": 1.0}, explore_rate=0.0, seed=42)
-    picked = mutation_forced._pick_operator(random.Random(1))
-    assert picked == "deshield_to_attack"
-    # 上下文缺失时也要能跑（这条韧性正是高平局场景需要的）
-    no_context = operators_mod.LineupMutation(
-        model, search_context=None, operator_weights={"deshield_to_attack": 1.0},
+        model, operator_weights=dict(operators_mod.DEFAULT_OPERATOR_WEIGHTS),
         explore_rate=0.0, seed=42)
-    assert no_context._domain(genome, "deshield_to_attack", random.Random(9)) is not None
+    rng = random.Random(1)
+    picked = set(mutation._pick_operator(rng) for _index in range(200))
+    assert "deshield_to_attack" not in picked, "默认算子池仍抽到了按职业替换的算子"
+    assert picked <= set(operators_mod.DEFAULT_OPERATOR_WEIGHTS), \
+        "抽到了不在默认权重表里的算子：%r" % (sorted(picked),)
 
 
 @need_resources
@@ -780,34 +804,38 @@ def _stub_result(signature, win_rate=0.0, draw_rate=1.0, shaping=0.0):
     return result
 
 
-def test_adaptive_operator_weights_lifts_deshield():
-    """高平局 / 反肉盾时抬升 `deshield_to_attack` 权重；否则**原样返回**。"""
+def test_adaptive_operator_weights_never_does_role_replacement():
+    """**去职业化**（2026-12-09）：高平局 / 反肉盾**不再抬升任何按职业替换的权重**。
+
+    旧断言锁的是「high_draw / anti_tank 时把 `deshield_to_attack` 抬到 0.22~0.32」；
+    主人明确要求「不要搞职业限制/职业歧视」，因此反向重写：
+
+    - 三种触发组合（都不触发 / 只 high_draw / 只 anti_tank / 两者都）一律**原样返回**；
+    - 返回的 dict 里**绝不出现** `deshield_to_attack`；
+    - 入参不被就地修改；
+    - 高平局真正生效的温和调度是压低 `effective_warm_ratio`（在 solve() 里，另有单测）。
+    """
     from aoqi_sim.solver import engine_pymoo as engine_mod
 
     base = dict(operators_mod.DEFAULT_OPERATOR_WEIGHTS)
-    plain = engine_mod._adaptive_operator_weights(dict(base), high_draw=False,
-                                                   anti_tank=False)
-    assert plain == base, "两条都不触发时必须原样返回（零行为变化）"
-    boosted = engine_mod._adaptive_operator_weights(dict(base), high_draw=True,
-                                                     anti_tank=False)
-    assert boosted["deshield_to_attack"] == engine_mod.DESHIELD_HIGH_DRAW_WEIGHT
-    assert boosted["deshield_to_attack"] > base["deshield_to_attack"]
-    # 其它算子的权重一个都不许动
-    for name, weight in base.items():
-        if name == "deshield_to_attack":
-            continue
-        assert boosted[name] == weight, "%s 的权重被顺手改了" % name
-    anti = engine_mod._adaptive_operator_weights(dict(base), high_draw=False,
-                                                  anti_tank=True)
-    assert anti["deshield_to_attack"] > base["deshield_to_attack"]
-    assert anti["deshield_to_attack"] <= engine_mod.DESHIELD_HIGH_DRAW_WEIGHT
-    # 入参不被就地修改
-    assert base["deshield_to_attack"] == operators_mod.DEFAULT_OPERATOR_WEIGHTS[
-        "deshield_to_attack"]
+    for high_draw, anti_tank in ((False, False), (True, False), (False, True),
+                                 (True, True)):
+        out = engine_mod._adaptive_operator_weights(dict(base), high_draw=high_draw,
+                                                    anti_tank=anti_tank)
+        assert out == base, ("high_draw=%r anti_tank=%r 改动了算子权重：%r"
+                             % (high_draw, anti_tank, out))
+        assert "deshield_to_attack" not in out, "仍注入了按职业替换的算子"
+    assert "deshield_to_attack" not in operators_mod.DEFAULT_OPERATOR_WEIGHTS, \
+        "入参被就地修改（默认权重表被写脏）"
 
 
 def test_lineup_problem_boosts_on_high_draw_generation():
-    """代间检测到「大面积僵局且无高胜解」时，把去盾转矛权重抬到上限（幂等）。"""
+    """代间检测到「大面积僵局且无高胜解」时**只记账**，绝不按职业改算子权重（幂等）。
+
+    旧断言锁的是「抬到 `DESHIELD_HIGH_DRAW_WEIGHT`」；2026-12-09 去职业化后反向重写：
+    僵局事件仍然要如实记录（`draw_boosts` / `draw_boosts_history`），但
+    `mutation.operator_weights` **逐位不变**——反平局靠破阵进度梯度与纯机制对策。
+    """
     from aoqi_sim.solver import engine_pymoo as engine_mod
 
     class _Objective(object):
@@ -822,7 +850,7 @@ def test_lineup_problem_boosts_on_high_draw_generation():
             self.operator_weights = dict(operators_mod.DEFAULT_OPERATOR_WEIGHTS)
 
     mutation = _Mut()
-    starts = mutation.operator_weights["deshield_to_attack"]
+    starts = dict(mutation.operator_weights)
     high_draw = [_stub_result("a", 0.0, 1.0), _stub_result("b", 0.0, 1.0),
                  _stub_result("c", 0.1, 0.9)]
     problem = engine_mod.LineupProblem(_Objective(high_draw), n_obj=1,
@@ -830,9 +858,10 @@ def test_lineup_problem_boosts_on_high_draw_generation():
     problem.batches = 1
     problem._note_generation(high_draw)
     assert problem.draw_boosts == 1
-    assert mutation.operator_weights["deshield_to_attack"] == \
-        engine_mod.DESHIELD_HIGH_DRAW_WEIGHT
+    assert mutation.operator_weights == starts, "僵局触发了按职业替换的算子权重改动"
+    assert "deshield_to_attack" not in mutation.operator_weights
     assert problem.draw_boosts_history[-1]["draw_rate"] >= engine_mod.GEN_DRAW_ALERT_RATE
+    assert problem.draw_boosts_history[-1]["role_based_replacement"] is False
     # 幂等：再次触发不再计数
     problem._note_generation(high_draw)
     assert problem.draw_boosts == 1
@@ -844,7 +873,7 @@ def test_lineup_problem_boosts_on_high_draw_generation():
     calm_problem.batches = 1
     calm_problem._note_generation(calm)
     assert calm_problem.draw_boosts == 0
-    assert calm_mut.operator_weights["deshield_to_attack"] == starts
+    assert calm_mut.operator_weights == starts
 
     # 低平局 -> 同样不触发
     low_mut = _Mut()
@@ -1018,7 +1047,11 @@ def test_pyribs_initial_injects_deshield_variants():
 
 
 def test_deshield_variant_ratio_bounds_injection():
-    """`DESHIELD_VARIANT_RATIO` 是上限：变体数不超过 round(want * ratio)。"""
+    """**去职业化**（2026-12-09）：`DESHIELD_VARIANT_RATIO == 0`，初始池**不生成任何去盾变体**。
+
+    旧断言锁的是「变体数不超过 round(want × 0.5)」；主人明确要求不搞职业替换，
+    因此比例被置 0，断言反向重写为「一条都不生成」。
+    """
     from aoqi_sim.solver import engine_pyribs as ribs_mod
 
     from aoqi_sim.solver import constraints as cmod
@@ -1045,14 +1078,24 @@ def test_deshield_variant_ratio_bounds_injection():
         type("C", (object,), {"batch_size": 4, "anchor_size": 4, "warm_ratio": 0.5,
                                 "zero_template": False, "rng_seed": 5})(),
         model, warm, _Operators(), random.Random(5))
-    limit = max(1, int(round(4 * ribs_mod.DESHIELD_VARIANT_RATIO)))
-    assert int(stats.get("deshielded") or 0) <= limit, (
-        "去盾变体 %d 超过了比例上限 %d" % (int(stats.get("deshielded") or 0), limit))
-    assert ribs_mod.DESHIELD_VARIANT_RATIO == pytest.approx(0.5)
+    assert ribs_mod.DESHIELD_VARIANT_RATIO == pytest.approx(0.0), \
+        "去盾变体比例必须为 0（不搞按职业替换）"
+    assert int(stats.get("deshielded") or 0) == 0, \
+        "初始池仍生成了 %d 套按职业替换的去盾变体" % (int(stats.get("deshielded") or 0),)
+    assert ribs_mod.DESHIELD_HIGH_DRAW_WEIGHT == pytest.approx(0.0), \
+        "高平局按职业抬权重必须停用"
+    # 热启动骨架本身照常注入（只是不再按职业改写）
+    assert out, "初始池是空的"
+    seats = set(int(value) for genome in out for value in genome.slots if value is not None)
+    assert seats <= {810001, 810002, 810003, 810004, 810005}, \
+        "初始池出现了合成池之外的本体：%r" % (sorted(seats),)
 
 
 def test_pyribs_generation_draw_detection():
-    """`_note_generation_draw` 与 pymoo 侧同口径：高平局 + 无高胜解才抬权重。"""
+    """`_note_generation_draw` 与 pymoo 侧同口径：高平局 + 无高胜解**只记账**，不改权重。
+
+    旧断言锁的是「抬到 `DESHIELD_HIGH_DRAW_WEIGHT`」；2026-12-09 去职业化后反向重写。
+    """
     from aoqi_sim.solver import engine_pyribs as ribs_mod
     from aoqi_sim.solver import constraints as cmod
 
@@ -1066,12 +1109,14 @@ def test_pyribs_generation_draw_detection():
             self.stats = {"deshield": 0, "deshield_boosts": 0}
 
     operators = _Operators()
+    starts = dict(operators.mutation.operator_weights)
     pairs = [(None, _stub_result("a", 0.0, 1.0)), (None, _stub_result("b", 0.0, 1.0))]
     entry = ribs_mod._note_generation_draw(pairs, operators)
     assert entry["boosted"] is True
     assert entry["draw_rate"] == pytest.approx(1.0)
-    assert operators.mutation.operator_weights["deshield_to_attack"] == \
-        ribs_mod.DESHIELD_HIGH_DRAW_WEIGHT
+    assert entry["role_based_replacement"] is False
+    assert operators.mutation.operator_weights == starts, "僵局触发了按职业替换的算子权重改动"
+    assert "deshield_to_attack" not in operators.mutation.operator_weights
     assert operators.stats["deshield_boosts"] == 1
     # 幂等
     again = ribs_mod._note_generation_draw(pairs, operators)

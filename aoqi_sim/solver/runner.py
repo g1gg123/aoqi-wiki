@@ -175,12 +175,15 @@ def _opponent_order(pair):
 
 # ---------------------------------------------------------------- 热启动
 
+_UNSET = object()
+
+
 def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=None,
                        mode=None, bans=None, affix=None, template_codes=(),
                        template_file=None, max_candidates=60, mapping=None,
                        progress=None, log=None, include_capture=True, benchmark_dir=None,
                        program_dir=None, experience_dir=None, model=None,
-                       deshield_ratio=0.5):
+                       deshield_ratio=0.0, max_dragons=_UNSET):
     """从「本人模板 / 历史战报胜阵 / 守阵迁移 / 经验池速杀攻阵」生成热启动基因组。
 
     复用 `recommend_candidates.generate_candidates`（与旧版候选池**同一套来源与校验**），
@@ -195,13 +198,62 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
     1. **真战报胜阵**（`benchmark_dir`）——最强证据；
     2. **用户模板**（`template_codes` / `template_file`）；
     3. **经验池高胜速杀攻阵**（`experience_dir`，经合法性 + bans + mode 校验去重）；
-    4. **守阵迁移的去盾转矛变体**（`deshield_ratio` 比例，把纯盾位换成破盾/高输出核心）；
-    5. **原始守阵迁移**（`source_b`，占比受 `deshield_ratio` 挤压，防止热启动池被纯肉盾垄断）。
+    4. **原始守阵迁移**（`source_b`）。
+
+    **不做任何按职业的改写**（2026-12-09 主人口径：不搞职业限制/职业歧视）：
+    `deshield_ratio` 保留形参只为向后兼容，默认 `0.0`（< = 0 时不生成任何变体）；
+    `operators.deshield_genome` 已停用，不再参与默认运行链路。
+
+    **龙尊上限（硬约束）**：每条热启动候选（无论来自战报、模板、经验池还是守阵迁移，
+    包括经验池里的历史 3 龙尊脏数据）都要过 `<= max_dragons` 判定——传了 `model`
+    就用 `model.repair()` 修回上限内，修完仍超限则直接丢弃；没传 `model` 时按
+    `constraints.count_dragons` 严格过滤。记账写在 `dragon_repaired` / `dragon_dropped`。
 
     返回 `(genomes, stats)`，stats 里 `source_experience` / `source_deshielded` 记录 3/4 的来源条数，
     `source_b_kept` / `source_b_trimmed` 记录 5 的截断情况，便于验收观测。
     """
     from .. import recommend_candidates as cand_mod
+    from .constraints import (DEFAULT_MAX_DRAGONS, count_dragons)
+
+    # 龙尊上限：显式参数优先（可传 None 显式关闭，或传整数上限）；缺省（_UNSET）时
+    # 优先跟随 model.max_dragons，没传 model 时退回默认值 DEFAULT_MAX_DRAGONS（2）。
+    if max_dragons is _UNSET:
+        resolved_dragons = (getattr(model, "max_dragons", DEFAULT_MAX_DRAGONS)
+                            if model is not None else DEFAULT_MAX_DRAGONS)
+    else:
+        resolved_dragons = max_dragons
+    dragon_cap = None if resolved_dragons is None else max(0, int(resolved_dragons))
+    by_base = getattr(model, "by_base", None) if model is not None else None
+    dragon_stats = {"dragon_repaired": 0, "dragon_dropped": 0, "dragon_cap": dragon_cap}
+
+    def _drop_dragons(genomes):
+        """把超限热启动修回 / 丢弃（**所有来源统一过这道闸**，绝不漏判）。"""
+        if dragon_cap is None:
+            return list(genomes)
+        kept = []
+        for genome in genomes:
+            try:
+                current = count_dragons(src, genome.bases(), by_base=by_base)
+            except Exception:                          # noqa: BLE001 - 判定失败按超限处理
+                dragon_stats["dragon_dropped"] += 1
+                continue
+            if current <= dragon_cap:
+                kept.append(genome)
+                continue
+            fixed = None
+            if model is not None:
+                try:
+                    fixed = model.repair(genome)
+                except Exception as exc:               # noqa: BLE001 - 修复失败按丢弃处理
+                    log("求解器：热启动龙尊修复失败（%s）" % (exc,))
+                    fixed = None
+            if fixed is not None and count_dragons(
+                    src, fixed.bases(), by_base=by_base) <= dragon_cap:
+                dragon_stats["dragon_repaired"] += 1
+                kept.append(fixed)
+            else:
+                dragon_stats["dragon_dropped"] += 1
+        return kept
 
     progress = progress or (lambda *_a, **_k: None)
     log = log or (lambda *_a, **_k: None)
@@ -297,6 +349,17 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
             continue
         final_seen.add(signature)
         final.append(genome)
+    # **龙尊上限（硬约束）**：所有来源统一过闸——战报、模板、经验池、守阵迁移都算，
+    # 包括经验池里历史遗留的 3 龙尊脏数据（例如 2026-12-09 的 job e7b2bac8e2eb）。
+    # 修复后的阵容可能与原列表中的另一套撞签名，过闸后再按签名去重保序。
+    gated = _drop_dragons(final)
+    final, dedup_seen = [], set()
+    for genome in gated:
+        signature = genome.signature()
+        if signature in dedup_seen:
+            continue
+        dedup_seen.add(signature)
+        final.append(genome)
     return final, {"generated": len(candidates or ()), "converted": len(final),
                    "failed": failed,
                    "source_a": (stats or {}).get("source_a"),
@@ -316,51 +379,39 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
                    "source_b_trimmed": 0,
                    "source_b_interleaved": True,
                    "experience": dict(experience_info or ()),
-                   "benchmark_dir": resolved_benchmark}
+                   "benchmark_dir": resolved_benchmark,
+                   # 龙尊上限记账：修复数 / 丢弃数 / 生效上限（None = 不限制）
+                   "dragon_repaired": int(dragon_stats["dragon_repaired"]),
+                   "dragon_dropped": int(dragon_stats["dragon_dropped"]),
+                   "dragon_cap": dragon_stats["dragon_cap"]}
 
 
 def _defender_prior_contributions(frequency, defends, src, has_base_of=True):
-    """守阵库出场频次 -> **次级参考先验**权重（按职业分层衰减，2026-12-08）。
+    """守阵库出场频次 -> **次级参考先验**权重（**统一公式，不按职业分层**）。
 
-    口径：
+    口径（2026-12-09 主人口径：不搞职业限制/职业歧视）：
 
-    - 基础权重 = `DEFENDER_PRIOR_GAIN * min(1.0, 出场率 * DEFENDER_PRIOR_SCALE)`；
-    - **纯肉盾 / 拖回合型**（`is_pure_tank`：神盾/肉盾且无破盾无驱散）再乘
-      `DEFENDER_TANK_DECAY`（0.30）——压低「盾打盾」倾向，但**不彻底屏蔽**；
-    - 其余（偏输出的功能核心：神攻/神速/带破盾/驱散/支持位）给满额次级权重。
+    - 权重 = `DEFENDER_PRIOR_GAIN * min(1.0, 出场率 * DEFENDER_PRIOR_SCALE)`；
+    - **不再按职业衰减**：`DEFENDER_TANK_DECAY` 固定为 1.0，神盾/肉盾与神攻/神速
+      在守阵次级先验里权重一致；
+    - 也不再按职业把本体切成 tank / function_core 来压分——返回的
+      `function_core` / `tank` 两个列表保留为**空列表**，只为报告与外部 import 兼容。
 
-    分类一律读官方图鉴职业（`aoqi_sim.jobs`），**不写死精灵 ID**；图鉴查不到职业时
-    按「功能核心」处理（宁可保留参考、也不无依据地把它当肉盾压掉）。
+    保留纯实战结果与纯技能机制对策（破盾/驱散/降魂等对策标签在 `anti_tank_mode`
+    与算子层处理），但**运行路径里 0 职业衰减**。
 
-    返回 `{"weights": {本体: 权重}, "function_core": [...], "tank": [...]}`。
+    返回 `{"weights": {本体: 权重}, "function_core": [], "tank": []}`。
     """
-    from .. import jobs as jobs_mod
-
-    from .constraints import role_class_of
-
-    dictionary = (src or {}).get("dictionary") or {}
     weights = {}
-    function_core = []
-    tank = []
     total = max(1, int(defends or 0))
     for base, count in (frequency or {}).items():
         rate = float(count) / float(total)
         value = float(DEFENDER_PRIOR_GAIN) * min(1.0, rate * DEFENDER_PRIOR_SCALE)
-        record = dictionary.get(str(base)) or {}
-        job = record.get("job")
-        role = role_class_of(job)
-        # 纯肉盾判定：神盾/肉盾职 **且** 没有破盾/驱散输出手段（与 Candidate.is_pure_tank 同口径）
-        codes = set(jobs_mod.job_codes(job))
-        has_output = bool(codes & {1, 2, 3, 4, 22, 32})
-        is_tank = role == "tank"
-        if is_tank and not has_output:
-            value *= float(DEFENDER_TANK_DECAY)
-            tank.append(int(base))
-        else:
-            function_core.append(int(base))
+        # 统一衰减系数（1.0 = 不衰减）：保留乘法只是为了让「改回分层」这件事显式可查。
+        value *= float(DEFENDER_TANK_DECAY)
         if value > 0:
             weights[int(base)] = round(float(value), 9)
-    return {"weights": weights, "function_core": function_core, "tank": tank}
+    return {"weights": weights, "function_core": [], "tank": []}
 
 
 def _interleave(originals, variants):
@@ -490,7 +541,8 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                  program_dir=None, roster_path=None, offline=None,
                  use_context_cache=True, context_cache_override=None,
                  max_candidates=None, defenders=None, benchmark_dir=None,
-                 experience_dir=None, deshield_ratio=0.5, anti_tank_override=None):
+                 experience_dir=None, deshield_ratio=0.0, anti_tank_override=None,
+                 max_dragons=None):
     """单守阵求解（也可传多条守阵，为 M3 铺路）：返回结构化报告 dict。
 
     参数口径与旧版报告保持一致（`context` / `opponent` / `capture_dir` /
@@ -616,7 +668,7 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                       else _anti_tank_of(features))
     # ---- 约束模型 ----
     phase = time.perf_counter()
-    constraints = SolverConstraints(
+    constraints_kwargs = dict(
         mode=mode, scene_name=primary.scene_name, bans=effective_bans,
         must_include_species=tuple(must_include_species or ()),
         min_mains=None, core_prior=core_prior,
@@ -625,6 +677,9 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
         speed_margin_min=(float(speed_margin_min) if speed_margin_min is not None else 0.0),
         soft_counter_tags=tuple(counter_tags), affix=int(affix or 0),
         anti_tank_mode=anti_tank_mode)
+    if max_dragons is not None:
+        constraints_kwargs["max_dragons"] = max_dragons
+    constraints = SolverConstraints(**constraints_kwargs)
     model = ConstraintModel(src, roster, constraints)
     timings["constraints"] = time.perf_counter() - phase
     # ---- 热启动基因组 ----
@@ -649,9 +704,10 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                 # 环境先验：今日/近期真实战报胜阵（来源 C）必须进热启动池，
                 # 否则「模拟 100% 但实战输」的阵容无法被真实战绩校正。
                 benchmark_dir=benchmark_dir, program_dir=program_dir,
-                # anti-draw（2026-12-08）：经验池高胜速杀攻阵 + 守阵迁移的去盾转矛变体
+                # anti-draw（2026-12-08）：经验池高胜速杀攻阵
                 experience_dir=experience_dir, model=model,
-                deshield_ratio=float(deshield_ratio or 0.0))
+                deshield_ratio=float(deshield_ratio or 0.0),
+                max_dragons=model.max_dragons)
         except Exception as exc:                       # noqa: BLE001 - 热启动失败退回纯冷启动
             warnings.append("热启动候选生成失败，已退回纯 CP-SAT 冷启动：%s" % (exc,))
             log("求解器：热启动失败（%s）" % (exc,))
@@ -799,8 +855,8 @@ def core_prior_weights(src, roster, benchmark_dir=None, capture_dir=None, mappin
             # 守阵**只作反制对象**：不再把这些高频精灵加进攻阵正向先验。
             # 保留计数供观测（验收要能看到「守阵确实读到了、但没进 weights」）。
             "capture_defenders_observed": 0,
-            # 平衡口径（2026-12-08）：守阵**不再被完全摒弃**，而是作为次级参考先验
-            # 进 weights（纯肉盾按 DEFENDER_TANK_DECAY 衰减）。这个字段保留为 False，
+            # 平衡口径（2026-12-09）：守阵**不再被完全摒弃**，而是作为次级参考先验
+            # 进 weights（**所有职业同权**，不再衰减）。这个字段保留为 False，
             # 表示「守阵来源没有被排除」；报告/验收通过 defender_prior 看实际量级。
             "defender_excluded": False, "defender_prior_mode": "secondary",
             "experience_records": 0, "experience_used": 0,
@@ -858,12 +914,12 @@ def core_prior_weights(src, roster, benchmark_dir=None, capture_dir=None, mappin
             meta["experience_used"] = used
         except Exception as exc:                       # noqa: BLE001 - 先验缺失不阻断求解
             _LOG.warning("经验池速杀攻阵先验读取失败：%s", exc)
-    # ---- 守阵库：**次级参考先验**（2026-12-08 平衡口径）----
-    # 主人的口径是「守阵也能做参考，不要完全摒弃别人的守阵」。所以这里**仍然写 weights**，
-    # 但只作**次级环境参考**，且按职业分层衰减：
+    # ---- 守阵库：**次级参考先验**（2026-12-09 去职业化口径）----
+    # 主人的口径是「守阵也能做参考，不要完全摒弃别人的守阵」，并且**不搞职业限制/职业歧视**。
+    # 所以这里**仍然写 weights**，但只作**次级环境参考**，且**所有本体一律同权**：
     #
-    # - 偏输出的功能核心（环境强卡）：按出场率给 DEFENDER_PRIOR_GAIN × min(1, 率×2)；
-    # - 纯肉盾/拖回合型：再乘 DEFENDER_TANK_DECAY（0.30），压低「盾打盾」但不屏蔽。
+    # - 权重 = DEFENDER_PRIOR_GAIN × min(1, 出场率×2)（`DEFENDER_TANK_DECAY` 恒 1.0）；
+    # - 不再按职业把本体切成 tank / function_core 压分。
     #
     # 相比主来源（战报胜阵 ×2.0、经验池最高 ×2.0×1.4），守阵来源量级明显更低，
     # 归一化以后不会喧宾夺主——只是让「环境里到底流行什么强度」有适度体现。
@@ -903,7 +959,9 @@ def core_prior_weights(src, roster, benchmark_dir=None, capture_dir=None, mappin
                     "function_cores": int(len(contrib.get("function_core") or ())),
                     "tank_units": int(len(contrib.get("tank") or ())),
                     "gain": float(DEFENDER_PRIOR_GAIN),
+                    # 去职业化（2026-12-09）：恒 1.0，报告里显式留痕「没有按职业衰减」
                     "tank_decay": float(DEFENDER_TANK_DECAY),
+                    "role_weighted": False,
                 }
                 for base, value in (contrib.get("weights") or {}).items():
                     weights[base] = weights.get(base, 0.0) + float(value)
@@ -978,21 +1036,20 @@ EXPERIENCE_MAX_DRAW_RATE = 0.15
 EXPERIENCE_SPEED_REF_ROUNDS = 20.0
 EXPERIENCE_SPEED_FACTOR_RANGE = (0.6, 1.4)
 
-#: **守阵环境的次级参考先验**（2026-12-08 平衡口径修订）。
+#: **守阵环境的次级参考先验**（2026-12-09 去职业化口径）。
 #:
-#: 主人明确要求：「守阵也能做参考，不要到时候完全摒弃别人的守阵」。
-#: 因此 capture/ 守阵库**仍然进 weights**，但只作**次级环境参考**：
+#: 主人明确要求：「守阵也能做参考，不要到时候完全摒弃别人的守阵」，并且
+#: **不要搞职业限制/职业歧视**。因此 capture/ 守阵库**仍然进 weights**，
+#: 但只是**次级环境参考**，而且**全部本体一律同权**：
 #:
-#: - **偏输出的功能核心**（role_class 不是 tank，或带破盾/驱散）保留适度正权重，
-#:   它们是「环境强卡」，攻阵里带上它们合理；
-#: - **纯肉盾 / 拖回合型单位**（is_pure_tank：神盾/肉盾且无破盾无驱散）的权重再乘
-#:   DEFENDER_TANK_DECAY，压低「盾打盾」倾向但**不彻底屏蔽**
-#:   （高盾环境里带控制/续航的肉盾作为参考仍有价值）。
+#: - 权重 = `DEFENDER_PRIOR_GAIN * min(1.0, 出场率 * DEFENDER_PRIOR_SCALE)`；
+#: - **不再按职业衰减**：神盾/肉盾与神攻/神速按同一条公式算，
+#:   `DEFENDER_TANK_DECAY` 恒为 1.0（保留常量只为外部 import 兼容与显式可查）。
 #:
 #: 量级：两个主来源（战报胜阵 ×2.0、经验池最高 ×2.0×1.4）远高于守阵次级量级，
 #: 归一化后守阵来源的单项权重落在 0.05-0.35 一档，**绝不喧宾夺主**。
-DEFENDER_PRIOR_GAIN = 0.30        # 守阵库里「非肉盾功能核心」的次级基准权重
-DEFENDER_TANK_DECAY = 0.30        # 纯肉盾/拖回合型的额外衰减系数（规格 0.25~0.35）
+DEFENDER_PRIOR_GAIN = 0.30        # 守阵库的次级基准权重（所有职业统一）
+DEFENDER_TANK_DECAY = 1.0         # 已停用按职业衰减：恒为 1.0（保留常量兼容外部 import）
 DEFENDER_PRIOR_SCALE = 2.0        # 出场率放大（与历史读数同量级，上限 1.0）
 
 
@@ -1593,7 +1650,7 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
                roster_path=None, offline=None, use_context_cache=True,
                context_cache_override=None, template_max=None, max_candidates=None,
                solver_options=None, modes=None, benchmark_dir=None,
-               experience_dir=None):
+               experience_dir=None, max_dragons=None, deshield_ratio=0.0):
     """环境守阵池通用强阵求解：返回结构化报告 dict（含单套最佳与互补阵容包）。
 
     两种后端：
@@ -1737,7 +1794,7 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
     scene_name = specs[0].scene_name
     # 反肉盾机制判据（只影响破盾/驱散软偏置，不限制职业数量）
     anti_tank_mode = _pool_anti_tank(anchor, context, mode)
-    constraints = SolverConstraints(
+    constraints_kwargs = dict(
         mode=mode, scene_name=scene_name, bans=effective_bans,
         must_include_species=tuple(must_include_species or ()), min_mains=None,
         core_prior=core_prior,
@@ -1747,6 +1804,9 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
         speed_margin_min=(float(speed_margin_min) if speed_margin_min is not None else 0.0),
         soft_counter_tags=(), affix=int(affix or 0),
         anti_tank_mode=anti_tank_mode)
+    if max_dragons is not None:
+        constraints_kwargs["max_dragons"] = max_dragons
+    constraints = SolverConstraints(**constraints_kwargs)
     model = ConstraintModel(src, roster, constraints)
     timings["constraints"] = time.perf_counter() - phase
     # ---- 热启动基因组（模板 / 守阵迁移）----
@@ -1790,7 +1850,10 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
                         mapping=mapping, progress=progress, log=log,
                         include_capture=base,
                         # 环境先验：真实战报胜阵同样进环境池的热启动池（含 map_elites）
-                        benchmark_dir=benchmark_dir, program_dir=program_dir)
+                        benchmark_dir=benchmark_dir, program_dir=program_dir,
+                        # 龙尊上限（硬约束）：池模式同样一条不漏地过闸
+                        max_dragons=model.max_dragons,
+                        deshield_ratio=float(deshield_ratio or 0.0))
                 seen_warm = set(genome.signature() for genome in warm)
                 for genome in chunk:
                     if genome.signature() in seen_warm:
@@ -1910,11 +1973,16 @@ def legacy_template_genomes(context, capture_dir=None, mode="all", bans=None,
     模板；新求解器要「不低于旧版」，就必须继承这份下限（设计规格 §6 M2 的「热启动」本意）。
 
     返回 `(基因组列表, 记账 dict)`；旧版候选生成失败时返回空列表（不阻断求解）。
+
+    **龙尊上限（硬约束）**：这条路径不走 `warm_start_genomes`，因此在这里单独过闸，
+    超限的旧模板一律丢弃（记账 `dragon_dropped`）。
     """
     from .. import recommend_sweep as sweep_mod
+    from .constraints import DEFAULT_MAX_DRAGONS, count_dragons
 
     stats = {"requested": int(max_candidates or 0), "generated": 0, "converted": 0,
-             "failed": 0, "source": "legacy_templates"}
+             "failed": 0, "source": "legacy_templates",
+             "dragon_dropped": 0, "dragon_cap": int(DEFAULT_MAX_DRAGONS)}
     if int(max_candidates or 0) <= 0:
         return [], stats
     try:
@@ -1944,6 +2012,9 @@ def legacy_template_genomes(context, capture_dir=None, mode="all", bans=None,
         if signature in seen:
             continue
         seen.add(signature)
+        if count_dragons(context.get("src") or {}, genome.bases()) > int(DEFAULT_MAX_DRAGONS):
+            stats["dragon_dropped"] += 1
+            continue
         genomes.append(genome)
     stats["converted"] = len(genomes)
     return genomes, stats
