@@ -33,8 +33,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .genome import LineupGenome
 from .objectives import DefenderSpec, SingleDefenderObjective
-from .operators import (LineupCrossover, LineupDuplicateElimination, LineupMutation,
-                        LineupRepair, LineupSampling, genome_array, genomes_of,
+from .operators import (LineupCrossover, LineupDuplicateElimination, LineupImmigrants,
+                        LineupMutation, LineupRepair, LineupSampling, genome_array,
+                        genomes_of, immigrant_count,
                         DEFAULT_OPERATOR_WEIGHTS, DEFAULT_WARM_RATIO,
                         DESHIELD_HIGH_DRAW_WEIGHT, DESHIELD_WEIGHT)
 from .scorer import EvalBudget, ScoreResult
@@ -164,15 +165,19 @@ SOLVER_PRESETS = {
     #   standard : fine 18 + refine 12 = 共 30 颗；
     #   deep     : fine 22 + refine 13 = 共 35 颗。
     # 定序阶段仍比精评深 8–13 颗（分辨率足够把运气型候选挤下去），但不再翻倍烧预算。
+    # holdout（2026-12-09 默认开启轻量独立验证）：standard 10 颗、deep 16 颗，起点 1000
+    # （`holdout_seed_start`），与搜索期种子段 0–34 严格不交。fast / smoke 仍为 0——
+    # 快速预览与单测不能被 holdout 拖慢；显式传 `holdout_seeds=0` 可随时关掉。
+    # 预算影响：只对 `refine_top_k`（5/8 套）各跑一次，standard 约 +50 场（相对 950 场 ~5%）。
     "fast": {"pop_size": 16, "n_gen": 4, "coarse_seeds": 2, "fine_top_k": 6,
              "fine_seeds": 12, "refine_top_k": 4, "refine_seeds": 8,
-             "max_sim_calls": 460, "history_size": 40},
+             "max_sim_calls": 460, "history_size": 40, "holdout_seeds": 0},
     "standard": {"pop_size": 20, "n_gen": 6, "coarse_seeds": 3, "fine_top_k": 14,
                  "fine_seeds": 18, "refine_top_k": 5, "refine_seeds": 12,
-                 "max_sim_calls": 1000, "history_size": 80},
+                 "max_sim_calls": 1000, "history_size": 80, "holdout_seeds": 10},
     "deep": {"pop_size": 28, "n_gen": 9, "coarse_seeds": 5, "fine_top_k": 20,
              "fine_seeds": 22, "refine_top_k": 8, "refine_seeds": 13,
-             "max_sim_calls": 2400, "history_size": 140},
+             "max_sim_calls": 2400, "history_size": 140, "holdout_seeds": 16},
 }
 PRESET_NAMES = ("fast", "standard", "deep")
 
@@ -319,6 +324,37 @@ class PymooSolverConfig:
 
 # ---------------------------------------------------------------- pymoo 问题适配
 
+class _RepairChain(object):
+    """把「合法化修复」与「冷启动移民」串成一条修复链（顺序执行、就地改 X）。
+
+    为什么不用 `pymoo.core.repair.Repair` 的复合：那需要额外依赖；这里只按顺序调用两个
+    已经是 `Repair` 的算子，语义就是「先修成合法解，再替换最末冗余个体为全新合法解」。
+    """
+
+    def __init__(self, repair, immigrants):
+        self.repair = repair
+        self.immigrants = immigrants
+
+    def _do(self, problem, X, *args, **kwargs):
+        X = self.repair._do(problem, X, *args, **kwargs)
+        if self.immigrants is not None and getattr(self.immigrants, "enabled", False):
+            X = self.immigrants._do(problem, X, *args, **kwargs)
+        return X
+
+    def do(self, problem, pop, **kwargs):
+        """`pymoo` 的 `Repair.do` 契约：接收种群、写回 `X`；这里按顺序串两个修复算子。"""
+        import numpy as _np
+
+        X = _np.array([ind.X for ind in pop])
+        Xp = self._do(problem, X, **kwargs)
+        pop.set("X", Xp)
+        return pop
+
+    def __call__(self, problem, pop, **kwargs):
+        """pymoo 的 `Operator.__call__` 语义（`initialize`/`minimize` 会直接调用算子实例）。"""
+        return self.do(problem, pop, **kwargs)
+
+
 class LineupProblem(Problem):
     """把「基因组 → 目标矩阵」包装成 pymoo 的最小化问题（`elementwise=False`）。
 
@@ -337,6 +373,9 @@ class LineupProblem(Problem):
         #: 变异算子（anti-draw，2026-12-08）：代间检测到「大面积僵局」时抬升去盾转矛权重。
         #: 传 None 时完全不做自适应（单测桩/自定义路径零行为变化）。
         self.mutation = mutation
+        #: 全局去重账本的登记钩子（`solve` 注入 `immigrants.note_seen`）：每代评估完
+        #: 把真实打过分（不论要不要）的签名登记进去，移民算子才能识别跨代重复。
+        self.seen_hook = None
         #: 代间自适应记账（报告里 `search.draw_boosts` 直接读）
         self.draw_boosts = 0
         self.draw_boosts_history = []
@@ -354,6 +393,14 @@ class LineupProblem(Problem):
         if self.recorder is not None:
             for result in results:
                 self.recorder.note(result, stage="search")
+        # 全局去重账本（2026-12-09）：把**本代真实评估过**的签名登记进 `seen`，
+        # 下一代的移民算子才能真正认出「跨代重复」（pymoo 自带的 dedupe 只比父代/本批）。
+        hook = getattr(self, "seen_hook", None)
+        if callable(hook):
+            try:
+                hook([str(getattr(result, "signature", "") or "") for result in results])
+            except Exception:                      # noqa: BLE001 - 记账失败不影响评估
+                pass
         self.results.extend(results)
         self._note_generation(results)
         out["F"] = np.array(matrix, dtype=float)
@@ -519,7 +566,8 @@ class CandidateRecorder(object):
 # ---------------------------------------------------------------- 求解主流程
 
 def solve(objective, model, config, warm_genomes=(), search_context=None,
-          scorer=None, defenders=None, heldout=None, progress=None, log=None):
+          scorer=None, defenders=None, heldout=None, progress=None, log=None,
+          rank_hook=None):
     """跑完整条 NSGA-II / GA 流程 → `SolverRun`（不做报告，不做 holdout 之外的 IO）。
 
     参数：
@@ -529,6 +577,8 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
     - `warm_genomes`：热启动基因组（`zero_template=True` 时忽略）；
     - `scorer`：打分器（缺省用目标自带的那一个）；
     - `heldout`：可选的独立验证回调 `fn(finalists, seeds) -> dict`。
+    - `rank_hook`：可选的排序前钩子 `fn(item, row)`，用于把**真实战报先验**写进排序键
+      （`effective_rank_score`）；缺省 None 时行为与旧版逐位相同。
 
     返回的 `SolverRun.candidates` 已按 `recommend_eval.sort_key` 定序（第 1 名在前）。
     """
@@ -648,16 +698,32 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
                               seed=config.rng_seed, log=log)
     repair = LineupRepair(model, seed=config.rng_seed, log=log, roster=roster, src=src)
     duplicate = LineupDuplicateElimination()
+    # 防早熟冷启动移民（2026-12-09）：每代替换最末 `max(2, pop_size // 10)` 个冗余/重复槽位。
+    # `pop_size < 8` 时自动关闭（小种群 + 移民会把初始种群结构冲掉）；显式关也行。
+    immigrants = LineupImmigrants(
+        model, pop_size=config.pop_size, seed=config.rng_seed, log=log, roster=roster,
+        src=src, enabled=(not config.zero_template) or True)
 
     problem = LineupProblem(objective, n_obj=(1 if single else 2), recorder=recorder,
                             mutation=mutation)
+    # 全局去重账本：每代**评估完**把签名登记进移民算子，下一代才能真正识别跨代重复
+    # （pymoo 自带的 `eliminate_duplicates` 只比「父代 + 本批」，跨代重复它看不见）。
+    problem.seen_hook = immigrants.note_seen
+    # 移民算子作为**修复链的一环**：pymoo 的 `repair` 在评估之前调用，替换掉的冗余个体
+    # 不会被白评估，且替换后立刻过 `ConstraintModel` 的同一套硬约束（含 `max_dragons <= 2`）。
+    # 热启动粗筛已经打过分的骨架全部登记进 `seen`，不会被移民顶掉。
+    try:
+        immigrants.note_seen([genome.signature() for genome in warm_genomes or ()])
+    except Exception as exc:                       # noqa: BLE001 - 记账失败不影响求解
+        log("求解器：移民算子登记热启动签名失败（%s）" % (exc,))
+    chain = repair if not immigrants.enabled else _RepairChain(repair, immigrants)
     if single:
         algorithm = GA(pop_size=config.pop_size, sampling=sampling, crossover=crossover,
-                       mutation=mutation, repair=repair, eliminate_duplicates=duplicate,
+                       mutation=mutation, repair=chain, eliminate_duplicates=duplicate,
                        n_offsprings=config.pop_size)
     else:
         algorithm = NSGA2(pop_size=config.pop_size, sampling=sampling,
-                          crossover=crossover, mutation=mutation, repair=repair,
+                          crossover=crossover, mutation=mutation, repair=chain,
                           eliminate_duplicates=duplicate, n_offsprings=config.pop_size)
     # **必须 `copy_algorithm=False`**：`pymoo.minimize` 默认会 `deepcopy(algorithm)`，
     # 于是真正跑进化的是**副本**，我们持有的 `sampling / crossover / mutation / repair`
@@ -750,7 +816,7 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
 
     # ---- 定序：Top refine_top_k 再补定序种子 ----
     phase = time.perf_counter()
-    ranked = _rank(finalists)
+    ranked = _rank(finalists, hook=rank_hook)
     refine_rows = ranked[:max(0, int(config.refine_top_k))]
     if refine_rows and len(refine_seeds) > len(fine_seeds):
         genomes = [item["genome"] for item in refine_rows]
@@ -759,7 +825,7 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
             item["score"] = score
             recorder.note(score, stage="fine", source=item.get("source") or "search")
             run.fine_scores[score.signature] = score
-        ranked = _rank(finalists)
+        ranked = _rank(finalists, hook=rank_hook)
     run.timings["refine"] = time.perf_counter() - phase
 
     # ---- holdout 独立验证（严格不交的种子）----
@@ -799,6 +865,19 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
         "last_best_win_rate": problem.last_best_win_rate,
     }
     evaluation["recorder"] = recorder.summary()
+    # 防早熟记账（2026-12-09）：注入条数 / 唯一基因占比——验收直接读这两个数，不用反推。
+    try:
+        evaluation["immigrants"] = dict(immigrants.stats)
+        evaluation["immigrants"]["enabled"] = bool(immigrants.enabled)
+        evaluation["immigrants"]["per_gen"] = int(immigrant_count(config.pop_size))
+        unique = len(recorder.order)
+        sampled = sum(int(size) for size in (problem.batch_sizes or ()))
+        evaluation["immigrants"]["unique_signatures"] = int(unique)
+        evaluation["immigrants"]["sampled_individuals"] = int(sampled)
+        evaluation["immigrants"]["unique_ratio"] = (
+            round(float(unique) / float(sampled), 6) if sampled else None)
+    except Exception as exc:                       # noqa: BLE001 - 记账失败不影响求解
+        log("求解器：移民记账失败（%s）" % (exc,))
     run.evaluation = evaluation
     run.search_stats["coarse_seeds"] = list(coarse_seeds)
     run.search_stats["fine_seeds"] = list(fine_seeds)
@@ -1328,28 +1407,38 @@ def _row_result(row, recorder):
     return entry.get("fine") or entry.get("result")
 
 
-def _sort_tuple(item):
+def _sort_tuple(item, hook=None):
     """候选的排序键（与 `_rank` 同一口径，取负后越大越差）。"""
     from .. import recommend_eval as eval_mod
 
-    return eval_mod.sort_key(_row_of(item))
+    return eval_mod.sort_key(_row_of(item, hook=hook))
 
 
-def _row_of(item):
-    """候选条目 → `recommend_eval.sort_key` 认的行。"""
+def _row_of(item, hook=None):
+    """候选条目 → `recommend_eval.sort_key` 认的行。
+
+    `hook`（可选）在**排序键计算前**就地补充行字段：真实战报先验接线用它写
+    `effective_rank_score`（纯模拟 rank_score + prior_delta）与 `real_feedback`。
+    传 None 时行为与旧版逐位相同。
+    """
     score = item.get("score")
     row = score.row() if score is not None else {"signature": item.get("signature") or "",
                                                 "stats": {}, "rank_score": 0.0}
     row["signature"] = item.get("signature") or row.get("signature") or ""
     row["source"] = "search" if item.get("source") in ("pareto", "history") else "warm"
+    if callable(hook):
+        try:
+            hook(item, row)
+        except Exception as exc:                    # noqa: BLE001 - 先验钩子绝不能拖垮排序
+            _LOG.warning("求解器：排序先验钩子失败（%s）", exc)
     return row
 
 
-def _rank(entries):
+def _rank(entries, hook=None):
     """按 `recommend_eval.sort_key` 定序（确定性：名次并列时按签名）。"""
     from .. import recommend_eval as eval_mod
 
-    ordered = sorted(entries, key=lambda item: eval_mod.sort_key(_row_of(item)))
+    ordered = sorted(entries, key=lambda item: eval_mod.sort_key(_row_of(item, hook=hook)))
     for position, item in enumerate(ordered, 1):
         item["rank"] = position
     return ordered

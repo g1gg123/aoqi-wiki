@@ -133,8 +133,12 @@ def build_parser():
                        help="不合并按模式持久化的禁用名单（默认合并，与扫榜一致）")
 
     validation = parser.add_argument_group("验证与输出")
-    validation.add_argument("--holdout-seeds", type=int, default=0,
-                            help="独立验证种子数（默认 0 = 不做 holdout；与搜索期种子必须不交）")
+    # 2026-12-09：默认从 None 改成**继承求解器 preset**（standard 10 / deep 16 / fast 0）；
+    # 显式传 0 才是关闭。这样 CLI 默认调用第一次拥有独立验证集，
+    # 而「显式 0 关闭」的老用法 100% 不变。
+    validation.add_argument("--holdout-seeds", type=int, default=None,
+                            help="独立验证种子数（默认继承预算档位：standard 10 / deep 16 /"
+                                 " fast 0；显式 0 = 不做 holdout；与搜索期种子必须不交）")
     validation.add_argument("--holdout-seed-start", type=int, default=1000,
                             help="独立验证种子起点（默认 1000）")
     validation.add_argument("--top", type=int, default=10, help="展示 Top-N（默认 10）")
@@ -644,14 +648,15 @@ def _finish_pool(args, report, solver=None):
     return 0 if report.get("ok") else 2
 
 def benchmark_dir_of(args):
-    """战报胜阵目录：`--no-benchmark` 时显式 None（关掉来源 C 与环境先验）。
+    """战报胜阵目录：`--no-benchmark` 时返回 **`""`（显式关闭）**，未给则 `None`（自动探测）。
 
-    未给 `--benchmark-dir` 时返回 None，交由求解器的 `_default_benchmark_dir()` 按
-    「<仓库>/data/pvp_benchmarks 且 index.json 存在」兜底——CLI 不再硬编码仓库路径，
-    换个工作目录或换台机器也能正常工作。
+    2026-12-09 语义收缩：`None` 在求解器里已经变成「**自动探测** `<仓库>/data/pvp_benchmarks`」
+    （真实战报先验接线），所以 `--no-benchmark` 不能再返回 None——那样等于「照旧读」；
+    必须回 `""`/False 才是求解器认的「关闭」。未给 `--benchmark-dir` 时仍返回 None，
+    交给求解器按「<仓库>/data/pvp_benchmarks 且 index.json 存在」兜底。
     """
     if getattr(args, "no_benchmark", False):
-        return None
+        return ""
     return getattr(args, "benchmark_dir", None)
 
 
@@ -678,6 +683,7 @@ def _solve_kwargs(args, opponent):
         "affix": args.affix, "template_codes": tuple(codes),
         "template_file": args.templates,
         "benchmark_dir": benchmark_dir_of(args),
+        # None = 没显式传 → 继承 preset 默认；0 = 显式关闭（求解器侧语义一致）
         "holdout_seeds": args.holdout_seeds,
         "holdout_seed_start": args.holdout_seed_start,
         "top": args.top, "workers": workers_of(args), "preset": args.preset,

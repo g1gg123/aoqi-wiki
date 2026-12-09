@@ -47,8 +47,9 @@ DISCLAIMERS = list(arena_config.DISCLAIMERS)
 MAX_JOBS = 40                      # 内存里最多保留的任务数（超过丢最老的已结束任务）
 JOB_ID_RE_LEN = 12
 
-#: holdout 种子数上限（Phase 2 / P2-5）：默认 0 = 不做独立验证（不增加线上默认耗时）；
-#: 显式传 1–100 时才跑，起点由求解器的 holdout_seed_start（默认 1000）决定。
+#: holdout 种子数上限（Phase 2 / P2-5）：**未传 = None**（2026-12-09 起继承求解器 preset
+#: 默认值：standard 10 颗 / deep 16 颗 / fast 0 颗，起点由 `holdout_seed_start` 决定）；
+#: 显式传 0 才是关闭，1–100 按传入值跑。
 HOLDOUT_SEEDS_MAX = 100
 
 # M4（2026-12-06）：求解器后端与经验池
@@ -315,7 +316,9 @@ def validate_recommend_payload(body):
               "workers": _int_field(body, "workers", 1, 32, None),
               "verify": bool(body.get("verify", True)),
               "affix": _int_field(body, "affix", 0, 9, None),
-              "holdout_seeds": _int_field(body, "holdout_seeds", 0, HOLDOUT_SEEDS_MAX, 0),
+              # 未传 = None（继承求解器 preset 默认值，standard 10 / deep 16 颗）；
+              # 显式填 0 才是真的关闭。越界仍 400。
+              "holdout_seeds": _int_field(body, "holdout_seeds", 0, HOLDOUT_SEEDS_MAX, None),
               "baseline_codes": _codes_field(body.get("baseline_codes")),
               "baseline_file": (str(body.get("baseline_file")).strip()
                                 if body.get("baseline_file") else None),
@@ -1028,7 +1031,10 @@ class JobManager(object):
                   # Phase 2（P2-5）：holdout 默认不启用，显式给了才透传。
                   # B-3（2026-12-03）：holdout_seeds == 0 时不再静默——报告里会有
                   # 「未启用独立种子 holdout 复核」的说明块（新求解器 holdout 为 null）。
-                  "holdout_seeds": int(params.get("holdout_seeds") or 0)}
+                  # 2026-12-09：**未传（None）时不再写死 0**，交给求解器的 preset 默认值
+                  # （standard 10 / deep 16 颗）；用户显式填 0 才是真关闭。
+                  "holdout_seeds": (None if params.get("holdout_seeds") is None
+                                    else int(params.get("holdout_seeds") or 0))}
         # 旧版专属键（verify / use_saved_bans / baseline_* / rules_path / benchmark_dir）：
         # 默认 runner 是新求解器，不认识它们；只有目标 runner 真认（或带 **kwargs）时才传，
         # 保证「既有测试注入只认部分参数的桩 runner」不会因多传一个键而 TypeError。
@@ -1073,6 +1079,19 @@ class JobManager(object):
         _ensure_compat_report_keys(report)
         if skipped:
             report["warnings"] = list(report.get("warnings") or ()) + skipped
+        # 背包快照新鲜度（2026-12-09）：求解器侧已算过一次（报告顶层 `roster_freshness`）；
+        # 这里兜底再算一次，保证「注入桩 runner」的测试路径也有告警（不阻断任务）。
+        try:
+            from .solver import runner as _solver_runner
+
+            freshness = report.get("roster_freshness") or \
+                _solver_runner.roster_freshness(context.get("roster"))
+            report["roster_freshness"] = freshness
+            note = freshness.get("note")
+            if note and note not in (report.get("warnings") or ()):
+                report["warnings"] = list(report.get("warnings") or ()) + [note]
+        except Exception as exc:                        # noqa: BLE001 - 新鲜度告警不阻断
+            _LOG.warning("背包新鲜度检查失败：%s", exc)
         if job["_cancel"].is_set():
             raise _Cancelled()
         report["mode"] = report.get("mode") or params["mode"]

@@ -807,6 +807,47 @@ def _top3_block(samples):
     return {"top3_hits": hits, "top3_evaluated": evaluated, "top3_hit_rate": rate}
 
 
+#: 校准分桶的边界（2026-12-09）：0-30 / 30-50 / 50-70 / 70-90 / 90-100%。
+#:
+#: 为什么按这五档：3 种子时胜率只有 0/0.333/0.667/1.0 四个值，「70–90%」桶恒为空，
+#: 校准报告看不出「高置信桶系统性乐观」这个最关键的现象。10 种子后每档都有样本，
+#: 加权 ECE 才有意义（它按桶内样本数加权，不夸大稀疏桶的影响）。
+CALIBRATION_BUCKETS = ((0.0, 0.30, "0-30%"), (0.30, 0.50, "30-50%"),
+                        (0.50, 0.70, "50-70%"), (0.70, 0.90, "70-90%"),
+                        (0.90, 1.000001, "90-100%"))
+
+
+def calibration_buckets(pairs):
+    """`[(prob, actual), …]` → 分桶统计 + 加权 ECE（Expected Calibration Error）。
+
+    每桶给：`count` / `mean_prob`（平均预测）/ `actual_rate`（实际攻方胜率）/
+    `gap`（实际 − 预测，正数=偏悲观、负数=偏乐观）/ `abs_gap`（加权用）。
+    ECE = Σ (n_i / N) × |actual_rate_i − mean_prob_i|（桶按左闭右开，1.0 归最后一桶）。
+    没有样本时各桶 count=0、`ece=None`（**不拿 0 冒充「完美校准」**）。
+    """
+    rows = []
+    total = len(pairs or ())
+    weighted = 0.0
+    for low, high, label in CALIBRATION_BUCKETS:
+        bucket = [(float(prob), int(actual)) for prob, actual in pairs or ()
+                  if low <= float(prob) < high]
+        count = len(bucket)
+        if count:
+            mean_prob = sum(prob for prob, _actual in bucket) / float(count)
+            actual_rate = (sum(1 for _prob, actual in bucket
+                            if actual == WINNER_ATTACKER) / float(count))
+            gap = actual_rate - mean_prob
+            weighted += (float(count) / float(total)) * abs(gap)
+        else:
+            mean_prob = None
+            actual_rate = None
+            gap = None
+        rows.append({"label": label, "low": low, "high": high, "count": count,
+                     "mean_prob": mean_prob, "actual_rate": actual_rate,
+                     "gap": gap, "abs_gap": (abs(gap) if gap is not None else None)})
+    return {"buckets": rows, "ece": (weighted if total else None), "total": total}
+
+
 def _gate(evaluated, accuracy, min_samples, min_accuracy):
     """口径门禁状态机 → (gate_status, wilson_reference_only, caveat)。"""
     if evaluated < min_samples or evaluated == 0:
@@ -1041,6 +1082,51 @@ def attacker_affix_of(sample):
     return affix_from_code(code.strip())
 
 
+def _affix_source_of(sample):
+    """攻方阵型加成来源：`"code"`（代码里真的写了 a）/ `"default"`（缺字段）。
+
+    与 `attacker_affix_of` 的区别：那个返回**值**（缺失时 None，调用方按 0 处理），
+    这里返回**来源**，用来把「战报没带 a、被默认成 0」与「玩家真的选了 0 档」区分开。
+    解不开代码时返回 `"unknown"`（不猜）。
+    """
+    code = (sample or {}).get("attacker_formation_code")
+    if not isinstance(code, str) or not code.strip():
+        return "unknown"
+    try:
+        from aoqi_client.formation_code import decode
+        from aoqi_sim.lineup import affix_from_formation
+
+        decoded = decode(code.strip())
+    except Exception:                                   # noqa: BLE001 - 解不开就不判
+        return "unknown"
+    return "code" if affix_from_formation(decoded) is not None else "default"
+
+
+def _attacker_psychic_of(sample):
+    """样本攻阵码 → `(通灵技 id, 是否推定)`；代码里没有 `sc.p` 时按**推定**标记。
+
+    口径（2026-12-09）：战报反编出来的攻阵码经常缺 `sc.p`（今日 3 场里 2 场缺），
+    引擎只能用推定值。这条信息此前只散落在 warnings 里，报告顶部看不到——
+    `attacker_psychic_inferred=True` 让「这次校准用的是推定通灵技」一眼可见。
+    代码解不开时返回 `(None, False)`（不是「推定」，是「没有依据」，不猜）。
+    """
+    code = (sample or {}).get("attacker_formation_code")
+    if not isinstance(code, str) or not code.strip():
+        return None, False
+    try:
+        from aoqi_client.formation_code import decode
+
+        decoded = decode(code.strip())
+    except Exception:                                   # noqa: BLE001 - 解不开就不判
+        return None, False
+    sc = decoded.get("sc") if isinstance(decoded.get("sc"), dict) else {}
+    item = sc.get("p") if isinstance(sc.get("p"), dict) else {}
+    skill = _as_int(item.get("i"))
+    if skill is None or skill <= 0:
+        return None, True
+    return skill, False
+
+
 def _input_check_of(roster, sample, inp, runs, warnings):
     """输入侧自检（SIM-2，只读）：背包快照年龄、未拥有降级装配、全队速度与先手。
 
@@ -1075,13 +1161,22 @@ def _input_check_of(roster, sample, inp, runs, warnings):
     # 样本 attacker_formation_code 顶层的 a；这里把它读回来写进自检块，
     # 让「校准/复盘时攻方档位被静默清零」这种问题在报告里一眼可见。
     affix = attacker_affix_of(sample)
+    # `affix_source` 必须区分「代码里真的写了 a」与「缺字段被默认成 0」：今日 3 场里 2 场
+    # 战报反编的码**根本没有顶层 a**，若统一报 "code" 就会把「缺省」冒充成「用户选择」，
+    # 这正是诊断报告 A2 说的「同档位两条链路」矛盾的来源。
+    affix_source = _affix_source_of(sample)
+    # 攻方通灵技是否靠「推定」（2026-12-09）：战报反编缺 `sc.p` 时引擎只能用推定值，
+    # 这就是「同一场对局两条链路用了不同档位」的根源之一，必须显式写在自检块里。
+    psychic, psychic_inferred = _attacker_psychic_of(sample)
     return {"roster_generated_at": generated, "recorded_at": recorded,
             "roster_age_days": None if age is None else round(age, 2),
             "roster_stale": bool(age is not None and age > 2),
             "unowned_degraded": degraded, "unit_count": counts, "speed": speed,
             "panel_calibrated": calibrated, "panel_calibrated_count": len(calibrated),
             "attacker_affix": affix,
-            "attacker_affix_source": "code" if affix is not None else "default"}
+            "attacker_affix_source": affix_source,
+            "attacker_psychic": psychic,
+            "attacker_psychic_inferred": bool(psychic_inferred)}
 
 def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_names=None):
     """按样本阵容跑批 → {"predicted_win_prob", "wins", "total", "seeds", "sim_battle", "warnings", "input_check"}。
@@ -1225,9 +1320,31 @@ def evaluate_calibration(samples, predictor=None, min_samples=GATE_MIN_SAMPLES, 
     for row in rows:
         origins[row["origin"]] = origins.get(row["origin"], 0) + 1
     top3 = _top3_block(samples)
+    # 2026-12-09：种子数 + 分桶 + 加权 ECE（3 种子时胜率只有 4 个离散值，分桶表是假的）
+    seed_count = len(set(int(seed) for seed in (seeds or ()) if _is_int(seed))) or 1
+    buckets = calibration_buckets(pairs)
+    # 攻方「通灵技是否靠推定」与阵型加成来源：这两项此前只在 warnings 里，报告顶部看不到。
+    checks = []
+    for row in rows:
+        extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
+        check = extra.get("input_check") if isinstance(extra.get("input_check"), dict) else {}
+        checks.append(check)
+    checks = [item for item in checks if isinstance(item, dict) and item]
+    psychic_inferred = sum(1 for item in checks if item.get("attacker_psychic_inferred"))
+    affix_sources = {}
+    for item in checks:
+        source = item.get("attacker_affix_source") or "unknown"
+        affix_sources[source] = affix_sources.get(source, 0) + 1
     return {
         "schema_version": SCHEMA_VERSION,
         "total_samples": len(samples),
+        "seed_count": int(seed_count),
+        "seeds": [int(seed) for seed in (seeds or ()) if _is_int(seed)],
+        "calibration_buckets": buckets["buckets"],
+        "ece": buckets["ece"],
+        "attacker_psychic_inferred": bool(psychic_inferred),
+        "attacker_psychic_inferred_count": int(psychic_inferred),
+        "attacker_affix_source": affix_sources,
         "evaluated": evaluated,
         "correct": correct,
         "wrong": evaluated - correct - ties,
@@ -2721,6 +2838,29 @@ def render_report_markdown(report):
     lines.append("## 分场景")
     lines.append("")
     lines.append(_table(["场景", "已评估", "判对", "平局", "判对率", "Brier"], _scene_rows(evaluation)))
+    lines.append("")
+    lines.append("## 校准分桶（预测胜率 vs 实际胜率）")
+    lines.append("")
+    buckets = evaluation.get("calibration_buckets") or []
+    if buckets:
+        lines.append(_table(
+            ["分桶", "场次", "平均预测", "实际胜率", "偏差（实际−预测）"],
+            [[item.get("label"), item.get("count"), _fmt_rate(item.get("mean_prob")),
+              _fmt_rate(item.get("actual_rate")),
+              ("%+.2fpp" % (float(item.get("gap")) * 100.0)
+               if isinstance(item.get("gap"), (int, float)) else "—")]
+             for item in buckets]))
+        lines.append("")
+        lines.append("加权 ECE（Expected Calibration Error）：%s　　种子数：%s"
+                     % (_fmt_number(evaluation.get("ece")),
+                        _fmt_number(evaluation.get("seed_count"))))
+        if evaluation.get("attacker_psychic_inferred"):
+            lines.append("")
+            lines.append("> ⚠️ 攻方通灵技为**推定值**（战报缺 `sc.p`）：%s 场。同一场对局的"
+                         "「校准链路」与「求解器链路」可能用了不同通灵技。"
+                         % _fmt_number(evaluation.get("attacker_psychic_inferred_count")))
+    else:
+        lines.append("没有可用的预测样本，无法分桶。")
     lines.append("")
     lines.append("## 错判场归因")
     lines.append("")

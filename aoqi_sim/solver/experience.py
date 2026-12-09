@@ -55,11 +55,16 @@ _RUN_SUMMARY_KEYS = ("mode", "mode_label", "scene", "target", "total_opponents",
                      "weight_mode", "archive_summary", "portfolio", "coverage_summary",
                      "anchor_pool", "evaluation", "holdout", "seconds", "warnings")
 
-#: `sim_stats` 的字段顺序（= 规格 §6 M4 的 schema 字段顺序）
+#: `sim_stats` 的字段顺序（= 规格 §6 M4 的 schema 字段顺序）。
+#:
+#: 2026-12-09 补齐（**只增不改**，读侧对缺失字段一律写 None，向后兼容）：
+#: `max_round_rate` / `progress_score` / `avg_enemy_kill_rate` / `avg_enemy_hp_dealt_rate`
+#: 此前只在单次求解的内存里活着，跨轮次无法沉淀；`wipe_rate` 是防团灭尾风险的新证据位。
 SIM_STATS_FIELDS = ("wins", "total", "win_rate", "wilson_lower", "wilson_upper",
                      "rank_score", "first_side_rate", "avg_rounds", "worst_alive",
                      "speed_margin", "runaway_rate", "unsupported_avg", "errors",
-                     "holdout")
+                     "max_round_rate", "progress_score", "avg_enemy_kill_rate",
+                     "avg_enemy_hp_dealt_rate", "wipe_rate", "holdout")
 
 #: 整数口径的统计字段（其余走浮点）
 _INT_STATS = ("wins", "total", "errors", "worst_alive")
@@ -357,12 +362,17 @@ def sim_stats_payload(row=None, stats=None, holdout=None):
 
 
 def _holdout_payload(block):
-    """holdout 摘要（只保留稳定字段；没有就 None）。"""
+    """holdout 摘要（只保留稳定字段；没有就 None）。
+
+    2026-12-09：补 `worst_alive` / `wipe_rate` / `overfit_gap` / `overfit_warning`——
+    计划 2 的训练集要能看到「独立种子上到底稳不稳」，而不只是 holdout 胜率。
+    """
     if not isinstance(block, dict) or not block:
         return None
     out = {}
     for key in ("wins", "total", "win_rate", "wilson_lower", "wilson_upper",
-                "avg_rounds", "errors", "rank_score", "seed_count", "seeds"):
+                "avg_rounds", "errors", "rank_score", "seed_count", "seeds",
+                "worst_alive", "wipe_rate", "overfit_gap"):
         if key not in block:
             continue
         if key in ("wins", "total", "errors", "seed_count"):
@@ -371,8 +381,12 @@ def _holdout_payload(block):
             seeds = block.get("seeds")
             if isinstance(seeds, (list, tuple)):
                 out[key] = [_as_int(item) for item in seeds]
+        elif key == "worst_alive":
+            out[key] = _as_int(block.get(key))
         else:
             out[key] = _as_float(block.get(key))
+    if "overfit_warning" in block:
+        out["overfit_warning"] = bool(block.get("overfit_warning"))
     return out or None
 
 

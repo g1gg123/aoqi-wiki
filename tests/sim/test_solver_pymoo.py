@@ -1108,6 +1108,9 @@ def test_cli_smoke(tmp_path):
             "--task", "paiwei", "--capture-index", "0", "--preset", "fast",
             "--workers", "1", "--top", "2", "--pop-size", "6", "--n-gen", "1",
             "--max-sim-calls", "40", "--json-out", str(output), "--quiet",
+            # 2026-12-09：CLI 默认会往 <仓库>/data/pvp_experience 追加经验记录，
+            # 跑单测时必须显式关掉，否则会把测试样本写进生产经验池。
+            "--no-experience-log",
         ])
     text = stream.getvalue()
     assert code in (0, 2), "CLI 退出码异常：%s" % code
@@ -1143,7 +1146,7 @@ def test_cli_pool_target_is_m3_not_m2():
     with contextlib.redirect_stdout(stream):
         code = solve_pvp.main(["--target", "pool", "--preset", "fast",
                                "--max-opponents", "4", "--portfolio-size", "1",
-                               "-j", "1", "--quiet"])
+                               "-j", "1", "--quiet", "--no-experience-log"])
     assert code in (0, 1, 2)
 
 

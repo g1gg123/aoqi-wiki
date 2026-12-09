@@ -102,20 +102,32 @@ DESHIELD_HIGH_DRAW_WEIGHT = 0.0
 #: 速度分位采样数（确定性随机，用于估计「背包可选阵容总速度」的分布）
 SPEED_SAMPLES = 1024
 
+#: 过拟合告警门槛（2026-12-09，与 `runner.HOLDOUT_OVERFIT_*` 同口径）。
+#:
+#: 只在本模块自持一份（`runner` 会 import 本模块，反向 import 会成环）。数值必须与
+#: `runner.HOLDOUT_OVERFIT_MIN_SAMPLES` / `runner.HOLDOUT_OVERFIT_GAP` 保持一致——
+#: 两边口径不同会让「pymoo 说没事、map_elites 说有问题」，验收无法互相对照。
+HOLDOUT_OVERFIT_MIN_SAMPLES = 6
+HOLDOUT_OVERFIT_GAP = 0.20
+
 #: 互补阵容包套数的合法上限（与 recommend_jobs.PORTFOLIO_SIZE_RANGE 的 1..6 对齐）
 PORTFOLIO_SIZE_MAX = 6
 
 #: 求解器预算档位（fast ≈ 700 场、standard ≈ 5200 场、deep ≈ 12000 场）
 PYRIBS_PRESETS = {
+    # holdout（2026-12-09 默认开启轻量独立验证）：与引擎 pymoo 侧同口径——standard 10 颗、
+    # deep 16 颗、fast 0 颗；只对互补阵容包的候选各跑一次，不消耗 `max_sim_calls` 搜索预算。
     "fast": {"grid_dims": (5, 4), "iterations": 3, "batch_size": 10, "anchor_size": 12,
              "coarse_seeds": 2, "fine_top_k": 6, "fine_seeds": 3, "portfolio_size": 3,
-             "max_sim_calls": 900, "history_size": 60},
+             "max_sim_calls": 900, "history_size": 60, "holdout_seeds": 0},
     "standard": {"grid_dims": (6, 5), "iterations": 6, "batch_size": 16, "anchor_size": 18,
                  "coarse_seeds": 2, "fine_top_k": 12, "fine_seeds": 4,
-                 "portfolio_size": 3, "max_sim_calls": 5200, "history_size": 120},
+                 "portfolio_size": 3, "max_sim_calls": 5200, "history_size": 120,
+                 "holdout_seeds": 10},
     "deep": {"grid_dims": (7, 6), "iterations": 10, "batch_size": 20, "anchor_size": 20,
              "coarse_seeds": 3, "fine_top_k": 16, "fine_seeds": 6,
-             "portfolio_size": 3, "max_sim_calls": 12000, "history_size": 200},
+             "portfolio_size": 3, "max_sim_calls": 12000, "history_size": 200,
+             "holdout_seeds": 16},
 }
 PRESET_NAMES = ("fast", "standard", "deep")
 
@@ -1094,8 +1106,11 @@ def solve(objective, model, config, defenders, anchor, warm_genomes=(),
     target = scorer if scorer is not None else objective.scorer
     archive = QualityArchive(config)
     rng = random.Random(int(config.rng_seed))
+    # `pop_size` 只用来决定「防早熟移民条数」（`max(2, pop_size // 10)`，<8 关闭）；
+    # 环境池没有真正的种群概念，按 `batch_size` 当规模是同一量级、同一口径。
     operators = _Operators(model, search_context=search_context, seed=config.rng_seed,
-                           log=log, roster=roster, src=src)
+                           log=log, roster=roster, src=src,
+                           pop_size=int(config.batch_size))
 
     def describe(genome, result=None):
         return compute_behavior_descriptor(genome, src, roster, score_result=result,
@@ -1302,13 +1317,20 @@ class _Operators(object):
     只调它的 `_mutate` / `_skeleton` / `_explore` 等纯 Python 方法，传入裸 LineupGenome。
     """
 
-    def __init__(self, model, search_context=None, seed=42, log=None, roster=None, src=None):
-        from .operators import LineupCrossover, LineupMutation, LineupRepair
+    def __init__(self, model, search_context=None, seed=42, log=None, roster=None, src=None,
+                 pop_size=None):
+        from .operators import (LineupCrossover, LineupMutation, LineupRepair,
+                                immigrant_count)
 
         self.model = model
         self.roster = roster
         self.src = src
         self.search_context = search_context
+        #: 防早熟冷启动移民条数（2026-12-09）：每代 `produce` 末尾替换掉同样数量的冗余子代。
+        #: 与 pymoo 的 `LineupImmigrants` 同一口径（`max(2, pop_size // 10)`，<8 关闭），
+        #: 只是这里不走 pymoo 的 Repair 链，所以在 `produce` 里显式替换。
+        self.immigrants = int(immigrant_count(pop_size or 0))
+        self.seen = set()
         # **affix_lock 必须传下去**（Phase 2B）：`runner` 把「显式档位 / 与守阵同款」
         # 落成整数后锁在 `search_context.affix_lock` 上；`LineupMutation._affix_for` /
         # `LineupCrossover._affix_of` 会读它，锁不住就等于让进化把档位随机改掉。
@@ -1360,7 +1382,63 @@ class _Operators(object):
             if genome is None:
                 continue
             out.append(self._legal(genome, rng))
-        return [genome for genome in out if genome is not None]
+        out = [genome for genome in out if genome is not None]
+        # 防早熟冷启动移民（2026-12-09）：把末尾几个冗余/重复子代换成全新合法个体。
+        # 与 pymoo 侧 `LineupImmigrants` 同口径（同样过 `is_legal_genome` 与 min distance），
+        # 差别只是这里不进 pymoo 的 Repair 链、在 produce 末尾显式替换。
+        if self.immigrants > 0 and out:
+            self._replace_immigrants(out, count=min(self.immigrants, len(out)))
+        self.seen.update(genome.signature() for genome in out)
+        return out
+
+    def _replace_immigrants(self, genomes, count):
+        """把 `genomes` 末尾 `count` 个（优先重复的）换成全新合法个体（就地）。"""
+        from .operators import is_legal_genome
+
+        if not genomes or count <= 0:
+            return
+        signatures = [genome.signature() for genome in genomes]
+        seen = set()
+        victims = []
+        for index, signature in enumerate(signatures):
+            if signature in self.seen or signature in seen:
+                victims.append(index)
+            seen.add(signature)
+        for index in range(len(genomes) - 1, -1, -1):
+            if len(victims) >= count:
+                break
+            if index not in victims:
+                victims.append(index)
+        victims = sorted(victims[:count])
+        if not victims:
+            return
+        rng = random.Random(int(self.seed) + 31 + self.counter)
+        taken = set(signatures)
+        try:
+            batch = list(self.model.sample_diverse(2 * len(victims),
+                                                   seed=rng.randrange(1 << 20)) or ())
+        except Exception as exc:                     # noqa: BLE001 - 采样失败就不移民
+            _LOG.warning("MAP-Elites 冷启动移民采样失败：%s", exc)
+            return
+        pool = []
+        for candidate in batch:
+            if not isinstance(candidate, LineupGenome):
+                continue
+            candidate = candidate.canonical()
+            signature = candidate.signature()
+            if signature in taken or signature in self.seen:
+                continue
+            if not is_legal_genome(self.model, candidate, roster=self.roster, src=self.src):
+                continue
+            taken.add(signature)
+            pool.append(candidate)
+        injected = 0
+        for index in victims:
+            if not pool:
+                break
+            genomes[index] = pool.pop(0)
+            injected += 1
+        self.stats["immigrants"] = int(self.stats.get("immigrants") or 0) + injected
 
     def _cold(self, rng):
         """从零采样一套（CP-SAT sample_diverse）。"""
@@ -1813,6 +1891,10 @@ def _holdout(finalists, seeds, target, defenders, config, portfolio=None):
                "coverage_70_count": metric["coverage_70_count"],
                "tail_cvar": metric["tail_cvar"],
                "avg_rounds": result.avg_rounds, "errors": int(result.errors or 0),
+               # 2026-12-09：与 engine_pymoo 的 holdout 块同口径——防团灭下限 + 过拟合缺口
+               "worst_alive": result.stats.get("worst_alive"),
+               "wipe_rate": result.stats.get("wipe_rate"),
+               "wipe_hits": result.stats.get("wipe_hits"),
                # 组合器与报告都要能读到逐守阵明细与完整 metrics（holdout 组合覆盖率按它算）
                "metrics": dict(metric),
                "per_defender": [dict(entry) for entry
@@ -1823,6 +1905,25 @@ def _holdout(finalists, seeds, target, defenders, config, portfolio=None):
         rows.append(row)
         stats[row["signature"]] = dict(row)
     rates = [row["win_rate"] for row in rows[:3]]
+    # 过拟合告警（2026-12-09）：与 engine_pymoo 的 `_holdout` 同一口径——
+    # 选型胜率（进 holdout 前的 `score.win_rate`）与 holdout 胜率之差 >= 0.20 且
+    # holdout 场次 >= 6 才告警；样本太少时不喊（一次胜负就是 50pp，纯噪音）。
+    overfits = []
+    for item, row in zip(selected, rows):
+        chosen = item.get("score")
+        selected_rate = getattr(chosen, "win_rate", None)
+        if not isinstance(selected_rate, (int, float)) or isinstance(selected_rate, bool):
+            continue
+        if int(row.get("total") or 0) < HOLDOUT_OVERFIT_MIN_SAMPLES:
+            continue
+        gap = round(float(selected_rate) - float(row.get("win_rate") or 0.0), 6)
+        row["overfit_gap"] = gap
+        if gap >= HOLDOUT_OVERFIT_GAP:
+            row["overfit_warning"] = True
+            overfits.append({"signature": row.get("signature"), "overfit_gap": gap,
+                             "selected_win_rate": float(selected_rate),
+                             "holdout_win_rate": float(row.get("win_rate") or 0.0),
+                             "total": int(row.get("total") or 0)})
     block = {"enabled": True, "seeds": seeds, "seed_start": min(seeds),
              "seed_end": max(seeds), "top": len(rows), "evaluated": len(rows),
              "portfolio_included": extra,
@@ -1833,6 +1934,7 @@ def _holdout(finalists, seeds, target, defenders, config, portfolio=None):
              "weighted_win_rate": (rows[0]["weighted_win_rate"] if rows else None),
              "coverage_70": (rows[0]["coverage_70"] if rows else None),
              "coverage_70_count": (rows[0]["coverage_70_count"] if rows else None),
+             "overfit_warnings": overfits,
              "source": "holdout"}
     if rows:
         block["portfolio"] = select_portfolio(rows, defenders,

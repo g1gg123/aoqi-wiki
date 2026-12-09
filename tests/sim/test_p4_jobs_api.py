@@ -511,11 +511,18 @@ def test_frontend_static_registration(server):
 # ---------------------------------------------------------------- Phase 2：P2-5 holdout / 基线透传
 
 def test_validate_recommend_payload_holdout_defaults_to_zero():
-    """P2-5：线上默认 holdout_seeds=0（不增加默认耗时），baseline 为空。"""
+    """P2-5：未传 holdout_seeds 时**不写死 0**（2026-12-09 起继承 preset 默认值）。
+
+    口径变化：旧行为是「未传 → 0」，于是 Web 端永远没有独立验证集；新行为是
+    「未传 → None（继承求解器 preset：standard 10 / deep 16 / fast 0）」、
+    「显式传 0 → 真的关闭」。越界仍然 400（见下一条用例）。
+    """
     params = rj.validate_recommend_payload({})
-    assert params["holdout_seeds"] == 0
+    assert params["holdout_seeds"] is None, "未传时应继承 preset 默认值，而不是写死 0"
     assert params["baseline_codes"] == []
     assert params["baseline_file"] is None
+    # 显式 0 仍然表示「关闭」，必须原样透传
+    assert rj.validate_recommend_payload({"holdout_seeds": 0})["holdout_seeds"] == 0
 
 
 def test_validate_recommend_payload_accepts_holdout_and_baselines():

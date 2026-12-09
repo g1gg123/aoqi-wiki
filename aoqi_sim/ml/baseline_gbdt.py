@@ -1062,20 +1062,65 @@ def read_metadata(model_dir):
         return None
 
 
+#: 硬验收线（2026-12-09）：门禁除了「不比旧模型差」，还必须**达到可用门槛**。
+#:
+#: 依据（`models/gbdt/report.md` 实测）：`spearman_overall` 测试集 0.5573 < 0.70、
+#: `top20_recall_in_top15pct` 0.5912 < 0.80，代理模型根本不可用，但旧门控只比新旧、
+#: 仍然 `saved_and_rotated`——报告里于是看不出「这模型其实没上线」。
+#:
+#: 未达标时默认**不覆写生产模型**，写 `not_saved_unmet_acceptance`；`force=True`（CLI 的
+#: `--force-save` / `--force`）是唯一的显式逃生口。
+ACCEPTANCE_SPEARMAN = 0.70
+ACCEPTANCE_TOP20_RECALL = 0.80
+
+
+def acceptance_of(metadata):
+    """模型 metadata → 硬验收线检查 `{passed, spearman_overall, top20_recall, failures}`。
+
+    任一项缺失按**不达标**处理（拿不到证据不算通过），并把缺项写进 `failures`。
+    """
+    spearman = _metric_of(metadata, "spearman_overall")
+    recall = _metric_of(metadata, "top20_recall_in_top15pct")
+    failures = []
+    if spearman is None or float(spearman) < float(ACCEPTANCE_SPEARMAN):
+        failures.append("spearman_overall=%s < %.2f"
+                        % ("None" if spearman is None else "%.4f" % spearman,
+                           float(ACCEPTANCE_SPEARMAN)))
+    if recall is None or float(recall) < float(ACCEPTANCE_TOP20_RECALL):
+        failures.append("top20_recall_in_top15pct=%s < %.2f"
+                        % ("None" if recall is None else "%.4f" % recall,
+                           float(ACCEPTANCE_TOP20_RECALL)))
+    return {"passed": not failures, "spearman_overall": spearman,
+            "top20_recall_in_top15pct": recall, "failures": failures,
+            "acceptance_spearman": float(ACCEPTANCE_SPEARMAN),
+            "acceptance_top20_recall": float(ACCEPTANCE_TOP20_RECALL)}
+
+
 def save_with_gate(surrogate, out_dir, force=False, gate_tolerance=DEFAULT_GATE_TOLERANCE,
-                   gate_metric="spearman_overall", progress=None):
+                   gate_metric="spearman_overall", progress=None,
+                   enforce_acceptance=True, force_save=None):
     """验证集门控落盘：好模型写 latest，旧 latest 轮换成 prev（只留 1 份）。
 
     规则（对应设计文档 §6 / §7.1 的「自动回滚，绝不覆盖好模型」）：
 
     1. out_dir/latest 不存在：直接写 latest（无 prev）；
-    2. 新的 gate_metric 明显低于旧 latest（差值 > gate_tolerance）且没给 force：
+    2. **硬验收线未达标**（`spearman_overall < 0.70` 或 `top20_recall_in_top15pct < 0.80`）
+       且没给 `force`：**拒绝覆盖**，返回 {"saved": False,
+       "reason": "not_saved_unmet_acceptance", ...}；`enforce_acceptance=False` 可显式关闭
+       （单测/对照用），`force=True` / `force_save=True` 是逃生口
+       （对应 CLI 的 `--force`；`--force-save` 是同一个语义的别名）；
+    3. 新的 gate_metric 明显低于旧 latest（差值 > gate_tolerance）且没给 force：
        **拒绝覆盖**，返回 {"saved": False, "reason": "regressed", ...}，latest 原样保留；
-    3. 否则：旧 latest（如果存在）整体轮换成 prev，新的写进 latest。
+    4. 否则：旧 latest（如果存在）整体轮换成 prev，新的写进 latest。
 
     先写临时目录再 os.replace，所以中途失败不会留下半份 latest。
     """
     progress = progress or (lambda *_a, **_k: None)
+    # `--force-save` 的库级别名（2026-12-09）：CLI（`tools/ml_train.py`）沿用既有的
+    # `--force` 开关，但调用方/脚本用 `--force-save` 这个词表达同一件事，所以这里
+    # 同时接受 `force_save=True`——两个名字都只做一件事：**显式绕过验收线**。
+    if force_save is not None:
+        force = bool(force) or bool(force_save)
     out_dir = os.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
     latest_dir = os.path.join(out_dir, LATEST_DIRNAME)
@@ -1089,7 +1134,18 @@ def save_with_gate(surrogate, out_dir, force=False, gate_tolerance=DEFAULT_GATE_
     decision = {"out_dir": out_dir, "latest": latest_dir, "prev": prev_dir,
                 "gate_metric": gate_metric, "gate_tolerance": float(gate_tolerance),
                 "new_metric": new_value, "old_metric": old_value, "force": bool(force),
-                "rotated": False, "saved": False, "reason": None}
+                "rotated": False, "saved": False, "reason": None,
+                "acceptance": None}
+    # 硬验收线（2026-12-09）：先看「这个模型能不能用」，再看「是不是比旧的好」。
+    if enforce_acceptance and not force:
+        acceptance = acceptance_of(new_metadata)
+        decision["acceptance"] = acceptance
+        if not acceptance["passed"]:
+            decision["reason"] = "not_saved_unmet_acceptance"
+            shutil.rmtree(staging, ignore_errors=True)
+            progress("硬验收线未达标（%s），拒绝覆写生产模型（--force-save 可强制）"
+                     % "；".join(acceptance["failures"]))
+            return decision
     if old_metadata is not None and old_value is not None and new_value is not None:
         if float(new_value) + float(gate_tolerance) < float(old_value) and not force:
             decision["reason"] = "regressed"
@@ -1134,6 +1190,7 @@ def rollback_to_prev(out_dir):
 
 
 __all__ = [
+    "ACCEPTANCE_SPEARMAN", "ACCEPTANCE_TOP20_RECALL", "acceptance_of",
     "AUX_PARAMS", "AUX_TARGETS", "BaseSurrogatePredictor", "DEFAULT_GATE_TOLERANCE",
     "DEFAULT_N_JOBS", "DEFAULT_N_MODELS", "GBDTSurrogate", "LATEST_DIRNAME",
     "METADATA_FILENAME", "MODEL_FORMAT_VERSION", "MODEL_TYPE", "PREV_DIRNAME",

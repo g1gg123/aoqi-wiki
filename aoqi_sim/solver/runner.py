@@ -53,6 +53,13 @@ SOLVER_ALIASES = ("pymoo", "pymoo_nsga2", "pymoo_ga")
 #: holdout 至少验证的套数（与 `recommend.HOLDOUT_TOP_N` 同口径）
 HOLDOUT_TOP_N = 10
 
+#: 过拟合告警的门槛（2026-12-09）：holdout 场次 >= 6 且「选型胜率 − holdout 胜率」>= 0.20。
+#:
+#: 为什么要有下限：holdout 只有 1–2 场时，一次胜负就能造成 50 个百分点的缺口，
+#: 拿它当「过拟合」就是噪音。6 场以上才允许喊。
+HOLDOUT_OVERFIT_MIN_SAMPLES = 6
+HOLDOUT_OVERFIT_GAP = 0.20
+
 #: 环境池热启动里「基础池」之外再做定向补充模板的锚点数（P1-9）。
 #:
 #: 基础池已经完整扫过 `capture/`（守阵迁移的主力来源），补几条代表锚点的**本人模板**
@@ -534,7 +541,7 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                  template_codes=(), template_file=None, allow_substitute=True,
                  zero_template=False, pop_size=None, n_gen=None, coarse_seeds=None,
                  fine_top_k=None, fine_seeds=None, refine_top_k=None, refine_seeds=None,
-                 seed_base=None, holdout_seeds=0, holdout_seed_start=1000, top=10,
+                 seed_base=None, holdout_seeds=None, holdout_seed_start=1000, top=10,
                  max_rounds=None, max_sim_calls=None, warm_ratio=None, rng_seed=None,
                  warm_screen=None, warm_screen_seeds=None, warm_screen_ratio=None,
                  history_size=None, progress=None, log=None, cache_dir=None,
@@ -548,6 +555,15 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
     参数口径与旧版报告保持一致（`context` / `opponent` / `capture_dir` /
     `scene_name` / `mode` / `bans` / `holdout_*` / `affix` / `workers` / 资源路径），
     另外多出求解器专属旋钮（`zero_template` / `pop_size` / `n_gen` / `max_sim_calls` …）。
+
+    三条 2026-12-09 的默认行为：
+
+    - `holdout_seeds=None`（默认）→ 继承 preset（standard 10 / deep 16 / fast 0）；
+      显式传 `0` 关闭，显式传其它正整数按传入值跑（与旧调用 100% 兼容）；
+    - `benchmark_dir=None`（默认）→ 自动探测 `<program_dir>/data/pvp_benchmarks`；
+      显式 `""` / `False` 关闭。目录可用时逐候选写 `real_feedback` 与
+      `effective_rank_score`（**纯模拟 `rank_score` 不改**，排序主键才用有效分）；
+    - 报告顶层写 `real_feedback_meta` 与 `roster_freshness`（背包快照 > 2 天时中文告警）。
     """
     log = log or (lambda *_a, **_k: None)
     progress = progress or (lambda *_a, **_k: None)
@@ -585,6 +601,9 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
         # `constraints_summary.mode` 会写 null，让人误以为没做模式约束。
         mode = arena_config.SCENE_MODES.get(scene_name)
     # ---- 资源配置 ----
+    # holdout 语义（2026-12-09）：`holdout_seeds=None` = **没显式传**，继承 preset 默认值
+    # （standard 10 颗 / deep 16 颗；fast 与 smoke 仍是 0）；显式传 `0` 一律关闭。
+    # 这样「显式 0」的单测与旧调用 100% 兼容，而默认调用第一次有了独立验证集。
     config = PymooSolverConfig.from_preset(
         preset, algorithm=("ga" if solver == "pymoo_ga" else "nsga2"),
         pop_size=pop_size, n_gen=n_gen, coarse_seeds=coarse_seeds, fine_top_k=fine_top_k,
@@ -740,6 +759,62 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
     except Exception as exc:                           # noqa: BLE001 - 搜索上下文可选
         warnings.append("搜索上下文不可用，算子退化为从零探索：%s" % (exc,))
         search_context = None
+    # ---- 真实战报先验（2026-12-09 接线：把死代码变成活链路）----
+    # `benchmark_dir=None` 时自动探测 `<program_dir>/data/pvp_benchmarks`（不存在就静默跳过）；
+    # 显式 `""` / `False` 关闭。目录里没有可用记录时 `table is None`，`prior_delta` 恒 0，
+    # 排序与旧版逐位相同——「未传/禁用 benchmarks_dir 时 prior_delta == 0.0」是硬契约。
+    feedback_table, feedback_meta = load_feedback_table(
+        program_dir=program_dir, benchmark_dir=benchmark_dir, base_of=mapping.base_of,
+        warnings=warnings)
+    # 顶层元信息统一口径（报告与验收都读这几个键，缺失写 0 而不是 None）
+    feedback_meta = dict(feedback_meta or ())
+    feedback_meta.setdefault("hits", 0)
+    feedback_meta.setdefault("gain_hits", 0)
+    feedback_meta.setdefault("loss_hits", 0)
+    feedback_meta.setdefault("matches", {})
+    feedback_meta.setdefault("prior_gain", 0.0)
+    feedback_meta.setdefault("prior_loss", 0.0)
+    feedback_cache = {}
+    primary_defender_uid = eval_mod_as_int(getattr(primary, "uid", None))
+    if primary_defender_uid is None:
+        primary_defender_uid = eval_mod_as_int((getattr(primary, "opponent", None) or {})
+                                               .get("uid"))
+
+    #: 同一个候选的排序键在一轮求解里会被算多次（粗筛/精筛/定序各一次），
+    #: `real_feedback_meta` 必须**按候选去重记账**，否则「命中条数」只是一个调用次数。
+    counted = set()
+
+    def rank_hook(item, row):
+        """排序前把**真实战报先验**写进行字段（不碰纯模拟 rank_score）。
+
+        - `row["real_feedback"]`：`{match, real_wins, real_losses, prior_delta}`；
+        - `row["effective_rank_score"]`：`纯模拟 rank_score + prior_delta`（排序主键）。
+        """
+        hits = eval_mod.attach_real_feedback(
+            [row], feedback_table, defender_uid=primary_defender_uid,
+            base_of=mapping.base_of, cache=feedback_cache)
+        mark = str(row.get("signature") or "")
+        if hits.get("hits") and mark not in counted:
+            counted.add(mark)
+            feedback_meta["hits"] = int(feedback_meta.get("hits") or 0) + int(hits["hits"])
+            feedback_meta["gain_hits"] = (int(feedback_meta.get("gain_hits") or 0)
+                                          + int(hits.get("gain_hits") or 0))
+            feedback_meta["loss_hits"] = (int(feedback_meta.get("loss_hits") or 0)
+                                          + int(hits.get("loss_hits") or 0))
+            matches = feedback_meta.setdefault("matches", {})
+            for name, count in (hits.get("matches") or {}).items():
+                matches[name] = int(matches.get(name) or 0) + int(count)
+            feedback_meta["prior_gain"] = round(
+                float(feedback_meta.get("prior_gain") or 0.0)
+                + float(hits.get("prior_gain") or 0.0), 6)
+            feedback_meta["prior_loss"] = round(
+                float(feedback_meta.get("prior_loss") or 0.0)
+                + float(hits.get("prior_loss") or 0.0), 6)
+        payload = item.get("score")
+        if payload is not None:
+            item["real_feedback"] = dict(row.get("real_feedback") or {})
+            item["effective_rank_score"] = row.get("effective_rank_score")
+
     # ---- 进化 ----
     run = None
     try:
@@ -747,7 +822,7 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                     search_context=search_context, scorer=scorer, defenders=specs,
                     heldout=lambda rows, seeds: _holdout_block(
                         scorer, objective, rows, seeds, config),
-                    progress=progress, log=log)
+                    progress=progress, log=log, rank_hook=rank_hook)
     finally:
         scorer.close()
     timings.update(run.timings)
@@ -756,7 +831,8 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                    counter_tags, warm_stats, affix, affix_locked, mode, mode_rule,
                    effective_bans, meta, warnings, timings, top, started,
                    affix_source=affix_source, core_prior=core_prior,
-                   core_prior_meta=core_prior_meta, anti_tank_mode=anti_tank_mode)
+                   core_prior_meta=core_prior_meta, anti_tank_mode=anti_tank_mode,
+                   feedback_meta=feedback_meta)
 
 # ---------------------------------------------------------------- 基因 → 阵型代码
 
@@ -900,10 +976,20 @@ def core_prior_weights(src, roster, benchmark_dir=None, capture_dir=None, mappin
             records = _read_experience_records(experience_dir)
             meta["experience_records"] = len(records)
             wanted_mode = str(mode or "").strip() or None
+            # 防自我强化（2026-12-09）：真实战报里「同一组主精灵 0 胜且有败绩」的组合
+            # 不再从经验池正向加权——「模拟满分、实战败」的阵不能污染下一轮先验。
+            real_feedback = _real_feedback_by_bases(
+                program_dir=program_dir, benchmark_dir=benchmark_dir,
+                base_of=base_of, mode=mode)
+            if real_feedback:
+                meta["experience_real_feedback"] = len(real_feedback)
             used = 0
             for record in records:
-                row = _experience_attacker_row(record, wanted_mode)
+                row = _experience_attacker_row(record, wanted_mode,
+                                               real_feedback=real_feedback)
                 if row is None:
+                    meta["experience_killed"] = (eval_mod_as_int(meta.get("experience_killed"))
+                                                 or 0) + 1
                     continue
                 factor = row["factor"]
                 used += 1
@@ -1013,6 +1099,94 @@ def _default_benchmark_dir(program_dir=None, benchmark_dir=None):
     return candidate
 
 
+def _resolve_feedback_dir(program_dir=None, benchmark_dir=None):
+    """真实战报目录：`None` 时自动探测默认值，显式 `""` / `False` 时**关闭**。
+
+    语义（2026-12-09 硬约束）：
+
+    - `benchmark_dir is None`：自动探测 `<program_dir>/data/pvp_benchmarks`（没有 index.json 就是
+      None，静默跳过、不报错）；
+    - `benchmark_dir == ""` 或 `False`：调用方**显式关闭**，绝不悄悄回落到默认目录；
+    - 其余按传入路径（不存在同样静默跳过）。
+    """
+    if benchmark_dir is False or (isinstance(benchmark_dir, str) and not benchmark_dir.strip()):
+        return None
+    return _default_benchmark_dir(program_dir=program_dir, benchmark_dir=benchmark_dir)
+
+
+#: `_real_feedback_by_bases` 的进程内缓存（同一进程多次求解不要重复建表）。
+#: 键 = (目录, 模式)，值 = ({bases_tuple: {real_wins, real_losses}}, 元信息)。
+_REAL_FEEDBACK_CACHE = {}
+
+
+def _real_feedback_by_bases(program_dir=None, benchmark_dir=None, base_of=None, mode=None,
+                            warnings=None):
+    """真实战报 → `{(主精灵本体元组): {real_wins, real_losses}}`（经验池过滤用）。
+
+    与 `feedback_for` 的**候选级**查询不同，这里是**组合级**索引：经验池记录只有一组主精灵
+    （没有完整阵型），所以按 `lineup` 层（同守阵、同主精灵组合）的战绩判断「这套本体组合在
+    真实战报里是不是 0 胜」。目录不可用 / 没有记录时返回 `{}`（零行为变化）。
+    """
+    from .. import recommend_eval as eval_mod
+
+    directory = _resolve_feedback_dir(program_dir=program_dir, benchmark_dir=benchmark_dir)
+    if not directory:
+        return {}
+    key = (directory, str(mode or ""))
+    cached = _REAL_FEEDBACK_CACHE.get(key)
+    if cached is not None:
+        return dict(cached)
+    table = load_feedback_table(program_dir=program_dir, benchmark_dir=benchmark_dir,
+                                base_of=base_of, warnings=warnings)[0]
+    out = {}
+    if isinstance(table, dict):
+        for (_uid, bases), bucket in (table.get("lineup") or {}).items():
+            if not isinstance(bucket, dict) or not isinstance(bases, str) or not bases:
+                continue
+            try:
+                combo = tuple(sorted(int(chunk) for chunk in bases.split(",") if chunk.strip()))
+            except (TypeError, ValueError):
+                continue
+            if not combo:
+                continue
+            entry = out.setdefault(combo, {"real_wins": 0, "real_losses": 0})
+            entry["real_wins"] += max(0, int(bucket.get("wins") or 0))
+            entry["real_losses"] += max(0, int(bucket.get("losses") or 0))
+    _REAL_FEEDBACK_CACHE[key] = dict(out)
+    if len(_REAL_FEEDBACK_CACHE) > 4:
+        for stale in list(_REAL_FEEDBACK_CACHE)[:-2]:
+            _REAL_FEEDBACK_CACHE.pop(stale, None)
+    return out
+
+
+def load_feedback_table(program_dir=None, benchmark_dir=None, base_of=None, warnings=None):
+    """建真实战报先验表（`recommend_eval.load_real_feedback` 的薄包装，绝不抛）。
+
+    返回 `(table, meta)`；`table` 为 None 表示「本次没有真实战报来源」，调用方必须**继续走纯
+    模拟口径**（`prior_delta` 恒 0），而不是报错或猜一个先验。
+    """
+    from .. import recommend_eval as eval_mod
+
+    directory = _resolve_feedback_dir(program_dir=program_dir, benchmark_dir=benchmark_dir)
+    meta = {"dir": directory, "available": False, "reason": None}
+    if not directory:
+        meta["reason"] = "disabled" if benchmark_dir is False or (
+            isinstance(benchmark_dir, str) and not benchmark_dir.strip()) else "no_benchmark_dir"
+        return None, meta
+    try:
+        table = eval_mod.load_real_feedback(benchmarks_dir=directory, base_of=base_of,
+                                            warnings=warnings)
+    except Exception as exc:                       # noqa: BLE001 - 先验是可选增强来源
+        meta["reason"] = "%s：%s" % (type(exc).__name__, exc)
+        return None, meta
+    if not table:
+        meta["reason"] = "no_usable_records"
+        return None, meta
+    meta["available"] = True
+    meta.update(dict(table.get("meta") or {}))
+    return table, meta
+
+
 def _default_capture_dir():
     """仓库默认的 `capture/` 目录（热启动候选来源 B 的兜底路径）。
 
@@ -1035,6 +1209,13 @@ EXPERIENCE_MAX_DRAW_RATE = 0.15
 #: 速杀因子区间：`avg_rounds` 越短越「速杀」，因子在 [0.6, 1.4] 之间线性插值。
 EXPERIENCE_SPEED_REF_ROUNDS = 20.0
 EXPERIENCE_SPEED_FACTOR_RANGE = (0.6, 1.4)
+#: 经验池「模拟自己就演过团灭局」的权重衰减（2026-12-09 防自我强化）。
+#:
+#: 依据：`bi_44885164545` / `bi_44902333528` 两场实战败局的主候选都是「模拟 96.7%、
+#: `worst_alive == 0`」。`sim_stats.worst_alive == 0` 说明模拟器自己就跑出过被团灭的一局，
+#: 这种记录不该和「最差一局还活着 6 只」的记录同权喂回先验池——**打折而非拉黑**：
+#: 团灭可能是种子运气，仍保留一半的探索价值。
+EXPERIENCE_WIPE_DECAY = 0.5
 
 #: **守阵环境的次级参考先验**（2026-12-09 去职业化口径）。
 #:
@@ -1086,7 +1267,7 @@ def _read_experience_records(experience_dir):
     return list(logger.read_records() or ())
 
 
-def _experience_attacker_row(record, wanted_mode=None):
+def _experience_attacker_row(record, wanted_mode=None, real_feedback=None):
     """一条经验池记录 → 可用的攻阵先验行（不可用时返回 None）。
 
     过滤口径（**必须有真实胜场，且不是拖出来的**）：
@@ -1097,8 +1278,15 @@ def _experience_attacker_row(record, wanted_mode=None):
       用 `avg_rounds` 反推「有没有拖满」：`avg_rounds >= 0.75 × 20` 视为高平局。
     - `mode` 兼容：记录 mode 为空视为兼容（老数据），否则必须与当前模式相同。
 
+    **防自我强化（2026-12-09）**：经验池只记「模拟结果」，于是「模拟满分 / 实战败」的阵容会
+    被反复当成正向先验喂回去（今日 176 条记录里 99 条 `win_rate >= 0.6`）。两条打折：
+
+    - `sim_stats.worst_alive == 0`（模拟自己就演过团灭局）：权重 × `EXPERIENCE_WIPE_DECAY`；
+    - `real_feedback`（可选 dict，键 `(mode, bases, ...)` → `{real_wins, real_losses}`）里
+      同一组主精灵**0 胜且有败绩**：直接跳过，不再从经验池正向加权。
+
     返回 `{"bases": [本体...], "factor": {...}}`；`factor.weight` 是
-    `win_rate × 速杀因子`，速杀因子由 `avg_rounds` 线性映射到 [0.6, 1.4]。
+    `win_rate × 速杀因子（× 团灭衰减）`，速杀因子由 `avg_rounds` 线性映射到 [0.6, 1.4]。
     """
     if not isinstance(record, dict):
         return None
@@ -1145,9 +1333,27 @@ def _experience_attacker_row(record, wanted_mode=None):
         speed_factor = 1.0
     speed_kill = bool(float(avg_rounds or 0.0) <= 0.5 * EXPERIENCE_SPEED_REF_ROUNDS) \
         if isinstance(avg_rounds, (int, float)) and not isinstance(avg_rounds, bool) else False
+    # ---- 防自我强化 1：模拟自己就演过团灭局 → 权重打折（不是拉黑，仍保留探索价值）----
+    worst_alive = stats.get("worst_alive")
+    wipe_decay = 1.0
+    if isinstance(worst_alive, (int, float)) and not isinstance(worst_alive, bool) \
+            and float(worst_alive) <= 0.0:
+        wipe_decay = float(EXPERIENCE_WIPE_DECAY)
+    # ---- 防自我强化 2：真实战报里 0 胜且有败绩的组合 → 不再从经验池正向加权 ----
+    real = None
+    if isinstance(real_feedback, dict):
+        real = real_feedback.get(tuple(sorted(bases)))
+        if real is None:
+            real = real_feedback.get(tuple(bases))
+    if isinstance(real, dict):
+        real_wins = eval_mod_as_int(real.get("real_wins")) or 0
+        real_losses = eval_mod_as_int(real.get("real_losses")) or 0
+        if real_wins <= 0 and real_losses > 0:
+            return None
     return {"bases": bases,
             "factor": {"win_rate": float(win_rate), "speed_factor": float(speed_factor),
-                       "weight": float(win_rate) * float(speed_factor),
+                       "wipe_decay": float(wipe_decay),
+                       "weight": float(win_rate) * float(speed_factor) * float(wipe_decay),
                        "speed_kill": speed_kill}}
 
 
@@ -1333,13 +1539,52 @@ def _holdout_block(scorer, objective, rows, seeds, config):
             "avg_rounds": result.avg_rounds,
             "errors": int(result.errors or 0),
             "rank_score": float(result.rank_score or 0.0),
+            # 2026-12-09 增强：holdout 阶段同时写出「最差一局还剩几只」「被团灭比例」与
+            # `overfit_gap`（选型种子胜率 − holdout 胜率），供过拟合告警直接读。
+            "worst_alive": result.stats.get("worst_alive"),
+            "wipe_rate": result.stats.get("wipe_rate"),
+            "wipe_hits": result.stats.get("wipe_hits"),
+            "overfit_gap": None,
+            "overfit_warning": False,
             "formation_code": result.code,
             "signature": result.signature,
         }
+        # `selected_win_rate` = 该候选在**选型种子**上的胜率（进 holdout 之前的那份分数），
+        # `win_rate` = holdout 独立种子上的胜率；两者之差即 `overfit_gap`。
+        chosen = item.get("score")
+        selected_rate = (float(chosen.win_rate) if chosen is not None
+                         and isinstance(getattr(chosen, "win_rate", None), (int, float))
+                         else None)
         payload_rows.append(dict(stats[item.get("signature")],
                                  rank=item.get("rank"),
+                                 selected_win_rate=selected_rate,
                                  source=item.get("source")))
     rates = [payload_rows[index]["win_rate"] for index in range(min(3, len(payload_rows)))]
+    # 过拟合告警（2026-12-09）：拿**选型种子**上的胜率与 holdout 胜率对账。
+    # 口径：`overfit_gap = 选型 win_rate - holdout win_rate`；只有 holdout 场次 >= 6 且缺口
+    # >= 0.20 才写 `overfit_warning`（样本太少时不告警，绝不拿 1–2 场当结论）。
+    warnings = []
+    for row in payload_rows:
+        picked = (stats.get(row.get("signature")) or {})
+        chosen = (row.get("selected_win_rate"))
+        if not isinstance(chosen, (int, float)) or isinstance(chosen, bool):
+            continue
+        total_holdout = int(row.get("total") or 0)
+        gap = round(float(chosen) - float(row.get("win_rate") or 0.0), 6)
+        picked["overfit_gap"] = gap
+        note = None
+        if total_holdout >= HOLDOUT_OVERFIT_MIN_SAMPLES and gap >= HOLDOUT_OVERFIT_GAP:
+            picked["overfit_warning"] = True
+            note = ("候选 %s 疑似种子过拟合：选型种子胜率 %.1f%% / holdout 胜率 %.1f%%"
+                    "（缺口 %+.1f 个百分点，holdout %d 颗种子）"
+                    % (str(row.get("signature") or "")[:12], float(chosen) * 100.0,
+                       float(row.get("win_rate") or 0.0) * 100.0, gap * 100.0,
+                       total_holdout))
+        row["overfit_gap"] = gap
+        row["overfit_warning"] = bool(note)
+        if note:
+            warnings.append(note)
+    overfits = [row for row in payload_rows if row.get("overfit_warning")]
     block = {
         "enabled": True,
         "seeds": seeds,
@@ -1352,6 +1597,11 @@ def _holdout_block(scorer, objective, rows, seeds, config):
         "top1_win_rate": (payload_rows[0]["win_rate"] if payload_rows else None),
         "mean_top3_win_rate": (sum(rates) / float(len(rates)) if rates else None),
         "mean_top1_wilson_lower": (payload_rows[0]["wilson_lower"] if payload_rows else None),
+        # 过拟合审计（2026-12-09）：告警条数、最大缺口与逐条中文说明直接进 holdout 块
+        "overfit_warnings": overfits,
+        "overfit_gap_max": (max([float(row.get("overfit_gap") or 0.0) for row in payload_rows],
+                                default=0.0) if payload_rows else None),
+        "warnings": list(warnings or ()),
         "source": "holdout",
     }
     _ = eval_mod                                        # 口径来源标注（同源排序键）
@@ -1389,6 +1639,13 @@ def _recommendation(item, holdout_stats=None):
         "runaway_rate": float((score.runaway_rate if score is not None else 0.0) or 0.0),
         "unsupported_avg": float((score.unsupported_avg if score is not None else 0.0) or 0.0),
         "errors": int((score.errors if score is not None else 0) or 0),
+        # 2026-12-09 透传修复：这三项本来就由 `aggregate_runs` 算出来了（`ScoreResult` 也有），
+        # 但候选 payload 里**从来没写过**——于是经验池落盘只能拿到 None（今日 56/56 全空）。
+        # 根因不是「算不出来」，而是「没写到对外字段」。
+        "speed_margin": (score.speed_margin if score is not None else None),
+        "speed_risk": stats.get("speed_risk"),
+        "wipe_hits": stats.get("wipe_hits"),
+        "wipe_rate": stats.get("wipe_rate"),
         # anti-draw（2026-12-08）：平局率与破阵进度（报告/前端直接读，不用反推）
         "max_round_rate": float((score.max_round_rate if score is not None else 0.0) or 0.0),
         "progress_score": (score.progress_score if score is not None else None),
@@ -1410,15 +1667,25 @@ def _recommendation(item, holdout_stats=None):
     if holdout_stats:
         payload["holdout"] = {key: holdout_stats.get(key) for key in
                               ("wins", "total", "win_rate", "wilson_lower",
-                               "wilson_upper", "avg_rounds", "errors", "rank_score")
+                               "wilson_upper", "avg_rounds", "errors", "rank_score",
+                               # 2026-12-09：防团灭下限 + 过拟合缺口直接进候选的 holdout 块
+                               "worst_alive", "wipe_rate", "wipe_hits",
+                               "overfit_gap", "overfit_warning")
                               if key in holdout_stats}
+    # 真实战报先验（2026-12-09）：逐候选写清「这套阵以前打过没有」，让报告自描述。
+    # `rank_score` 仍是纯模拟值；`effective_rank_score` 才是排序主键。
+    if isinstance(item.get("real_feedback"), dict):
+        payload["real_feedback"] = dict(item["real_feedback"])
+    if isinstance(item.get("effective_rank_score"), (int, float)) \
+            and not isinstance(item.get("effective_rank_score"), bool):
+        payload["effective_rank_score"] = float(item["effective_rank_score"])
     return payload
 
 
 def _report(context, primary, specs, config, run, scorer, model, features, counter_tags,
             warm_stats, affix, affix_locked, mode, mode_rule, bans, meta, warnings,
             timings, top, started, affix_source="explicit", core_prior=None,
-            core_prior_meta=None, anti_tank_mode=False):
+            core_prior_meta=None, anti_tank_mode=False, feedback_meta=None):
     """把一次求解的产物整理成**旧版报告字段兼容**的结构化报告（前端/异步任务不用改）。
 
     `affix_source`：我方阵型加成的来源（`explicit` / `defender_same_as_attacker`），
@@ -1429,9 +1696,35 @@ def _report(context, primary, specs, config, run, scorer, model, features, count
     holdout = run.holdout or {"enabled": False, "seeds": [], "top": 0, "stats": {}, "rows": []}
     holdout_stats = holdout.get("stats") or {}
     ranked = list(run.candidates or ())
+    # 真实战报先验（2026-12-09）：候选的 `real_feedback` / `effective_rank_score` 已在
+    # `solve(..., rank_hook=)` 里写进排序行；这里补顶层元信息与**过拟合告警**。
+    feedback_meta = dict(feedback_meta or ())
+    feedback_meta.setdefault("available", False)
+    feedback_meta.setdefault("hits", 0)
+    if feedback_meta.get("hits"):
+        warnings = list(warnings or ())
+        warnings.append(
+            "真实战报先验已生效：%d 套候选命中历史战绩（%s），先验合计 %+.3f；"
+            "纯模拟 rank_score 未被改动，先验只进 effective_rank_score"
+            % (int(feedback_meta.get("hits") or 0),
+               "、".join("%s=%d" % (name, count) for name, count in
+                         sorted((feedback_meta.get("matches") or {}).items())) or "—",
+               float(feedback_meta.get("prior_gain") or 0.0)
+               + float(feedback_meta.get("prior_loss") or 0.0)))
+        if float(feedback_meta.get("prior_loss") or 0.0) < 0:
+            feedback_meta["has_real_loss_avoids"] = True
+            loss_count = int(feedback_meta.get("loss_hits") or 0) or 1
+            warnings.append(
+                "实战败局避坑：%d 套候选在真实战报里 0 胜（合计 %+.3f），已按先验下调排序键"
+                % (loss_count, float(feedback_meta.get("prior_loss") or 0.0)))
     top_n = max(0, int(top or 0))
     shown = ranked[:top_n] if top_n else ranked
     holdout_block = holdout if holdout.get("enabled") else None
+    if holdout.get("enabled") and holdout.get("warnings"):
+        warnings = list(warnings or ())
+        for note in holdout.get("warnings") or ():
+            if note not in warnings:
+                warnings.append(note)
     recommendations = []
     for item in shown:
         recommendations.append(_recommendation(item, holdout_stats.get(item.get("signature"))))
@@ -1539,6 +1832,10 @@ def _report(context, primary, specs, config, run, scorer, model, features, count
         "constraints_summary": constraints_summary,
         "evaluation": evaluation,
         "pareto_front": pareto_front,
+        # 真实战报先验的顶层元信息（命中条数 / 来源目录 / 是否有实战败局避坑提示）
+        "real_feedback_meta": dict(feedback_meta or ()),
+        # 背包快照新鲜度（2026-12-09）：`roster.json.generated_at` 距今 > 2 天时告警
+        "roster_freshness": _roster_freshness(context.get("roster"), warnings),
         "recommendations": recommendations,
         "top": recommendations,
         "rows": [_recommendation(item, holdout_stats.get(item.get("signature")))
@@ -1643,7 +1940,7 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
                banned_species=(), banned_heroes=(), banned_psychics=(), affix=None,
                template_codes=(), template_file=None, zero_template=False,
                coarse_seeds=None, fine_top_k=None, fine_seeds=None, seed_base=None,
-               holdout_seeds=0, holdout_seed_start=1000, top=10, max_rounds=None,
+               holdout_seeds=None, holdout_seed_start=1000, top=10, max_rounds=None,
                max_sim_calls=None, warm_ratio=None, rng_seed=None, iterations=None,
                batch_size=None, grid_dims=None, pop_size=None, n_gen=None,
                progress=None, log=None, cache_dir=None, program_dir=None,
@@ -2061,6 +2358,71 @@ def _anchor_affix(anchor, context, mode):
     return 0
 
 
+#: 背包快照「过期」阈值（天）：超过就把中文提醒追加进 warnings（2026-12-09）。
+#:
+#: 依据：今日 3 场真实战报的 `roster.json` 都是 3.84–3.85 天前的快照，
+#: 面板实测低估 6.9%（7588）与 10.2%（7397）——面板偏差直接改变模拟胜负，
+#: 但这条信息此前只在校准侧（`pvp_calibration._input_check_of`）出现，求解器完全不知道。
+ROSTER_STALE_DAYS = 2.0
+
+
+def roster_freshness(roster, now=None):
+    """背包快照新鲜度 → `{age_days, generated_at, stale, source, note}`（只读、绝不抛）。
+
+    时间基准优先级：`roster["generated_at"]`（ISO 字符串）→ 其 mtime 兜底（`source="mtime"`）。
+    都不拿不到时 `age_days=None, stale=False`（不猜、不误报）。
+    """
+    data = roster if isinstance(roster, dict) else {}
+    generated = data.get("generated_at") or data.get("generatedAt")
+    source = "generated_at"
+    stamp = None
+    if isinstance(generated, str) and generated.strip():
+        try:
+            stamp = datetime.datetime.fromisoformat(generated.strip())
+        except ValueError:
+            stamp = None
+    if stamp is None:
+        path = data.get("path") or data.get("roster_path")
+        if isinstance(path, str) and os.path.isfile(path):
+            try:
+                stamp = datetime.datetime.fromtimestamp(os.path.getmtime(path))
+                source = "mtime"
+            except OSError:
+                stamp = None
+    if stamp is None:
+        return {"age_days": None, "generated_at": generated if isinstance(generated, str) else None,
+                "stale": False, "source": None, "note": None}
+    moment = now or datetime.datetime.now()
+    if (stamp.tzinfo is None) != (moment.tzinfo is None):
+        stamp = stamp.replace(tzinfo=None)
+        moment = moment.replace(tzinfo=None)
+    age_days = (moment - stamp).total_seconds() / 86400.0
+    stale = bool(age_days > float(ROSTER_STALE_DAYS))
+    return {"age_days": round(float(age_days), 2),
+            "generated_at": (generated if isinstance(generated, str)
+                             else stamp.isoformat(timespec="seconds")),
+            "stale": stale, "source": source,
+            "note": ("背包快照已过期 %.1f 天（%s），面板可能存在偏差，建议重新抓取最新背包"
+                     % (age_days, stamp.date().isoformat())) if stale else None}
+
+
+def _roster_freshness(roster, warnings=None):
+    """`roster_freshness` + 把过期提醒追加进 warnings（中文、可读、不阻断求解）。"""
+    block = roster_freshness(roster)
+    note = block.get("note")
+    if note and isinstance(warnings, list) and note not in warnings:
+        warnings.append(note)
+    return block
+
+
+def _holdout_of(cfg):
+    """池求解预算 dict → 生效的 holdout 种子数（`None` 时取引擎配置里的真实值）。"""
+    value = (cfg or {}).get("holdout_seeds")
+    if value is None:
+        value = int(getattr((cfg or {}).get("engine"), "holdout_seeds", 0) or 0)
+    return int(value or 0)
+
+
 def _pool_config(backend, preset, anchor_size, portfolio_size, coarse_seeds, fine_top_k,
                  fine_seeds, seed_base, holdout_seeds, holdout_seed_start, zero_template,
                  warm_ratio, rng_seed, max_rounds, max_sim_calls, workers, iterations,
@@ -2077,7 +2439,9 @@ def _pool_config(backend, preset, anchor_size, portfolio_size, coarse_seeds, fin
            "portfolio_size": int(portfolio_size if portfolio_size is not None else 3),
            "max_rounds": max_rounds, "zero_template": bool(zero_template),
            "seed_base": int(seed_base or 0),
-           "holdout_seeds": int(holdout_seeds or 0),
+           # holdout_seeds=None（没显式传）时不写进 cfg，交给 `from_preset` 用预设默认值；
+           # 显式给 0（或任何整数）时按传入值覆盖——「显式 0 关闭」因此 100% 可复现。
+           "holdout_seeds": (None if holdout_seeds is None else int(holdout_seeds or 0)),
            "holdout_seed_start": int(holdout_seed_start if holdout_seed_start is not None
                                      else 1000),
            "rng_seed": int(42 if rng_seed is None else rng_seed)}
@@ -2286,7 +2650,7 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
                    "coarse_seeds": int(cfg["coarse_seeds"]),
                    "fine_top_k": int(cfg["fine_top_k"]),
                    "fine_seeds": int(cfg["fine_seeds"]),
-                   "holdout_seeds": int(cfg["holdout_seeds"]),
+                   "holdout_seeds": _holdout_of(cfg),
                    "seed_base": int(cfg["seed_base"]),
                    "zero_template": bool(cfg["zero_template"]),
                    "iterations": int(getattr(cfg["engine"], "iterations", 0)),
@@ -2360,7 +2724,7 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
                    "portfolio_size": int(cfg["portfolio_size"]),
                    "anchor_size": int(cfg["anchor_size"]),
                    "zero_template": bool(cfg["zero_template"]),
-                   "holdout_seeds": int(cfg["holdout_seeds"]),
+                   "holdout_seeds": _holdout_of(cfg),
                    "holdout_seed_start": int(cfg["holdout_seed_start"]),
                    "max_rounds": cfg["max_rounds"],
                    "max_sim_calls": cfg["max_sim_calls"],
@@ -2378,6 +2742,8 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
         "recommendations": [_pool_row(item, specs, model=model) for item in shown],
         "portfolio": portfolio_block,
         "holdout": holdout,
+        # 背包快照新鲜度（2026-12-09）：池求解同样要告警（面板偏差对扫榜影响一样大）
+        "roster_freshness": _roster_freshness(context.get("roster"), warnings),
         "coverage_summary": _coverage_summary(portfolio_block, ranking),
         "search": dict(run.get("search_stats") or {}),
         "export": [row.get("formation_code") for row in ranking
@@ -2457,6 +2823,12 @@ def _pool_row(item, specs, model=None):
         "max_round_rate": float((score.max_round_rate if score is not None else 0.0) or 0.0),
         "progress_score": (score.progress_score if score is not None else None),
         "shaping_bonus": float((score.shaping_bonus if score is not None else 0.0) or 0.0),
+        # 2026-12-09 透传修复：速度裕度 / 团灭证据同样写进环境池排行行（此前只进 stats）
+        "speed_margin": (score.speed_margin if score is not None else None),
+        "speed_risk": stats.get("speed_risk"),
+        "wipe_hits": stats.get("wipe_hits"),
+        "wipe_rate": stats.get("wipe_rate"),
+        "worst_alive": (score.worst_alive if score is not None else None),
         "draw_rate": float(metrics.get("draw_rate") or 0.0),
         "weighted_progress": metrics.get("weighted_progress"),
         "matchups": _matchup_rows_full(metrics.get("wins_per_defender") or ()),

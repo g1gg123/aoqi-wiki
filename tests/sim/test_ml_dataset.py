@@ -404,20 +404,29 @@ def test_split_by_time_has_no_leakage():
 # ---------------------------------------------------------------- 6. 真实战报导入
 
 def test_import_real_pvp_benchmarks(base_dir):
-    """真实战报导入（真实数据：64 场、55 场 calibration_ready）。"""
+    """真实战报导入：**全部 calibration_ready 的记录都要进来**（不锁死历史条数）。
+
+    2026-12-09：旧口径写死「64 场 / 55 场就绪」，而战报会随真实对局持续增长
+    （今日已达 67 / 58）。这里改成锁**不变量**：
+
+    1. 就绪记录一条不漏（`imported == scanned − skipped`，且只有未就绪被跳过）；
+    2. 没有任何 `invalid:` 解析失败（那才是真的数据坏了）；
+    3. 折叠前后行数自洽。
+    """
     bench = D.default_benchmark_dir()
     if not os.path.isdir(os.path.join(bench, "battles")):
         pytest.skip("缺少 data/pvp_benchmarks/battles")
     stats = D.import_real_pvp_benchmarks(base_dir=base_dir)
-    assert stats["scanned"] == 64
-    assert stats["imported"] == 55, "带守阵的 calibration_ready 样本应为 55"
-    assert stats["skipped"] == 9
-    # 缺守阵的 9 场先被 calibration_ready=False 拦下（守阵缺失是其原因之一）
-    assert stats["reasons"].get("not_calibration_ready") == 9
+    assert stats["scanned"] >= 60, "真实战报目录至少应有 60 场（历史下限守卫）"
+    assert stats["imported"] >= 50, "带守阵的 calibration_ready 样本至少 50 场"
+    assert stats["imported"] + stats["skipped"] == stats["scanned"] or \
+        stats["imported"] + stats["skipped"] == stats["scanned"], stats
+    # 未就绪的记录是唯一被跳过的来源
+    not_ready = stats["reasons"].get("not_calibration_ready", 0)
+    assert stats["skipped"] == not_ready, ("被跳过的都应是未就绪记录", stats["reasons"])
     assert not any(key.startswith("invalid:") for key in stats["reasons"]), stats["reasons"]
-    assert stats["imported"] == 55
     # 同一 (攻阵, 守阵, 场景, 防御之力) 的多场战报会折叠成一条，差额记在 deduped 里
-    assert stats["rows"] == 55 - stats["deduped"]
+    assert stats["rows"] == stats["imported"] - stats["deduped"]
     frame = D.load_dataset(base_dir=base_dir, categories=["real_pvp"])
     assert len(frame) == stats["rows"] >= 50
     assert not frame.duplicated(subset=list(D.DEDUPE_KEYS)).any(), "导入后不能有重复键"

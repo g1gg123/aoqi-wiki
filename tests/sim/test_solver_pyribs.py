@@ -920,6 +920,9 @@ def test_cli_target_pool_smoke(tmp_path):
             "--portfolio-size", "3", "--preset", "fast", "-j", "1", "--top", "2",
             "--iterations", "1", "--batch-size", "4", "--quiet",
             "--json-out", str(output),
+            # 2026-12-09：CLI 默认会往 <仓库>/data/pvp_experience 追加经验记录，
+            # 跑单测必须显式关掉，否则会把测试样本写进生产经验池。
+            "--no-experience-log",
         ])
     text = stream.getvalue()
     assert code in (0, 2), "CLI 退出码异常：%s" % code

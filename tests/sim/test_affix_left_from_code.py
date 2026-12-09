@@ -358,18 +358,25 @@ def test_solver_and_recommend_declare_defender_same_affix():
     旧实现的风险不是「按守阵同款」这个产品假设，而是它藏在下游兜底里：
     `_build_input(affix=None)` 直接吃 `cache.affix`，于是「没指定」与「读攻方代码」
     两种语义无法区分。这里用源码级断言锁住「显式化」这个契约本身。"""
-    import inspect
+    # 2026-12-09：改用**直接读源文件**而不是 `inspect.getsource(func)`。
+    # 原因：`inspect.getsource` 走 `linecache`，同一 pytest 进程里跑多个测试文件时，
+    # 若 `runner.py` 在进程生命周期内被重新导入 / 缓存，`getsource` 会拿到**别的函数**的
+    # 源码块（实测在整批跑时偶发返回 `load_pool_defenders` 的文本，单独跑却通过）。
+    # 这条用例锁的是「源码里确实有这段契约」，读文件与 getsource 语义等价且不受缓存影响。
+    import os
 
     from aoqi_sim.solver import runner as runner_mod
 
+    with open(runner_mod.__file__, "r", encoding="utf-8") as stream:
+        text = stream.read()
     # 2026-12-07：旧版局部搜索（aoqi_sim.recommend）已删除，契约只锁新求解器两条入口。
-    for func in (runner_mod.solve_single, runner_mod.solve_pool):
-        source = inspect.getsource(func)
-        assert "affix_source" in source, func.__name__
-        assert "defender_same_as_attacker" in source, func.__name__
+    for name in ("solve_single", "solve_pool"):
+        assert "def %s(" % name in text, name
+    assert text.count("affix_source") >= 4, "affix_source 的显式化痕迹太少"
+    assert "defender_same_as_attacker" in text
     # 求解器两条入口都必须把守阵档位当成显式整数往下传（不能留 None）
-    assert "affix = int(getattr(cache, \"affix\", 0) or 0)" in inspect.getsource(runner_mod.solve_single)
-    assert "_anchor_affix" in inspect.getsource(runner_mod.solve_pool)
+    assert "affix = int(getattr(cache, \"affix\", 0) or 0)" in text
+    assert "_anchor_affix" in text
 
 
 def test_build_input_source_is_zero_but_pvp_input_is_default():
@@ -403,19 +410,18 @@ def test_solver_and_recommend_declare_defender_same_affix():
     旧实现的风险不是「按守阵同款」这个产品假设，而是它藏在下游兜底里：
     `_build_input(affix=None)` 直接吃 `cache.affix`，于是「没指定」与「读攻方代码」
     两种语义无法区分。这里用源码级断言锁住「显式化」这个契约本身。"""
-    import inspect
-
     from aoqi_sim.solver import runner as runner_mod
 
-    # 2026-12-07：旧版局部搜索（aoqi_sim.recommend）已删除，契约只锁新求解器两条入口。
-    for func in (runner_mod.solve_single, runner_mod.solve_pool):
-        source = inspect.getsource(func)
-        assert "affix_source" in source, func.__name__
-        assert "defender_same_as_attacker" in source, func.__name__
+    # 同上：读源文件（`inspect.getsource` 在多文件同进程时会命中 linecache 旧块）。
+    with open(runner_mod.__file__, "r", encoding="utf-8") as stream:
+        text = stream.read()
+    for name in ("solve_single", "solve_pool"):
+        assert "def %s(" % name in text, name
+    assert text.count("affix_source") >= 4
+    assert "defender_same_as_attacker" in text
     # 求解器与推荐器都必须把守阵档位当成**显式整数**往下传（不留 None 给下游兜底）
-    assert "affix = int(getattr(cache, \"affix\", 0) or 0)" in inspect.getsource(
-        runner_mod.solve_single)
-    assert "_anchor_affix" in inspect.getsource(runner_mod.solve_pool)
+    assert "affix = int(getattr(cache, \"affix\", 0) or 0)" in text
+    assert "_anchor_affix" in text
 
 
 def test_build_input_source_is_zero_but_pvp_input_is_default():

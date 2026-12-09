@@ -100,6 +100,25 @@ SPEED_RISK_BEHIND = "behind"
 ERROR_PENALTY = 4.0            # 单场报错比例（errors / total）：强惩罚
 RUNAWAY_PENALTY = 1.5          # 刷分比例满额（与历史读数逐位一致）
 
+#: **防团灭尾风险**（wipe_risk，2026-12-09）：把「模拟自己演出来过的被团灭局」计入惩罚。
+#:
+#: 依据（2026-12-09 真实战报诊断）：`bi_44885164545`（雨谙）与 `bi_44902333528`（星舞月影）
+#: 两场实战败局的主候选都是「模拟胜率 96.7%、`worst_alive == 0`」——模拟器自己都跑出过被
+#: 团灭的一局，排序却把它当第 1/第 5 名。反向对照 `bi_44884877335` / `bi_44885229436`
+#: 两场胜局的主候选 `worst_alive == 6`，判对。这是本次诊断里信噪比最高的一条。
+#:
+#: 口径：
+#: - `wipe_hits` = 非报错场次里「`alive == 0` 且 `winner != 0`（我方判负）」的场次数；
+#: - 每 1 次团灭 = `WIPE_WINS_PER_HIT` 场胜率，封顶 `WIPE_CAP_WINS` 场；
+#: - **没有任何一场带 `alive` 证据时严格为 0**（不拿「缺数据」冒充「不会团灭」，也不反向误罚）；
+#: - 全胜局（`wipe_hits == 0`）严格为 0，缺 `alive` 的桩数据零扰动。
+#:
+#: 为什么是 0.5 场/次：它必须**小于一场真实胜负**（否则会压过胜率主信号），又要足以让
+#: 「96.7% + 团灭过」排到「96.7% + 没团灭」之后。30 颗种子下一次团灭约合 0.9 个 Wilson
+#: 百分点的量级，正好落在「胜率接近时才翻转排序」的区间。
+WIPE_WINS_PER_HIT = 0.5        # 每 1 次模拟团灭 = 0.5 场胜率
+WIPE_CAP_WINS = 2.0            # 团灭惩罚封顶 2 场胜率（4 次以上不再加倍）
+
 #: **破阵进度塑造分**（anti-draw，2026-12-08）：给「打满 20 回合平局」的 0 胜高原注入方向。
 #:
 #: 痛点：主流守阵普遍偏肉/高盾，拿守阵微调出来的攻阵极易陷入「盾打盾 -> 打满回合平局
@@ -382,6 +401,18 @@ def aggregate_runs(runs, speed_margin=None):
     stats["speed_risk"] = speed_risk_of(stats.get("speed_margin"))
     stats["worst_alive"] = min(alive_values) if alive_values else None
     stats["worst_rounds"] = max(round_values) if round_values else None
+    # 防团灭尾风险（2026-12-09）：非报错场次里「我方全灭且判负」的场次数。
+    # 口径严格区分「缺证据」与「没团灭」：没有任何一场带 `alive` 时
+    # `wipe_hits = 0` 且 `wipe_rate = None`（绝不用 0 冒充「确认没团灭」），
+    # 分母是**有 alive 样本的场次数**而不是总场次（报错场次没有终局快照）。
+    wipe_hits = sum(1 for row in ok
+                    if isinstance(row.get("alive"), (int, float))
+                    and not isinstance(row.get("alive"), bool)
+                    and row.get("alive") == 0
+                    and row.get("winner") is not None
+                    and row.get("winner") != 0)
+    stats["wipe_hits"] = int(wipe_hits)
+    stats["wipe_rate"] = (float(wipe_hits) / float(len(alive_values))) if alive_values else None
     stats["first_side_rate"] = (float(len(own_first)) / len(first_flags)) if first_flags else None
     rate = float(win_rate) if total else 0.0
     stats["win_rate_std"] = math.sqrt(rate * (1.0 - rate) / total) if total > 1 else 0.0
@@ -512,16 +543,34 @@ def stability_penalty(stats):
     max_round_hits = max(0.0, float(max_round_hits))
     runaway = min(1.0, _as_count(stats.get("runaway_rate")))
     step = one_win_step(total)
+    # 防团灭尾风险（2026-12-09）：wipe_hits 优先；只有比例时按「比例 × 总场次」推算；
+    # 两者都拿不到（老结果 / 桩数据缺 alive 字段）时严格为 0——**不猜**。
+    wipe_hits_value = stats.get("wipe_hits")
+    wipe_rate_value = stats.get("wipe_rate")
+    if isinstance(wipe_hits_value, (int, float)) and not isinstance(wipe_hits_value, bool):
+        wipe_hits = max(0.0, float(wipe_hits_value))
+    elif isinstance(wipe_rate_value, (int, float)) and not isinstance(wipe_rate_value, bool):
+        wipe_hits = max(0.0, float(wipe_rate_value) * float(total))
+    else:
+        wipe_hits = 0.0
     # REC-3-2：速度临界风险（`speed_risk == "borderline"` 时非零，其余恒 0）。
     # 这是**新增的显式分项**：`stability_penalty["speed_borderline"]` 直接进 total，
     # `rank_score == wilson_lower − stability_penalty.total` 的等式因此天然保持成立。
     speed_margin = stats.get("speed_margin")
     speed_borderline = speed_borderline_penalty(speed_margin)
+    # 防团灭尾风险（2026-12-09）：**必须真的抓到过团灭局**才计分。
+    # `worst_alive is None` 且 `wipe_hits == 0` = 没有任何终局存活证据，严格 0（不猜）。
+    worst_alive = stats.get("worst_alive")
+    has_alive_evidence = (worst_alive is not None) or (wipe_hits > 0)
+    wipe_risk_wins = (min(WIPE_CAP_WINS, WIPE_WINS_PER_HIT * wipe_hits)
+                      if (wipe_hits > 0 and has_alive_evidence) else 0.0)
     wins_equivalent = {
         "unsupported": min(UNSUPPORTED_CAP_WINS, UNSUPPORTED_WINS_PER_AVG * unsupported_avg),
         "max_round": min(MAX_ROUND_CAP_WINS, MAX_ROUND_WINS_PER_RUN * max_round_hits),
         # 只用于报告换算：这一项对应的「等价场胜率」（penalty / step），不参与计算
         "speed_borderline": (speed_borderline / step) if step else 0.0,
+        # 防团灭尾风险（等价场胜率）：0.5 场/次，封顶 2 场
+        "wipe_risk": wipe_risk_wins,
     }
     parts = {
         "error_rate": error_rate,
@@ -542,13 +591,22 @@ def stability_penalty(stats):
         # 它表达的是「先手余量不足」这一战术事实，与种子数无关；0.04 的绝对值在 8 颗种子时
         # 约合 0.47 场胜负、30 颗时约合 1.4 场，属于「胜率接近时才会改变排序」的轻度调整。
         "speed_borderline": speed_borderline,
+        # 防团灭尾风险（2026-12-09）：**显式分项**，同样计入 total，
+        # 因此 `rank_score == wilson_lower - stability_penalty.total` 的等式不变。
+        # 量纲：`WIPE_WINS_PER_HIT × 团灭场次数 × one_win_step`（封顶 2 场胜率）。
+        "wipe_risk": wipe_risk_wins * step,
+        "wipe_hits": wipe_hits,
+        "wipe_rate": (stats.get("wipe_rate")
+                      if isinstance(stats.get("wipe_rate"), (int, float))
+                      and not isinstance(stats.get("wipe_rate"), bool) else None),
         "speed_risk": speed_risk_of(speed_margin),
         "speed_margin": (float(speed_margin)
                          if isinstance(speed_margin, (int, float))
                          and not isinstance(speed_margin, bool) else None),
     }
     parts["total"] = (parts["error"] + parts["unsupported"] + parts["max_round"]
-                      + parts["runaway"] + parts["speed_borderline"])
+                      + parts["runaway"] + parts["speed_borderline"]
+                      + parts["wipe_risk"])
     return parts
 
 
@@ -627,8 +685,16 @@ def sort_key(row, coarse_stage=False):
     speed_margin = stats.get("speed_margin")
     speed_key = (-_round(speed_margin, 6) if isinstance(speed_margin, (int, float))
                  and not isinstance(speed_margin, bool) else 1e9)
+    # 真实战报先验（2026-12-09 接线）：候选行带上 `effective_rank_score`（= 纯模拟
+    # `rank_score` + 真实战报 `prior_delta`）时，**主键优先用它**；没有这个键时逐位等价于
+    # 原来的 `row.get("rank_score", rank_score(stats))`（默认零行为变化）。
+    # 纯模拟等式 `rank_score == wilson_lower - stability_penalty.total` 不受影响：
+    # `rank_score` 字段本身仍只写纯模拟值，先验只进 `effective_rank_score`。
+    primary = row.get("effective_rank_score")
+    if isinstance(primary, bool) or not isinstance(primary, (int, float)):
+        primary = row.get("rank_score", rank_score(stats))
     return (0,
-            -_round(row.get("rank_score", rank_score(stats))),
+            -_round(primary),
             -_round(stats.get("wilson_lower")),
             coarse_tie,
             -_round(win_rate),
@@ -662,7 +728,15 @@ def sort_rows(rows, coarse_stage=False):
 PRIOR_GAIN = 0.05          # 同守阵有实战胜绩且无败绩：温和正向加权
 PRIOR_LOSS = -0.12         # 同守阵 0 胜且有败绩：明确风险折减（实战已否证，最该压）
 PRIOR_MIX_SCALE = 0.14     # 胜负兼有：按 Beta(1,1) 后验均值相对 0.5 的偏离收缩
-PRIOR_LINEUP_SCALE = 0.6   # 「阵容级匹配」（主精灵组合相同、阵型不同）打折，弱于精确匹配
+#: 「阵容级匹配」（主精灵组合相同、**站位/技能与阵型可以不同**）打折，弱于精确匹配。
+#: 真实战报反编常常缺 `sc.p`（通灵技）/`sc.ts`（元素技）/`a`（加成档位），此时同一套阵
+#: 的 `signature` 与候选签名不一致——所以必须保留这一层兜底。
+PRIOR_LINEUP_SCALE = 0.6
+#: 「同站位级匹配」（`(格号, 主精灵本体)` 序列完全相同，**忽略** `sc.p`/`sc.ts`/`a` 这些
+#: 战报常缺失的字段）打折：比 lineup 强（站位也对上了）、比 exact 弱（技能/档位不一定对）。
+#: 2026-12-09 实测：`bi_44901913201` 与 `bi_44901946351` 的攻阵码缺 `sc.p`/`sc.ts`，
+#: 只有 exact（逐字）与 lineup（5 本体）两层时，前者根本不命中、后者丢掉了站位证据。
+PRIOR_FORMATION_SCALE = 0.85
 PRIOR_MAX = 0.15           # 先验绝对值上限（任何情况下都不超过 0.15）
 
 
@@ -729,7 +803,7 @@ def load_real_feedback(benchmarks_dir=None, base_of=None, warnings=None):
     entries = index.get("entries") if isinstance(index, dict) else None
     if not isinstance(entries, dict):
         return None
-    exact, lineup = {}, {}
+    exact, formation, lineup = {}, {}, {}
     counts = {"records": 0, "usable": 0, "skipped": 0}
     for key, entry in entries.items():
         if not isinstance(entry, dict):
@@ -770,22 +844,27 @@ def load_real_feedback(benchmarks_dir=None, base_of=None, warnings=None):
         if parsed is None:
             counts["skipped"] += 1
             continue
-        signature, bases = parsed
+        signature, bases, formation_key = parsed
         counts["usable"] += 1
-        for store, sub_key in ((exact, signature), (lineup, bases)):
+        # 三级索引同时记账：同一套阵会在 exact/formation/lineup 三层各留一条（匹配时按下标
+        # 优先取最精确的那层，所以三层并存不会重复计分）。
+        for store, sub_key in ((exact, signature), (formation, formation_key),
+                                (lineup, bases)):
             if sub_key is None:
                 continue
             bucket = _feedback_bucket(store, (uid, sub_key))
             bucket["wins" if won else "losses"] += 1
-    total = sum(len(store) for store in (exact, lineup))
+    total = sum(len(store) for store in (exact, formation, lineup))
     if total == 0:
         if warnings is not None:
             warnings.append("真实战报先验：目录里没有可用的攻阵码/守阵 uid（共 %d 条记录，"
                             "跳过 %d 条），本次按纯模拟口径排序"
                             % (counts["records"], counts["skipped"]))
         return None
-    return {"exact": exact, "lineup": lineup,
-            "meta": dict(counts, dir=root, keys=total)}
+    return {"exact": exact, "formation": formation, "lineup": lineup,
+            "meta": dict(counts, dir=root, keys=total,
+                         exact_keys=len(exact), formation_keys=len(formation),
+                         lineup_keys=len(lineup))}
 
 
 def _defender_uid_of(folder, record, entry):
@@ -809,11 +888,43 @@ def _defender_uid_of(folder, record, entry):
     return None
 
 
+def formation_key_of(decoded, base_of=None):
+    """解码阵型 → **站位级匹配键**：`(格号, 主精灵本体)` 按格号排序后拼成的 `;` 串。
+
+    为什么需要这一层（2026-12-09 真实战报证据）：战报反编出来的攻阵码经常**缺 `sc.p`
+    （通灵技）、`sc.ts`（元素技/赋能技）与 `a`（阵型加成档位）**——今日 3 场里有 2 场缺，
+    于是同一套阵的 `signature` 与候选签名对不上（exact 层永远命不中），而 lineup 层又丢掉
+    了「站位」这条最硬的证据（同 5 只本体、站位不同是完全不同的阵）。
+
+    口径：`ps` 里的 `(p, 主精灵本体)` 二元组、按格号升序、`;` 连接；**不含**契约/召唤与
+    神使的关联字段（`a`/`ar`），也不含 `sc`（那正是战报缺失的部分）。归并口径与候选一致
+    （`normalize_races` 已在外层做过）。解不开 / 没有主精灵时返回 None。
+    """
+    slots = []
+    for entry in (decoded or {}).get("ps") or ():
+        if not isinstance(entry, dict):
+            continue
+        slot = _as_int(entry.get("p"))
+        race = _as_int(entry.get("r"))
+        if slot is None or race is None:
+            continue
+        base = base_of(race) if callable(base_of) else race
+        base = _as_int(base)
+        if base is None:
+            continue
+        slots.append((int(slot), int(base)))
+    if not slots:
+        return None
+    slots.sort()
+    return ";".join("%d:%d" % (slot, base) for slot, base in slots)
+
+
 def _parse_feedback_code(module, cand, code, base_of):
-    """战报攻阵码 → `(signature, main_base_set)`；解不开时返回 None（跳过该条，不猜）。
+    """战报攻阵码 → `(signature, main_base_set, formation_key)`；解不开时返回 None（跳过、不猜）。
 
     签名口径与候选完全一致：`normalize_races`（皮肤归本体）→ `signature_of`。
     `main_base_set` 只取 `ps` 里的主精灵本体（排序去重后拼成 `,` 串），不含契约/召唤与神使。
+    `formation_key` 见 `formation_key_of`（站位级匹配键，忽略 `sc.p` / `sc.ts` / `a`）。
     """
     try:
         decoded = module.decode(code)
@@ -835,7 +946,8 @@ def _parse_feedback_code(module, cand, code, base_of):
             if base is not None and base not in bases:
                 bases.append(base)
         bases.sort()
-        return signature, ",".join(str(value) for value in bases)
+        return (signature, ",".join(str(value) for value in bases),
+                formation_key_of(decoded, base_of))
     except (TypeError, ValueError, KeyError):
         return None
 
@@ -863,10 +975,15 @@ def feedback_for(code, defender_uid, table, base_of=None, cache=None):
         if isinstance(cache, dict):
             cache[key] = dict(empty)
         return empty
-    signature, bases = parsed
+    signature, bases, formation_key = parsed
     uid = _as_int(defender_uid)
+    # 三级匹配严格按「精确度」顺序取**第一个命中**：exact（逐字）> formation（同站位）
+    # > lineup（同主精灵组合）。战报缺 `sc.p`/`sc.ts`/`a` 时 exact 必然失配，
+    # formation 层仍能用「格号 + 本体」精确到站位，权重 0.85（略低于逐字一致）。
     for match, store, sub_key, scale in (
             ("exact", table.get("exact") or {}, signature, 1.0),
+            ("formation", table.get("formation") or {}, formation_key,
+             PRIOR_FORMATION_SCALE),
             ("lineup", table.get("lineup") or {}, bases, PRIOR_LINEUP_SCALE)):
         bucket = store.get((uid, sub_key))
         if not isinstance(bucket, dict):
@@ -883,6 +1000,67 @@ def feedback_for(code, defender_uid, table, base_of=None, cache=None):
     if isinstance(cache, dict):
         cache[key] = dict(empty)
     return empty
+
+
+def attach_real_feedback(rows, table, defender_uid=None, base_of=None, cache=None,
+                        key_of=None, payload_of=None):
+    """把真实战报先验**写进候选行**（就地）：`real_feedback` + `effective_rank_score`。
+
+    这是「反馈闭环」的最后一公里（2026-12-09）：`load_real_feedback` 建表、`feedback_for`
+    查表，两个函数此前在整仓**零调用**（死代码），模拟满分/实战败的阵容下一轮完全学不到。
+
+    - `rows`：候选行（dict，至少带 `rank_score` 或由 `stats` 能算出纯模拟分）；
+    - `table`：`load_real_feedback` 的返回值；None / 空表时**原样返回、零行为变化**；
+    - `key_of(row)`：行 → 候选阵型代码（缺省读 `formation_code` / `code`）；
+    - `payload_of(row)`：行 → 要写回去的那个 dict（缺省就是 row 本身）。
+
+    写回的字段：
+    - `real_feedback`：`{match, real_wins, real_losses, prior_delta}`；
+    - `effective_rank_score`：`round(纯模拟 rank_score + prior_delta, 9)`；
+    - `rank_score` **保持纯模拟**（`wilson_lower - stability_penalty.total` 的等式不变）。
+
+    返回 `{"hits": ..., "matches": {...}, "records": ..., "table": ...}` 元信息（给报告用）。
+    """
+    meta = {"available": bool(isinstance(table, dict) and table), "hits": 0,
+            "gain_hits": 0, "loss_hits": 0,
+            "matches": {}, "prior_gain": 0.0, "prior_loss": 0.0, "dir": None}
+    if not isinstance(table, dict) or not table:
+        return meta
+    meta["dir"] = (table.get("meta") or {}).get("dir")
+    meta["records"] = (table.get("meta") or {}).get("records")
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        target = payload_of(row) if callable(payload_of) else row
+        if not isinstance(target, dict):
+            continue
+        code = key_of(row) if callable(key_of) else (
+            row.get("formation_code") or row.get("code"))
+        if not isinstance(code, str) or not code.strip():
+            target.setdefault("real_feedback", {"match": "none", "real_wins": 0,
+                                                "real_losses": 0, "prior_delta": 0.0})
+            continue
+        info = feedback_for(code, defender_uid, table, base_of=base_of, cache=cache)
+        target["real_feedback"] = dict(info)
+        stats = row.get("stats") if isinstance(row.get("stats"), dict) else {}
+        base = row.get("rank_score")
+        if isinstance(base, bool) or not isinstance(base, (int, float)):
+            base = rank_score(stats)
+        delta = float(info.get("prior_delta") or 0.0)
+        target["effective_rank_score"] = round(float(base) + delta, 9)
+        if info.get("match") and info.get("match") != "none":
+            meta["hits"] += 1
+            bucket = meta["matches"]
+            bucket[info["match"]] = bucket.get(info["match"], 0) + 1
+            if delta > 0:
+                meta["gain_hits"] += 1
+                meta["prior_gain"] += delta
+            elif delta < 0:
+                meta["loss_hits"] += 1
+                meta["prior_loss"] += delta
+    meta["prior_gain"] = round(float(meta["prior_gain"]), 6)
+    meta["prior_loss"] = round(float(meta["prior_loss"]), 6)
+    return meta
 
 
 def load_defender_battles(benchmarks_dir=None, defender_uid=None, base_of=None):
@@ -934,9 +1112,10 @@ def load_defender_battles(benchmarks_dir=None, defender_uid=None, base_of=None):
             continue
         code = record.get("attacker_formation_code") or entry.get("attacker_formation_code")
         parsed = _parse_feedback_code(_fc, _cand, (code or "").strip(), base_of)
-        signature, bases = parsed if parsed else (None, None)
+        signature, bases, formation_key = parsed if parsed else (None, None, None)
         battles.append({"record_key": record_key, "won": bool(winner == own),
                         "signature": signature, "bases": bases,
+                        "formation_key": formation_key,
                         "code": code if isinstance(code, str) else None})
     if not battles:
         return None

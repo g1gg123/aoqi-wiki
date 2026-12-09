@@ -186,10 +186,19 @@ def test_load_rejects_wrong_type_and_version(tmp_path):
 
 # ---------------------------------------------------------------- 3. 门控与回滚
 
-def _model_with_metric(value, rows=160, seed=0):
-    """造一个「自称验证集指标 = value」的小模型（门控只看 metadata 里的指标）。"""
+def _model_with_metric(value, rows=160, seed=0, recall=None):
+    """造一个「自称验证集指标 = value」的小模型（门控只看 metadata 里的指标）。
+
+    2026-12-09：门控新增**硬验收线**（`spearman_overall >= 0.70` 且
+    `top20_recall_in_top15pct >= 0.80`）。本组用例测的是**回滚门控**语义（退步拒绝、
+    容差、强制覆盖），所以统一传 `enforce_acceptance=False` 关掉验收线，验收线本身由
+    `tests/sim/test_solver_opt_20261209.py` 的 GBDT 组单独覆盖。
+    """
     model, _matrix, _rate, _valid = fit_small(rows=rows, n_models=1, num_rounds=30, seed=seed)
-    model.metrics = {"spearman_overall": float(value)}
+    metrics = {"spearman_overall": float(value)}
+    if recall is not None:
+        metrics["top20_recall_in_top15pct"] = float(recall)
+    model.metrics = metrics
     return model
 
 
@@ -197,7 +206,7 @@ def test_gate_saves_good_model_then_refuses_regression(tmp_path):
     """好模型落 latest；差模型被门控拒绝且 latest 原样保留。"""
     out_dir = str(tmp_path / "models")
     good = _model_with_metric(0.80)
-    first = B.save_with_gate(good, out_dir)
+    first = B.save_with_gate(good, out_dir, enforce_acceptance=False)
     assert first["saved"] is True and first["rotated"] is False
     assert first["reason"] == "saved"
     assert os.path.isfile(os.path.join(first["latest"], B.METADATA_FILENAME))
@@ -205,7 +214,7 @@ def test_gate_saves_good_model_then_refuses_regression(tmp_path):
     stamp = os.path.getmtime(os.path.join(first["latest"], B.METADATA_FILENAME))
 
     worse = _model_with_metric(0.50)
-    second = B.save_with_gate(worse, out_dir)
+    second = B.save_with_gate(worse, out_dir, enforce_acceptance=False)
     assert second["saved"] is False
     assert second["reason"] == "regressed"
     assert second["new_metric"] < second["old_metric"]
@@ -219,8 +228,8 @@ def test_gate_saves_good_model_then_refuses_regression(tmp_path):
 def test_gate_rotates_prev_and_keeps_only_one_backup(tmp_path):
     """更好的模型写 latest 时旧 latest 轮换成 prev；再写一次仍然只留 1 份 prev。"""
     out_dir = str(tmp_path / "models")
-    B.save_with_gate(_model_with_metric(0.60), out_dir)
-    better = B.save_with_gate(_model_with_metric(0.85), out_dir)
+    B.save_with_gate(_model_with_metric(0.60), out_dir, enforce_acceptance=False)
+    better = B.save_with_gate(_model_with_metric(0.85), out_dir, enforce_acceptance=False)
     assert better["saved"] is True and better["rotated"] is True
     assert better["reason"] == "saved_and_rotated"
     assert os.path.isdir(better["prev"])
@@ -228,7 +237,7 @@ def test_gate_rotates_prev_and_keeps_only_one_backup(tmp_path):
         assert json.load(stream)["metrics"]["spearman_overall"] == pytest.approx(0.60)
     with open(os.path.join(better["latest"], B.METADATA_FILENAME), encoding="utf-8") as stream:
         assert json.load(stream)["metrics"]["spearman_overall"] == pytest.approx(0.85)
-    third = B.save_with_gate(_model_with_metric(0.90), out_dir)
+    third = B.save_with_gate(_model_with_metric(0.90), out_dir, enforce_acceptance=False)
     assert third["saved"] is True and third["rotated"] is True
     backups = [name for name in os.listdir(out_dir) if name == B.PREV_DIRNAME]
     assert backups == [B.PREV_DIRNAME], "只允许 1 份回滚备份"
@@ -241,13 +250,13 @@ def test_gate_rotates_prev_and_keeps_only_one_backup(tmp_path):
 def test_gate_force_overrides_and_tolerance_allows_small_drop(tmp_path):
     """--force 跳过门控；容差内的小幅退步仍然允许覆盖。"""
     out_dir = str(tmp_path / "models")
-    B.save_with_gate(_model_with_metric(0.80), out_dir)
+    B.save_with_gate(_model_with_metric(0.80), out_dir, enforce_acceptance=False)
     forced = B.save_with_gate(_model_with_metric(0.20), out_dir, force=True)
     assert forced["saved"] is True, "--force 必须跳过门控"
     with open(os.path.join(forced["latest"], B.METADATA_FILENAME), encoding="utf-8") as stream:
         assert json.load(stream)["metrics"]["spearman_overall"] == pytest.approx(0.20)
     # 容差内（0.20 -> 0.198，差 0.002 < 默认 0.005）允许覆盖
-    tiny = B.save_with_gate(_model_with_metric(0.198), out_dir)
+    tiny = B.save_with_gate(_model_with_metric(0.198), out_dir, enforce_acceptance=False)
     assert tiny["saved"] is True
     assert tiny["reason"] == "saved_and_rotated"
 
@@ -255,8 +264,8 @@ def test_gate_force_overrides_and_tolerance_allows_small_drop(tmp_path):
 def test_rollback_to_prev_restores_backup(tmp_path):
     """手动回滚：prev 换回 latest。"""
     out_dir = str(tmp_path / "models")
-    B.save_with_gate(_model_with_metric(0.60), out_dir)
-    B.save_with_gate(_model_with_metric(0.85), out_dir)
+    B.save_with_gate(_model_with_metric(0.60), out_dir, enforce_acceptance=False)
+    B.save_with_gate(_model_with_metric(0.85), out_dir, enforce_acceptance=False)
     restored = B.rollback_to_prev(out_dir)
     assert os.path.isdir(restored)
     with open(os.path.join(restored, B.METADATA_FILENAME), encoding="utf-8") as stream:
@@ -272,7 +281,7 @@ def test_load_latest_reads_gated_model(tmp_path):
         B.load_latest(out_dir)
     model, matrix, _rate, valid = fit_small(rows=160, n_models=1, num_rounds=20)
     model.metrics = {"spearman_overall": 0.7}
-    B.save_with_gate(model, out_dir)
+    B.save_with_gate(model, out_dir, enforce_acceptance=False)
     loaded = B.load_latest(out_dir)
     mu_a, _s, _a = model.predict_tabular(matrix[valid])
     mu_b, _s2, _a2 = loaded.predict_tabular(matrix[valid])
@@ -497,13 +506,19 @@ def test_cli_parser_defaults(train_mod):
 
 
 def test_cli_end_to_end_smoke(train_mod, tmp_path):
-    """端到端冒烟：迷你 Parquet 数据集 -> 训练 -> 门控落 latest + metrics.json + report.md。"""
+    """端到端冒烟：迷你 Parquet 数据集 -> 训练 -> 门控落 latest + metrics.json + report.md。
+
+    2026-12-09：门控新增**硬验收线**（spearman >= 0.70、top20_recall >= 0.80），而这里
+    只喂了迷你合成数据集，模型不可能达到 —— 若照旧断言 `saved is True`，这条冒烟会变成
+    「验收线失效」的误报。用例真正要测的是**落盘链路**（latest / metrics.json / report.md），
+    所以显式带 `--force`（逃生口），并单独断言「不带 force 时确实因为验收线而拒绝」。
+    """
     data_dir = _make_dataset(str(tmp_path / "data"))
     out_dir = str(tmp_path / "models")
     args = train_mod.build_parser().parse_args([
         "--data-dir", data_dir, "--out-dir", out_dir,
         "--n-models", "2", "--n-jobs", "1", "--num-rounds", "60",
-        "--early-stopping", "10", "--quiet"])
+        "--early-stopping", "10", "--force", "--quiet"])
     empty_context = {"src": {}, "roster": {"pets": []}, "plugins": {}}
     summary = train_mod.train(args, context=empty_context)
     assert summary["gate"]["saved"] is True

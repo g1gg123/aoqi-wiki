@@ -466,7 +466,8 @@ class LineupMutation(Mutation):
                         "affix_switch", "speed_boost", "hero_guard")
 
     def __init__(self, model, search_context=None, explore_rate=EXPLORE_MUTATION_RATE,
-                 operator_weights=None, seed=42, log=None, prob=0.9, **kwargs):
+                 operator_weights=None, seed=42, log=None, prob=0.9, unique=True,
+                 **kwargs):
         kwargs.setdefault("prob", prob)
         super().__init__(**kwargs)
         self.model = model
@@ -476,30 +477,61 @@ class LineupMutation(Mutation):
         self.seed = int(seed)
         self.log = log or (lambda *_a, **_k: None)
         self.counter = 0
+        #: 去重重试开关（2026-12-09）：同一批子代里不再重复产出同一套阵。
+        #: 显式 `unique=False` 可退回旧行为（单测/对照用）。
+        self.unique = bool(unique)
         #: 最近一次 `_mutate` 真正生效的算子名（anti-draw 统计用；None = 从零探索/回退）
         self.last_operator = None
         self.stats = dict((name, 0) for name in
                           self.DOMAIN_OPERATORS + ("explore", "fallback"))
 
     def _do(self, problem, X, *args, random_state=None, **kwargs):
-        """对每一行独立做一次变异；失败的候选原样保留（由 Repair 兜底）。"""
+        """对每一行独立做一次变异；失败的候选原样保留（由 Repair 兜底）。
+
+        2026-12-09 去重重试：`unique` 打开时维护本批的已见签名集合，重复子代最多重试
+        `IMMIGRANT_RETRIES` 次——**同一代里不再反复产出同一套阵**（实测今日 80 个唯一
+        基因对应 768 场仿真，重复基因白烧了大量预算）。`unique=False` 时行为与旧版一致。
+        """
         Xp = np.empty(X.shape, dtype=object)
         rng = random.Random(self.seed + self.counter)
         self.counter += 1
+        seen = set() if self.unique else None
         for index in range(len(X)):
             genome = X[index, 0]
             if not isinstance(genome, LineupGenome):
                 Xp[index, 0] = genome
                 continue
-            Xp[index, 0] = self._mutate(genome, rng)
+            Xp[index, 0] = self._mutate(genome, rng, seen=seen)
         return Xp
 
-    def _mutate(self, genome, rng):
+    def _mutate(self, genome, rng, seen=None):
         """单套基因组 → 变异后的基因组（不做合法性承诺，交给 `LineupRepair`）。
 
         `last_operator` 记录**本次实际生效**的算子里最后一个（`None` 表示走的是从零探索或
         全部失败回退）：engine_pyribs 的发射器靠它单独统计去盾转矛的命中率。
+
+        **去重重试（2026-12-09）**：给了 `seen`（已见签名的 set）时，变异出的子代若与已见
+        基因重复，最多再做 `IMMIGRANT_RETRIES` 次轻量定向变异；全部失败就返回最后一个结果
+        （仍交给 Repair/去重淘汰），**绝不返回 None 或非法基因**。
         """
+        self.last_operator = None
+        mutated = self._mutate_once(genome, rng)
+        if not isinstance(seen, set) or mutated is None:
+            return mutated if mutated is not None else genome
+        attempts = 0
+        while mutated.signature() in seen and attempts < int(IMMIGRANT_RETRIES):
+            attempts += 1
+            self.stats["retried"] = self.stats.get("retried", 0) + 1
+            retried = self._mutate_once(mutated if mutated is not None else genome, rng)
+            if retried is None:
+                break
+            mutated = retried
+        if mutated is not None:
+            seen.add(mutated.signature())
+        return mutated if mutated is not None else genome
+
+    def _mutate_once(self, genome, rng):
+        """一次变异尝试（从零探索优先，其次领域算子；全失败返回 None）。"""
         self.last_operator = None
         if rng.random() < self.explore_rate:
             mutated = self._explore(genome, rng)
@@ -513,7 +545,7 @@ class LineupMutation(Mutation):
             self.last_operator = operator
             return mutated
         self.stats["fallback"] += 1
-        return genome
+        return None
 
     def _pick_operator(self, rng):
         """按权重抽一个领域算子（权重全 0 时退回均匀抽取）。"""
@@ -1041,6 +1073,141 @@ class LineupRepair(Repair):
         return out
 
 
+#: 冷启动移民的通用参数（2026-12-09 防早熟）。
+#:
+#: 痛点（今日实测）：`0236d497172c` 的 6 代进化里 `batch_sizes = [20,20,20,20,20,20]`，
+#: 而真正被真实打分过的**唯一基因只有 80 个**（768 场仿真里 286 场是缓存命中）——
+#: 重复基因把种群名额白烧掉了，且 6 代内就收敛到局部极值（4 个候选同为 100%）。
+#:
+#: 两条对策（都不涨预算、都不放宽任何硬约束）：
+#: 1. `LineupDeduplication` 级别的**去重重试**：子代与已见过基因重复时，最多再做
+#:    `IMMIGRANT_RETRIES` 次轻量定向变异 + 合法性修复；
+#: 2. **冷启动移民**：每代替换最末 `max(2, pop_size // 10)` 个冗余槽位为全新的合法个体
+#:    （`ConstraintModel.sample_diverse` 走的是同一套 CP-SAT 硬约束，含 `max_dragons <= 2`）。
+IMMIGRANT_RETRIES = 3
+IMMIGRANT_MIN_COUNT = 2
+IMMIGRANT_POP_RATIO = 0.1
+
+
+def immigrant_count(pop_size):
+    """每代冷启动移民的条数：`max(2, pop_size // 10)`；`pop_size < 8` 时恒 0（小种群不折腾）。"""
+    size = int(pop_size or 0)
+    if size < 8:
+        return 0
+    return max(int(IMMIGRANT_MIN_COUNT), int(round(size * float(IMMIGRANT_POP_RATIO))))
+
+
+class LineupImmigrants(Repair):
+    """**防早熟冷启动移民**：每代替换最末若干个冗余/重复个体为全新合法探索个体。
+
+    为什么放在 `Repair` 位置：pymoo 的修复发生在**评估之前**，在这里替换掉的个体不会
+    被白白评估（省预算），且替换后立刻用 `ConstraintModel` 的同一套硬约束合法化。
+
+    「冗余」的判定（从保守到激进，全部只看已有信息）：
+
+    1. 与本次全局已见基因重复（最典型的浪费）；
+    2. 若替换名额还有剩，再挑「本代里签名重复的靠后个体」；
+    3. 还不够就按顺序补最末几位——保证**每代都注入新基因**，这正是防早熟的定义。
+
+    `enabled=False`（`pop_size < 8` 或调用方关闭）时完全不做任何事，行为与旧版逐位相同。
+    """
+
+    def __init__(self, model, pop_size=None, seed=42, log=None, roster=None, src=None,
+                 enabled=True, **kwargs):
+        super().__init__(**kwargs)
+        self.model = model
+        self.pop_size = int(pop_size or 0)
+        self.seed = int(seed)
+        self.log = log or (lambda *_a, **_k: None)
+        self.roster = roster
+        self.src = src
+        self.enabled = bool(enabled) and immigrant_count(self.pop_size) > 0
+        self.seen = set()
+        #: 记账：注入条数 / 去重重试次数 / 失败（保持原解）次数
+        self.stats = {"injected": 0, "retried": 0, "failed": 0, "rounds": 0,
+                      "unique_ratio": None, "signatures": 0}
+
+    def note_seen(self, signatures):
+        """把已评估/已采样过的基因签名登记进 `seen`（`engine_pymoo` 传全部历史）。"""
+        for signature in signatures or ():
+            if signature:
+                self.seen.add(str(signature))
+
+    def _do(self, problem, X, *args, **kwargs):
+        """替换最末若干个冗余个体（默认链路：`enabled` 为 False 时原样返回）。"""
+        if not self.enabled or X is None or len(X) == 0:
+            return X
+
+        count = min(immigrant_count(self.pop_size), len(X))
+        if count <= 0:
+            return X
+        self.stats["rounds"] += 1
+        genomes = []
+        for index in range(len(X)):
+            value = X[index, 0]
+            genomes.append(value if isinstance(value, LineupGenome) else None)
+        signatures = [genome.signature() if genome is not None else "" for genome in genomes]
+        # 1) 优先挑「全局已见过的重复」；2) 其次「本代内重复的靠后个体」；3) 最后按末尾补齐
+        victims = []
+        local_seen = set()
+        duplicates = []
+        for index, signature in enumerate(signatures):
+            if not signature:
+                continue
+            if signature in self.seen or signature in local_seen:
+                duplicates.append(index)
+            local_seen.add(signature)
+        for index in reversed(duplicates):
+            if len(victims) >= count:
+                break
+            if index not in victims:
+                victims.append(index)
+        for index in range(len(X) - 1, -1, -1):
+            if len(victims) >= count:
+                break
+            if index not in victims:
+                victims.append(index)
+        taken = set(signatures)
+        # **每代只向 CP-SAT 要一次**（`count + 2` 套，按需取用）：`sample_diverse` 是
+        # 逐套 CP-SAT 求解，逐格各要一次会把求解拖慢一个量级。多要 2 套是为了过滤掉
+        # 「与已见基因重复 / 不合法」后仍能凑够本代名额。
+        pool = []
+        try:
+            pool = list(self.model.sample_diverse(int(count) + 2,
+                                                 seed=self.seed + self.stats["rounds"] * 131) or ())
+        except Exception as exc:                   # noqa: BLE001 - 采样失败就不移民
+            self.log("求解器：冷启动移民采样失败（%s）" % (exc,))
+            pool = []
+        injected = 0
+        for index in sorted(victims):
+            fresh = None
+            while pool:
+                candidate = pool.pop(0)
+                if not isinstance(candidate, LineupGenome):
+                    continue
+                candidate = candidate.canonical()
+                signature = candidate.signature()
+                if signature in taken or signature in self.seen:
+                    continue
+                if not is_legal_genome(self.model, candidate, roster=self.roster,
+                                       src=self.src):
+                    continue
+                taken.add(signature)
+                fresh = candidate
+                break
+            if fresh is None:
+                self.stats["failed"] += 1
+                continue
+            X[index, 0] = fresh
+            self.seen.add(fresh.signature())
+            injected += 1
+        # 把本代保留下来的个体签名也登记进 `seen`，保证跨代重复个体在下一代能被准确识别
+        self.seen.update(local_seen)
+        self.stats["injected"] += injected
+        self.stats["signatures"] = len(self.seen)
+        return X
+
+
 class LineupDuplicateElimination(DuplicateElimination):
     """按 `genome.signature()` 去重（同签名 = 同一套阵容，与基因哈希同口径）。"""
 
@@ -1079,7 +1246,8 @@ def _signature_of(individual):
 
 
 __all__ = ["LineupSampling", "LineupCrossover", "LineupMutation", "LineupRepair",
-           "LineupDuplicateElimination", "genome_array", "genomes_of",
+           "LineupDuplicateElimination", "LineupImmigrants", "immigrant_count",
+           "genome_array", "genomes_of",
            "DEFAULT_OPERATOR_WEIGHTS", "DEFAULT_WARM_RATIO",
            "SKELETON_CROSSOVER_RATE", "EXPLORE_MUTATION_RATE", "HAS_PYMOO",
            # 已停用（2026-12-09 去职业化）：保留导出只为外部 import 兼容，默认链路不调用

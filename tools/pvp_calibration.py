@@ -34,6 +34,13 @@ from aoqi_sim.pvp_calibration import (                                   # noqa:
     ensure_valid, evaluate_calibration, load_plugins, make_engine_runner, render_report_json,
     render_report_markdown, validate_sample)
 
+#: `eval` / `diagnose` 的默认种子串（2026-12-09：3 → 10 颗）。
+#:
+#: 为什么必须改：3 种子时胜率只能取 0 / 0.333 / 0.667 / 1.0 四档，校准报告的
+#: 「70–90%」分桶恒为空、Brier 与 Wilson 区间都被量化改了形状。10 种子给出 11 档，
+#: 分桶与 ECE 才真正有区分度；--seeds 仍可覆盖（交互式诊断想快就传 0,1,2）。
+DEFAULT_EVAL_SEEDS = "0,1,2,3,4,5,6,7,8,9"
+
 EXIT_OK = 0
 EXIT_IO = 1
 EXIT_INVALID = 2
@@ -313,6 +320,25 @@ def cmd_eval(args):
               evaluation["top3_hits"], evaluation["top3_evaluated"]))
     _print("口径门禁：%s（wilson_reference_only=%s）"
            % (evaluation["gate_status"], evaluation["wilson_reference_only"]))
+    _print("种子数：%s（%s）" % (evaluation.get("seed_count"),
+                                ",".join(str(seed) for seed in evaluation.get("seeds") or ())))
+    buckets = evaluation.get("calibration_buckets") or []
+    if buckets:
+        _print("校准分桶（预测 vs 实际）：")
+        for item in buckets:
+            if not item.get("count"):
+                _print("  %-9s 场次 0" % item.get("label"))
+                continue
+            _print("  %-9s 场次 %-4d 平均预测 %-7s 实际 %-7s 偏差 %+.2fpp"
+                   % (item.get("label"), item.get("count"),
+                      "%.2f%%" % (float(item.get("mean_prob") or 0.0) * 100.0),
+                      "%.2f%%" % (float(item.get("actual_rate") or 0.0) * 100.0),
+                      float(item.get("gap") or 0.0) * 100.0))
+        ece = evaluation.get("ece")
+        _print("加权 ECE：%s" % ("—" if ece is None else "%.4f" % ece))
+    if evaluation.get("attacker_psychic_inferred"):
+        _print("提示：%d 场攻方通灵技为推定值（战报缺 sc.p），双链路口径可能不同"
+               % int(evaluation.get("attacker_psychic_inferred_count") or 0))
     _print("口径说明：%s" % evaluation["caveat"])
     if evaluation["skipped"]:
         _print("跳过的样本：%d 条" % len(evaluation["skipped"]))
@@ -429,7 +455,11 @@ def build_parser():
     evaluator.add_argument("--min-accuracy", type=float, default=GATE_MIN_ACCURACY,
                            help="门禁判对率下限（默认 %.2f）" % GATE_MIN_ACCURACY)
     evaluator.add_argument("--run-sim", action="store_true", help="按样本阵容实时跑引擎（需要官方资源）")
-    evaluator.add_argument("--seeds", default="0,1,2", help="跑批种子，逗号分隔（默认 0,1,2）")
+    # 2026-12-09：默认 3 种子 → 10 种子。3 种子时胜率只能取 0/0.333/0.667/1.0 四个离散值，
+    # 「70–90%」分桶永远是空的，Brier 与 Wilson 区间都被量化人为改了形状；10 种子才有
+    # 11 个档位，分桶与 ECE 才真正有区分度。仍可用 --seeds 覆盖（诊断时想快就传 0,1,2）。
+    evaluator.add_argument("--seeds", default=DEFAULT_EVAL_SEEDS,
+                           help="跑批种子，逗号分隔（默认 %s）" % DEFAULT_EVAL_SEEDS)
     evaluator.add_argument("--plugins", help="插件目录（默认仓库 plugins/）")
     evaluator.add_argument("--cache", help="官方资源缓存目录（默认仓库 cache/）")
     evaluator.add_argument("--out-json", help="输出 JSON 报告路径")
