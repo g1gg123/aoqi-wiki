@@ -6,12 +6,25 @@
 //
 // 安全：所有动态字符串一律走 el()/textContent，绝不拼 innerHTML；未知/用户输入
 // （守阵名、玩家名、错误原因）在 DOM stub 里也只能变成文字。
-import { getJSON, postJSON } from "../api.js";
+import { api as apiClient, getJSON, postJSON } from "../api.js";
 import { avatar } from "../assets.js";
 import { el, fill, fmt, shortName, showError } from "../util.js";
 import * as D from "./data.js";
 import { boardCells } from "../arena/data.js";
 
+
+function rosterLiveScanLine(res) {
+  if (!res || typeof res !== "object") return "没有返回结果（请确认本地服务正在运行）。";
+  if (res.reason === "no_game") return "未检测到运行中的游戏窗口，请先打开 Air/My 奥奇后再点刷新。";
+  if (res.reason === "timeout") return "内存快扫超时，请确认游戏窗口没有最小化后再试一次。";
+  if (res.ok === false) {
+    const err = res.error || (res.state && res.state.error) || "未知错误";
+    return "刷新失败：" + err;
+  }
+  const st = res.state || {};
+  return "已刷新（" + (st.last_sync_at || st.roster_generated_at || "刚刚") + "）："
+    + (st.last_summary || "已从游戏内存同步最新背包。");
+}
 //: 页面离开时必须清掉的定时器（模块级：hash 路由切走不会残留轮询）；
 //: 单守阵与扫榜各自独立，切 Tab / 并发跑任务时互不覆盖。
 let singlePollTimer = null;
@@ -755,8 +768,24 @@ export async function render(c, query) {
     // **不插入空节点**（`freshnessView` 的 available/stale 两级判定）。
     const freshness = D.freshnessView(result);
     if (freshness.available && freshness.stale) {
+      const warnText = el("span", {}, "⚠ " + freshness.text);
+      const warnBtn = el("button", { class: "rec-warn-refresh" }, "从游戏内存刷新");
+      const warnNote = el("span", { class: "rec-warn-note" });
+      warnBtn.addEventListener("click", async (event) => {
+        if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        warnBtn.disabled = true;
+        try {
+          const res = await apiClient.rosterLiveScan({});
+          fill(warnNote, rosterLiveScanLine(res));
+          if (res && res.reason !== "no_game") fill(warnText, "⚠ 已刷新，面板以这次同步为准；重新发起推荐即用最新背包。");
+        } catch (err) {
+          fill(warnNote, "刷新失败：" + (err && err.message ? err.message : err));
+        } finally {
+          warnBtn.disabled = false;
+        }
+      });
       nodes.push(el("div", { class: "rec-warn", "data-role": "roster-freshness" },
-        "⚠ " + freshness.text));
+        warnText, " ", warnBtn, warnNote));
     }
     const badges = D.solverBadges(result);
     if (badges.length) {

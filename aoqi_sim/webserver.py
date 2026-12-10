@@ -85,6 +85,12 @@ LIVE_WATCHER = None
 # 「查 → 建」的串行化：HTTP 层是多线程的，两个请求同时第一次进 `_live_watcher` 不能各建一个采集器
 # （那会各起一个后台线程、泄漏一个）。与抓取任务的 `_START_LOCK` 同一写法。
 _LIVE_LOCK = threading.Lock()
+# 背包/仓库内存自动同步的测试优先钩子（方案 C）：非 None 时一律直接返回它（monkeypatch 注入的假同步）；
+# 为 None 时按 (roster_path, cache_dir) 在 _ROSTER_LIVE_BY_KEY 里缓存各自实例，**绝不覆写本变量**，
+# 这样多个 make_server（不同 roster_dir/cache_dir）不会串目录。**import 时不建线程**。
+ROSTER_LIVE_SYNC = None
+_ROSTER_LIVE_BY_KEY = {}
+_ROSTER_LIVE_LOCK = threading.Lock()
 _LOG = logging.getLogger(__name__)
 
 
@@ -2467,6 +2473,99 @@ def _live_stop(sim, body, headers=None):
     return _live_watcher(sim).stop()
 
 
+def _roster_live_paths(sim=None, program_dir=None):
+    """按 sim/program_dir 算 (roster_path, cache_dir)，口径与 SimContext 一致。"""
+    roster_dir = getattr(sim, "roster_dir", None) or program_dir
+    cache_dir = getattr(sim, "cache_dir", None) or os.path.join(os.path.abspath(program_dir or "."), "cache")
+    roster_path = os.path.join(os.path.abspath(roster_dir), "output", "roster.json")
+    return roster_path, os.path.abspath(cache_dir)
+
+
+def _roster_live_sync(sim=None, program_dir=None):
+    """背包内存同步实例（实例隔离）：测试钩子优先；为 None 时按 (roster_path, cache_dir) 缓存各自实例。
+    ROSTER_LIVE_SYNC 非 None 直接返回它（多 server 共用注入的假同步是测试预期）；
+    为 None 时**不覆写模块级变量**，只在 _ROSTER_LIVE_BY_KEY 里查/建，两个不同目录的 server 互不串扰。
+    **建对象本身不启线程**（start 才起）。
+    """
+    if ROSTER_LIVE_SYNC is not None:
+        return ROSTER_LIVE_SYNC
+    roster_path, cache_dir = _roster_live_paths(sim, program_dir)
+    key = (roster_path, cache_dir)
+    with _ROSTER_LIVE_LOCK:
+        sync = _ROSTER_LIVE_BY_KEY.get(key)
+        if sync is None:
+            from .roster_live import RosterLiveSync
+            sync = RosterLiveSync(roster_path, cache_dir)
+            _ROSTER_LIVE_BY_KEY[key] = sync
+        return sync
+
+
+def _roster_live_state(sim, program_dir=None):
+    """GET /api/roster/live：纯状态（不触发扫描、不加载官方资源，秒返）。"""
+    return _roster_live_sync(sim, program_dir).state()
+
+
+def _roster_live_start(sim, body, headers=None, program_dir=None):
+    """POST /api/roster/live/start：启动常驻同步（幂等）。"""
+    _check_local_origin(headers)
+    return _roster_live_sync(sim, program_dir).start()
+
+
+def _roster_live_stop(sim, body, headers=None, program_dir=None):
+    """POST /api/roster/live/stop：暂停常驻同步（幂等）。"""
+    _check_local_origin(headers)
+    return _roster_live_sync(sim, program_dir).stop()
+
+
+def _roster_live_scan(sim, body, headers=None, program_dir=None):
+    """POST /api/roster/live/scan：立即扫一次（3 秒硬超时）；返回 {ok, synced, reason, state}。"""
+    _check_local_origin(headers)
+    return _roster_live_sync(sim, program_dir).scan_now(timeout=3.0)
+
+
+def _roster_live_before_recommend(sim, program_dir=None):
+    """发起推荐/求解前快扫兜底（best-effort，绝不抛、绝不阻塞任务创建）。
+
+    触发条件（规格 §4.4.3）：同步处于运行态（watching/waiting_game），**或**现有 roster.json
+    已过期（>2 天）；已手动暂停（stopped）且快照不旧时不扫。同步成功扫到新数据时记一条日志，
+    未开游戏/超时/失败都只记日志后继续用现有 roster.json。
+    """
+    try:
+        sync = _roster_live_sync(sim, program_dir)
+        state = sync.state() if hasattr(sync, "state") else {}
+        phase = (state or {}).get("phase")
+        stale = False
+        gen = _parse_roster_generated_at(state)
+        if gen is not None and (time.time() - gen) > 2 * 86400:
+            stale = True
+        if phase not in ("watching", "waiting_game") and not stale:
+            return None
+        if phase == "unsupported":
+            return None
+        result = sync.scan_now(timeout=2.0)
+        if isinstance(result, dict) and result.get("synced"):
+            _LOG.info("发起推荐前已从游戏内存同步最新背包：%s", result.get("state", {}).get("last_summary") or "")
+            return result
+        _LOG.info("发起推荐前内存快扫未同步到新数据（%s），继续使用现有 roster.json",
+                  (result or {}).get("reason") if isinstance(result, dict) else result)
+        return result
+    except Exception as exc:  # noqa: BLE001 - 兜底失败绝不中断推荐
+        _LOG.info("发起推荐前内存快扫失败（忽略，继续用现有 roster.json）：%s", exc)
+        return None
+
+
+def _parse_roster_generated_at(state):
+    """state.roster_generated_at（ISO 字符串）→ epoch 秒；解析不了返回 None。"""
+    import datetime as _dt
+    text = (state or {}).get("roster_generated_at")
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        return _dt.datetime.fromisoformat(text.strip()).timestamp()
+    except ValueError:
+        return None
+
+
 def _live_snapshot(watcher, key):
     """按 key 取实时快照；参数非法 400、找不到 404。"""
     if not isinstance(key, str) or not key.strip():
@@ -2832,6 +2931,8 @@ def _reject_unknown_solver(body, kind):
 def _recommend_job_start(sim, body, headers, program_dir, kind):
     _check_local_origin(headers)
     _reject_unknown_solver(body, kind)
+    # 方案 C：发起推荐/求解前先做一次 2 秒内存快扫兜底（best-effort，不阻塞）。
+    _roster_live_before_recommend(sim, program_dir)
     manager = _recommend_manager(sim, program_dir)
     try:
         if kind == "sweep":
@@ -4588,6 +4689,8 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_
             return _arena_jobs_index(need_sim())
         if path == "/api/arena/jobs/log":
             return _arena_jobs_log(need_sim(), _first(flat, "id"), _first(flat, "lines"))
+        if path == "/api/roster/live":
+            return _roster_live_state(sim, program_dir)
         if path == "/api/roster/jobs":
             return _roster_jobs_index(need_sim())
         if path == "/api/roster/jobs/log":
@@ -4679,6 +4782,12 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_
             return _recommend_job_cancel(sim, program_dir, job_id, headers)
         if path == "/api/arena/jobs/start":
             return _arena_jobs_start(need_sim(), body, headers)
+        if path == "/api/roster/live/start":
+            return _roster_live_start(sim, body, headers, program_dir)
+        if path == "/api/roster/live/stop":
+            return _roster_live_stop(sim, body, headers, program_dir)
+        if path == "/api/roster/live/scan":
+            return _roster_live_scan(sim, body, headers, program_dir)
         if path == "/api/roster/jobs/start":
             return _roster_jobs_start(need_sim(), body, headers)
         if path == "/api/avatar/sync/start":
@@ -4879,7 +4988,7 @@ def _start_model_auto_scan(sim, program_dir, delay=0.1):
 
 
 def make_server(root, port, web_dir, program_dir, sim=None, avatar_auto=False,
-                model_scan_auto=False):
+                model_scan_auto=False, roster_live_auto=False):
     """起服务。
 
     `avatar_auto` / `model_scan_auto` 默认都是 **False**：只有 `web_main.py` 按环境变量算过之后才传 True。
@@ -4897,4 +5006,23 @@ def make_server(root, port, web_dir, program_dir, sim=None, avatar_auto=False,
     holder["server"] = server
     if model_scan_auto and sim is not None:
         _start_model_auto_scan(sim, program_dir)
+    if roster_live_auto:
+        try:
+            server.roster_live_sync = _roster_live_sync(sim, program_dir)
+            server.roster_live_sync.start()
+        except Exception as exc:
+            _LOG.warning("背包内存自动同步没有启动：%s", exc)
+    elif ROSTER_LIVE_SYNC is not None:
+        # 测试注入的假同步挂在 server 上，便于 close 时停对应实例（钩子优先、关哪个停哪个）。
+        server.roster_live_sync = ROSTER_LIVE_SYNC
+    _orig_close = server.server_close
+    def _close_with_roster_live():
+        sync = getattr(server, "roster_live_sync", None) or ROSTER_LIVE_SYNC
+        if sync is not None:
+            try:
+                sync.stop(timeout=2.0)
+            except Exception:
+                pass
+        _orig_close()
+    server.server_close = _close_with_roster_live
     return server

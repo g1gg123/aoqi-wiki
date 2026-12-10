@@ -65,8 +65,110 @@ def _damaged(stream):
     return bool(stream.gaps) and stop < len(stream.data)
 
 
+def extract_pet_records_from_messages(messages):
+    """已解码消息序列 → (records, warehouse, warnings)，流式增量消费专用，**不抛** MessageError。
+
+    与 find_pet_records 同口径：2_1_10 取最后一份合法 pl（坏 pl 记 warning 并按无背包处理，
+    若其后/其间有合法 2_1_R 则仍产出仓库记录）；2_1_R 按实例 id 保留最新且顺序为首次出现序，
+    并跳过已在背包 pack_ids 中、且位置不晚于背包帧的实例（位置晚于背包帧的同 id 用仓库详情）；
+    2_1_S 取最后一份并归一 es/ns 为 elite/normal（坏数组记 warning 按空处理）。
+    整批没有任何精灵数据时返回 ([], None, warnings)；只有仓库列表时返回 warehouse 且 records 为空。
+    """
+    backpack_msg = None
+    backpack_pos = -1
+    first_views = []
+    last_views = {}
+    warehouse_msg = None
+    warnings = []
+    pos = 0
+    for msg in messages or ():
+        pos += 1
+        if not isinstance(msg, dict):
+            continue
+        cmd = msg.get("_cmd")
+        if cmd == PET_LIST_CMD:
+            backpack_msg = msg
+            backpack_pos = pos
+        elif cmd == PET_VIEW_CMD:
+            raw = msg.get("p")
+            if not isinstance(raw, dict) or "id" not in raw:
+                warnings.append("仓库精灵详情格式不对：p 不是包含 id 的对象，已跳过")
+                continue
+            iid = raw["id"]
+            try:
+                hash(iid)
+            except TypeError:
+                warnings.append("仓库精灵详情格式不对：实例 id 无效，已跳过")
+                continue
+            if iid not in last_views:
+                first_views.append(iid)
+            last_views[iid] = (pos, raw)
+        elif cmd == WAREHOUSE_LIST_CMD:
+            warehouse_msg = msg
+
+    pl = None
+    pack_ids = set()
+    if backpack_msg is not None:
+        candidate = backpack_msg.get("pl")
+        if isinstance(candidate, list):
+            pl = candidate
+            for raw in pl:
+                if isinstance(raw, dict):
+                    try:
+                        pack_ids.add(raw.get("id"))
+                    except TypeError:
+                        pass
+        else:
+            warnings.append("背包列表格式不对：pl 不是数组，已按无背包处理")
+
+    adopted_views = {}
+    for iid, (vpos, raw) in last_views.items():
+        if backpack_msg is None or pl is None or iid not in pack_ids or vpos > backpack_pos:
+            adopted_views[iid] = raw
+
+    warehouse = None
+    if warehouse_msg is not None:
+        es = warehouse_msg.get("es")
+        ns = warehouse_msg.get("ns")
+        if not isinstance(es, list):
+            warnings.append("精灵仓库列表格式不对：es 不是数组，已按空数组处理")
+            es = []
+        if not isinstance(ns, list):
+            warnings.append("精灵仓库列表格式不对：ns 不是数组，已按空数组处理")
+            ns = []
+        warehouse = {"elite": es, "normal": ns}
+
+    records = []
+    if pl is not None:
+        for raw in pl:
+            view_raw = None
+            view_pos = -1
+            if isinstance(raw, dict):
+                try:
+                    found = last_views.get(raw.get("id"))
+                except TypeError:
+                    found = None
+                if found is not None:
+                    view_pos, view_raw = found
+            if view_raw is not None and view_pos > backpack_pos:
+                records.append((view_raw, "仓库"))
+            else:
+                records.append((raw, "背包"))
+    for iid in first_views:
+        if iid in adopted_views and iid not in pack_ids:
+            records.append((adopted_views[iid], "仓库"))
+    return records, warehouse, warnings
+
+
 def find_pet_records(streams):
-    """按抓包顺序选择背包、仓库详情与仓库列表，返回 (记录来源列表, 仓库列表, warnings)。"""
+    """按抓包顺序选择背包、仓库详情与仓库列表，返回 (记录来源列表, 仓库列表, warnings)。
+
+    保留 pcap 流损坏检测与「坏 pl / 无数据」抛错语义（既有单测锁定）：先按旧口径把各流的
+    已采用消息帧号定下来并做丢包检查，再对**选中的帧**调用 extract_pet_records_from_messages()，
+    保证与 memlive 流式口径逐项一致；未被选中的历史帧不再参与结果（与旧实现同口径）。
+    """
+    # 全序消息（供共享提取函数）：位置即 (流序, 帧结束偏移)，与旧实现 (view[0], view[2]) 比较逐字节等价。
+    ordered_messages = []
     backpack = None
     first_views = []
     last_views = {}
@@ -81,6 +183,8 @@ def find_pet_records(streams):
         for _, end, msg in msgs:
             if not isinstance(msg, dict):
                 continue
+            if msg.get("_cmd") in (PET_LIST_CMD, PET_VIEW_CMD, WAREHOUSE_LIST_CMD):
+                ordered_messages.append((idx, end, msg))
             cmd = msg.get("_cmd")
             if cmd == PET_LIST_CMD:
                 backpack = (idx, s, end, msg)
@@ -117,7 +221,6 @@ def find_pet_records(streams):
                 except TypeError:
                     pass
 
-    # 先选出真正用于输出的消息，再检查其后方流是否可能藏有更新数据。
     adopted_views = {}
     for iid, view in last_views.items():
         if invalid_pl or iid not in pack_ids or backpack is None or (view[0], view[2]) > (backpack[0], backpack[2]):
@@ -130,7 +233,6 @@ def find_pet_records(streams):
         adopted.append(warehouse_list)
     last_idx = max((item[0] for item in adopted), default=None)
 
-    # 受损的流可能藏着更新的精灵数据，不能退回去用更早的记录。
     if any(last_idx is None or i > last_idx for i in damaged):
         raise MessageError("抓包不完整（有丢包，可能缺少最新的精灵数据），请重新抓包")
     for _, s, end, _ in adopted:
@@ -139,8 +241,20 @@ def find_pet_records(streams):
 
     if invalid_pl:
         raise MessageError("精灵数据格式不对：pl 不是数组")
-    if pl is None:
-        pl = []
+    if backpack is None and not adopted_views:
+        raise MessageError("没有抓到精灵数据：请在抓包开始后重新登录游戏，或在精灵仓库里逐只点开要读取的精灵")
+
+    # 全部相关帧按抓包全序喂给共享纯函数：共享函数内部的「最后一份/最新一份/首次序」
+    # 与逐字相同的 (流序, 结束偏移) 比较保证结果与旧实现一致；丢包/坏 pl 拒绝已在上面判定。
+    records, warehouse, extra_warnings = extract_pet_records_from_messages([m for _, _, m in ordered_messages])
+    # 提取函数会对每条坏 pl/仓库数组再记一次警告；与下方去重 warning 是同一错误，
+    # 旧单测只断言条数与内容（warehouse_list_normalizes 用例断言 len==1），故只合并新警告。
+    for warning in extra_warnings:
+        if warning not in warnings:
+            warnings.append(warning)
+    if not records:
+        raise MessageError("没有抓到精灵数据：请在抓包开始后重新登录游戏，或在精灵仓库里逐只点开要读取的精灵")
+    return records, warehouse, warnings
 
     warehouse = None
     if warehouse_list is not None:

@@ -56,6 +56,49 @@ export function runningOf(groups) {
   return null;
 }
 
+
+/** 内存自动同步状态 -> 卡片视图（纯函数，不读 DOM）。phase 六种固定取值，文案与按钮标签集中这里。 */
+export const ROSTER_LIVE_PHASES = {
+  stopped: "已暂停", waiting_game: "等待游戏启动", watching: "监听中", scanning: "扫描中",
+  unsupported: "当前平台不支持", error: "同步异常"
+};
+
+export function rosterLiveView(state) {
+  const st = state && typeof state === "object" ? state : {};
+  const phase = ROSTER_LIVE_PHASES[st.phase] ? st.phase : "stopped";
+  const running = phase === "watching" || phase === "waiting_game" || phase === "scanning";
+  const title = (st.window_title || "") + (st.pid ? "（PID " + st.pid + "）" : "");
+  return {
+    phase,
+    label: ROSTER_LIVE_PHASES[phase],
+    running,
+    supported: st.supported !== false,
+    pidText: title || "未附着游戏进程",
+    countText: (st.roster_count === null || st.roster_count === undefined ? "—" : st.roster_count)
+      + " 只" + (st.warehouse_pending_count ? "（仓库待点开灵初 " + st.warehouse_pending_count + " 只）" : ""),
+    lastSyncText: st.last_sync_at || st.roster_generated_at || "—",
+    summaryText: st.last_summary || "尚未同步到新数据（打开游戏后自动更新背包，仓库精灵点开看过即同步详情）。",
+    notes: Array.isArray(st.notes) ? st.notes.slice() : [],
+    errorText: st.error || "",
+    toggleLabel: running ? "暂停同步" : "开启自动同步",
+  };
+}
+
+/** 快扫结果 -> 就地提示文案（推荐页横幅按钮共用；reason=no_game 走规格原文）。 */
+export function rosterLiveScanText(result) {
+  if (!result || typeof result !== "object") return "从游戏内存刷新失败：没有返回结果（请确认本地服务正在运行）。";
+  if (result.reason === "no_game") return "未检测到运行中的游戏窗口，请先打开 Air/My 奥奇后再点刷新。";
+  if (result.reason === "timeout") return "内存快扫超时（3 秒内没有扫完），请确认游戏窗口没有最小化后再试一次。";
+  if (result.ok === false) {
+    const err = result.error || (result.state && result.state.error) || "未知错误";
+    return "从游戏内存刷新失败：" + err;
+  }
+  const st = result.state || {};
+  const when = st.last_sync_at || st.roster_generated_at || "刚刚";
+  const summary = st.last_summary || "已从游戏内存同步最新背包。";
+  return "已刷新（" + when + "）：" + summary;
+}
+
 /** 刚跑完的任务在卡片里的横幅文案：退出码 0 才算「更新完成」，其他是失败、没写完成是中断。 */
 export function doneText(job) {
   if (!job || !job.finished) return "更新中断（窗口被关掉或进程被结束），";

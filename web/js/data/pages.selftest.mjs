@@ -156,6 +156,12 @@ const scenario = {
   arena: { kinds: KINDS, tasks: TASKS, jobs: [], running: null },
   roster: { kinds: ROSTER_KINDS, jobs: [], running: null },
   model: modelStatus(),
+  live: { phase: "watching", supported: true, auto_enabled: true, pid: 4242, window_title: "Air奥奇传说",
+    roster_path: "C:/合成/output/roster.json", poll_seconds: 4.0, last_scan_at: "2026-12-10T11:52:10",
+    last_sync_at: "2026-12-10T11:51:42", roster_generated_at: "2026-12-10T11:51:42",
+    roster_count: 142, warehouse_pending_count: 3,
+    session_stats: { scans: 12, frames: 5, writes: 2, updated: 8, added: 1 },
+    last_summary: "本次更新 6 只、新增 1 只（背包 6 / 仓库 1），保留未变动 135 只", notes: [], error: null },
 };
 const calls = [];
 globalThis.fetch = async (url, options) => {
@@ -177,6 +183,16 @@ globalThis.fetch = async (url, options) => {
     body = scenario.model;
   } else if (target.startsWith("/api/arena/jobs/log")) {
     body = { job_id: ARENA_ID, lines: ["==== 5 人试点 开始 ====", "守阵行"] };
+  } else if (target.startsWith("/api/roster/live/scan")) {
+    body = { ok: true, synced: true, reason: "scanned", state: scenario.live };
+  } else if (target.startsWith("/api/roster/live/start")) {
+    scenario.live = Object.assign({}, scenario.live, { phase: "watching" });
+    body = scenario.live;
+  } else if (target.startsWith("/api/roster/live/stop")) {
+    scenario.live = Object.assign({}, scenario.live, { phase: "stopped" });
+    body = scenario.live;
+  } else if (target.startsWith("/api/roster/live")) {
+    body = scenario.live;
   } else if (target.startsWith("/api/roster/jobs/log")) {
     body = { job_id: ROSTER_ID, lines: ["==== 更新背包与仓库灵初精灵 开始 ====", "背包行"] };
   } else if (target.startsWith("/api/arena/jobs/start")) {
@@ -213,8 +229,11 @@ const pageText = () => text(box);
 
 check("标题是更新数据", pageText().includes("更新数据"));
 check("有返回查看器链接", all(box).some((node) => node.tagName === "a" && node.attrs.href === "#/"));
-check("两张工具卡都在", pageText().includes("更新排行榜守阵")
-  && pageText().includes("更新背包和仓库灵初精灵"));
+check("两张工具卡都在（pktmon 兜底标题已更新）", pageText().includes("更新排行榜守阵")
+  && pageText().includes("背包与仓库抓包更新（pktmon 管理员兜底，含 Excel 导出）"));
+check("内存同步卡在最前且在跑", pageText().includes("背包与仓库内存自动同步（免管理员，推荐）")
+  && pageText().includes("监听中") && pageText().includes("142 只"));
+check("内存同步卡有扫一次与暂停按钮", buttons(box, "立即扫一次").length === 1 && buttons(box, "暂停同步").length === 1);
 check("顶部说明提到 UAC 与同时只跑一个", pageText().includes("UAC") && pageText().includes("同一时间只能跑一个任务"));
 check("守阵卡列出全部抓取种类", Object.keys(KINDS).every((key) => pageText().includes(KINDS[key])));
 check("背包卡提醒要在控制台里操作", pageText().includes("控制台窗口")
@@ -454,6 +473,18 @@ await rendering;
 eq("切走后不再新增定时器", timers.handles.length, 1);
 check("切走后页面已停止（监听也摘了）", (winHandlers["hashchange"] || []).length === 0);
 
+// 内存同步按钮：点「立即扫一次」发 POST /scan 并就地回显；点「暂停同步」切到已暂停文案
+const liveScanPostedBefore = calls.filter((item) => item.url.startsWith("/api/roster/live/scan")).length;
+buttons(box, "立即扫一次")[0].fire("click");
+await flush();
+eq("点立即扫一次只发一次请求", calls.filter((item) => item.url.startsWith("/api/roster/live/scan")).length, liveScanPostedBefore + 1);
+check("扫一次后就地回显已刷新", pageText().includes("已刷新") && pageText().includes("本次更新 6 只"));
+buttons(box, "暂停同步")[0].fire("click");
+await flush();
+check("暂停后按钮变开启且状态已暂停", buttons(box, "开启自动同步").length === 1 && pageText().includes("已暂停"));
+buttons(box, "开启自动同步")[0].fire("click");
+await flush();
+check("开启后回到监听中", pageText().includes("监听中") && buttons(box, "暂停同步").length === 1);
 // ---------------------------------------------------------------- 结果
 const total = passed + failures.length;
 if (failures.length) {

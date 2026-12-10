@@ -1165,6 +1165,10 @@ tr.arena-active td { background: var(--mid); }
   border-left: 4px solid var(--warn); border-radius: var(--radius);
   background: var(--panel-2); color: var(--warn); font-size: 12px; line-height: 1.5;
   white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
+/* 方案 C：过期横幅内的行内刷新按钮 + 数据页同步卡相位标签。 */
+.rec-warn-refresh { margin-left: 8px; padding: 2px 10px; font-size: 12px; }
+.rec-warn-note { margin-left: 8px; }
+.data-live-phase { font-weight: 600; }
 .rec-portfolio { border: 1px solid var(--line-soft); border-radius: var(--radius);
   padding: 6px 10px; margin: 8px 0; background: var(--panel); }
 .rec-portfolio h4 { margin: 0 0 4px; font-size: 13px; color: var(--accent); }

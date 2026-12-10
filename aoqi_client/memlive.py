@@ -95,6 +95,12 @@ PVP_OWN_FORMATION_COMMANDS = ("2_2_10", "16_5_0")
 # 战报基准导出的完整命令表（只读常量；不改变 WATCH_COMMANDS 本身）。
 PVP_BENCHMARK_COMMANDS = WATCH_COMMANDS + PVP_BATTLE_REVIEW_COMMANDS + PVP_OWN_FORMATION_COMMANDS
 
+# 背包与仓库精灵内存自动同步专用命令表（2026-12-10 方案 C）：只搜本人账号的
+# 背包列表（2_1_10）、仓库精灵详情（2_1_R）和仓库列表（2_1_S）。
+# **严禁**把这三条塞进 WATCH_COMMANDS——WATCH_COMMANDS 是实时对手既有口径，
+# 成员与顺序有测试精确断言；本表只经 MemoryFrameCollector(commands=ROSTER_COMMANDS) 启用。
+ROSTER_COMMANDS = ("2_1_10", "2_1_R", "2_1_S")
+
 # 单帧消息体上限（超过就不是帧，别拿去解码）。
 MAX_BODY = 2 * 1024 * 1024
 # 大堆段分块读取参数（Air奥奇 Ruffle/Rust 堆段常为 20~200MB，按 16MB 重叠分块避免 OOM 与漏帧）。

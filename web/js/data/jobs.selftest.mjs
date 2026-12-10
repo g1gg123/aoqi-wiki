@@ -1,7 +1,7 @@
 // 更新数据页的纯函数自检（Node，不连网络、不读真实数据）：node web/js/data/jobs.selftest.mjs
 // 只断言纯函数与文案；页面接线由 pages.selftest.mjs 用 DOM 桩跑真实模块。退出码 0 = 全部通过。
-import { ARENA_HINT, ROSTER_HINT, TOOLS, doneText, mergeJobs, rosterRequest, runningOf,
-  toolText } from "./jobs.js";
+import { ARENA_HINT, ROSTER_HINT, ROSTER_LIVE_PHASES, TOOLS, doneText, mergeJobs, rosterLiveScanText,
+  rosterLiveView, rosterRequest, runningOf, toolText } from "./jobs.js";
 
 const failures = [];
 let passed = 0;
@@ -91,6 +91,27 @@ eq("有 finished 但没退出码也当失败", doneText({ finished: 1792400600, 
 eq("没 finished 是中断", doneText({ finished: null, exit_code: null }).startsWith("更新中断"), true);
 eq("空任务是中断", doneText(null).startsWith("更新中断"), true);
 
+// ---- rosterLiveView / rosterLiveScanText（方案 C 纯函数）
+eq("六种相位文案齐", Object.keys(ROSTER_LIVE_PHASES).sort(),
+  ["error", "scanning", "stopped", "unsupported", "waiting_game", "watching"]);
+const liveWatching = rosterLiveView({ phase: "watching", pid: 4242, window_title: "Air奥奇传说",
+  roster_count: 142, warehouse_pending_count: 3, last_sync_at: "2026-12-10T11:52:10",
+  last_summary: "本次更新 6 只" });
+eq("监听中文案", liveWatching.label, "监听中");
+eq("监听中在跑", liveWatching.running, true);
+eq("切换按钮是暂停", liveWatching.toggleLabel, "暂停同步");
+check("进程信息带 PID 与标题", liveWatching.pidText.includes("4242") && liveWatching.pidText.includes("Air奥奇传说"));
+check("只数含待点开", liveWatching.countText.includes("142") && liveWatching.countText.includes("待点开灵初 3"));
+eq("未知相位退回已暂停", rosterLiveView({ phase: "???" }).label, "已暂停");
+eq("空状态退回已暂停", rosterLiveView(null).label, "已暂停");
+eq("空状态未附着文案", rosterLiveView(null).pidText, "未附着游戏进程");
+eq("暂停态按钮是开启", rosterLiveView({ phase: "stopped" }).toggleLabel, "开启自动同步");
+eq("不支持态文案", rosterLiveView({ phase: "unsupported" }).label, "当前平台不支持");
+eq("no_game 走规格原文", rosterLiveScanText({ ok: true, reason: "no_game" }),
+  "未检测到运行中的游戏窗口，请先打开 Air/My 奥奇后再点刷新。");
+check("timeout 给中文提示", rosterLiveScanText({ ok: false, reason: "timeout" }).includes("超时"));
+check("成功带时间与摘要", rosterLiveScanText({ ok: true, synced: true, state: { last_sync_at: "2026-12-10T12:00:00", last_summary: "本次更新 2 只" } }).includes("本次更新 2 只"));
+check("失败带错误原文", rosterLiveScanText({ ok: false, reason: "error", error: "磁盘损坏" }).includes("磁盘损坏"));
 // ---------------------------------------------------------------- 结果
 const total = passed + failures.length;
 if (failures.length) {

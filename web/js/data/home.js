@@ -8,7 +8,7 @@ import { getManifest, onManifestReload, statusText } from "../assets.js";
 import { absentText, coverageText, maybeStart } from "../avatar-sync.js";
 import * as modelSync from "../model-sync.js";
 import { formatTime, jobRequest, jobStateText, jobSummary } from "../arena/data.js";
-import { ARENA_HINT, ROSTER_HINT, doneText, mergeJobs, rosterRequest, runningOf, toolText } from "./jobs.js";
+import { ARENA_HINT, ROSTER_HINT, doneText, mergeJobs, rosterLiveScanText, rosterLiveView, rosterRequest, runningOf, toolText } from "./jobs.js";
 
 const AVATAR_RUNNING = ["运行中", "等待提权"];
 
@@ -127,7 +127,59 @@ export async function render(c) {
     }
   });
 
-  // ---------------------------------------------------------------- 背包更新卡
+  // ---------------------------------------------------------------- 背包与仓库内存自动同步卡（方案 C，置于 pktmon 卡之前）
+  const rosterLiveBox = el("div", {});
+  const rosterLiveNote = el("div", { class: "muted" });
+  const rosterLiveScanBtn = el("button", { class: "primary" }, "立即扫一次");
+  const rosterLiveToggleBtn = el("button", {}, "开启自动同步");
+  let rosterLiveState = null;
+  const drawRosterLive = (st) => {
+    if (!st || st.error) {
+      fill(rosterLiveBox, el("div", { class: "error" }, "读取内存同步状态失败：" + message(st && st.error)));
+      rosterLiveScanBtn.disabled = false;
+      rosterLiveToggleBtn.disabled = false;
+      rosterLiveToggleBtn.textContent = "开启自动同步";
+      return;
+    }
+    rosterLiveState = st;
+    const view = rosterLiveView(st);
+    const liveLines = [
+      el("div", {}, "状态：", el("span", { class: "data-live-phase" }, view.label), "　", view.pidText),
+      el("div", {}, "背包共 " + view.countText + "　上次同步 " + view.lastSyncText),
+      el("div", { class: "muted" }, view.summaryText),
+    ];
+    if (view.notes.length) liveLines.push(el("div", { class: "muted" }, view.notes.map((n) => el("div", {}, n))));
+    if (view.errorText) liveLines.push(el("div", { class: "error" }, view.errorText));
+    fill(rosterLiveBox, liveLines);
+    rosterLiveToggleBtn.textContent = view.toggleLabel;
+    rosterLiveScanBtn.disabled = !view.supported;
+    rosterLiveToggleBtn.disabled = !view.supported;
+  };
+  rosterLiveScanBtn.addEventListener("click", async () => {
+    rosterLiveScanBtn.disabled = true;
+    try {
+      const res = await api.rosterLiveScan({});
+      fill(rosterLiveNote, el("div", {}, rosterLiveScanText(res)));
+      drawRosterLive(res && res.state ? res.state : rosterLiveState);
+    } catch (err) {
+      fill(rosterLiveNote, el("div", { class: "error" }, "立即扫一次失败：" + message(err)));
+    } finally {
+      rosterLiveScanBtn.disabled = false;
+    }
+  });
+  rosterLiveToggleBtn.addEventListener("click", async () => {
+    rosterLiveToggleBtn.disabled = true;
+    try {
+      const view = rosterLiveView(rosterLiveState);
+      const res = view.running ? await api.rosterLiveStop({}) : await api.rosterLiveStart({});
+      drawRosterLive(res);
+    } catch (err) {
+      fill(rosterLiveNote, el("div", { class: "error" }, "切换自动同步失败：" + message(err)));
+      rosterLiveToggleBtn.disabled = false;
+    }
+  });
+
+  // ---------------------------------------------------------------- 背包更新卡（pktmon 管理员兜底）
   const codeInput = el("input", { type: "text",
     placeholder: "阵型代码 AQ…LEGEND（可留空，留空就不解析阵位）" });
   const rosterStart = el("button", { class: "primary" }, "开始更新");
@@ -400,6 +452,12 @@ export async function render(c) {
 
   c.append(el("div", { class: "data-cards" },
     el("div", { class: "data-card" },
+      el("h3", {}, "背包与仓库内存自动同步（免管理员，推荐）"),
+      el("div", { class: "muted" }, "游戏开着即可自动更新背包（2_1_10）；仓库精灵在游戏里点开查看过就会自动同步详情（2_1_R），全程无需管理员权限。"),
+      rosterLiveBox,
+      el("div", { class: "controls" }, rosterLiveScanBtn, rosterLiveToggleBtn),
+      rosterLiveNote),
+    el("div", { class: "data-card" },
       el("h3", {}, "更新排行榜守阵"),
       el("div", { class: "notice" }, ARENA_HINT),
       kindBox,
@@ -407,7 +465,7 @@ export async function render(c) {
       el("div", { class: "controls" }, taskBox, onlyBox, arenaStart),
       arenaStatus),
     el("div", { class: "data-card" },
-      el("h3", {}, "更新背包和仓库灵初精灵"),
+      el("h3", {}, "背包与仓库抓包更新（pktmon 管理员兜底，含 Excel 导出）"),
       el("div", { class: "notice" }, ROSTER_HINT),
       el("div", { class: "controls" }, codeInput, rosterStart),
       rosterStatus),
@@ -511,11 +569,13 @@ export async function render(c) {
       // 建模状态并入同一拍（不新增定时器）；接口单独失败只让那张卡显示错误，不拖垮整页
       const results = await Promise.all([api.arenaJobs(), api.rosterJobs(),
         api.avatarStatus().catch((err) => ({ error: err })),
-        api.modelStatus().catch((err) => ({ error: err }))]);
+        api.modelStatus().catch((err) => ({ error: err })),
+        api.rosterLive().catch((err) => ({ error: err }))]);
       arenaData = results[0];
       rosterData = results[1];
       avatarState = results[2];
       modelState = results[3];
+      drawRosterLive(results[4]);
     } catch (err) {
       fill(listBox, el("div", { class: "error" }, "读取任务状态失败：" + message(err)));
       return;

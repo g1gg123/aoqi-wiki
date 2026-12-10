@@ -15,6 +15,7 @@ import traceback
 
 from aoqi_sim.avatar_jobs import auto_enabled
 from aoqi_sim.model_jobs import auto_scan_enabled
+from aoqi_sim.roster_live import auto_enabled as roster_live_auto_enabled
 from aoqi_sim.webserver import SimContext, make_server
 from tools.web_pvp_export import PvpExportManager, attach_pvp_export
 
@@ -52,7 +53,7 @@ def _viewer_live_probe():
 def create_server(port=None, root=None, cache=None, roster_dir=None, capture_dir=None,
                   port_game=8001, benchmark_dir=None, calibration_dir=None,
                   avatar_auto=False, model_scan_auto=False, pvp_export=True,
-                  collector_factory=None):
+                  collector_factory=None, roster_live_auto=False):
     """按参数起一个已经挂好 /api/pvp-export 的服务（测试只用它，不跑 main）。
 
     - 路径默认值全部相对程序目录：output / cache / 程序目录 / 程序目录；
@@ -69,7 +70,8 @@ def create_server(port=None, root=None, cache=None, roster_dir=None, capture_dir
                      capture_dir=capture_root)
     server = make_server(root, DEFAULT_PORT if port is None else int(port),
                          os.path.join(PROGRAM_DIR, "web"), PROGRAM_DIR, sim=sim,
-                         avatar_auto=avatar_auto, model_scan_auto=model_scan_auto)
+                         avatar_auto=avatar_auto, model_scan_auto=model_scan_auto,
+                         roster_live_auto=roster_live_auto)
     if not pvp_export:
         server.pvp_export_manager = None
         return server
@@ -97,6 +99,8 @@ def main(argv=None):
     p.add_argument("--cache", default=None, help="官方资源缓存目录，默认程序目录下的 cache")
     p.add_argument("--roster-dir", default=None, help="只读资产目录（含 output/roster.json），默认程序目录")
     p.add_argument("--capture-dir", default=None, help="只读抓包目录（含 capture/），默认程序目录")
+    p.add_argument("--no-roster-live", action="store_true",
+                   help="关闭背包/仓库内存自动同步（默认开；AOQI_ROSTER_LIVE_AUTO=0 也可关闭）")
     a = p.parse_args(argv)
     root = _abs(a.root, os.path.join(PROGRAM_DIR, "output"))
     if not os.path.isdir(root):
@@ -109,10 +113,13 @@ def main(argv=None):
     auto = auto_enabled()
     # 新精灵自动探测（档位 A）：环境变量 AOQI_MODEL_AUTO_SCAN（默认开）；同样默认关、只在这里打开
     model_auto = auto_scan_enabled()
+    # 背包内存自动同步（方案 C）：默认开（环境变量 AOQI_ROSTER_LIVE_AUTO 未关且未传 --no-roster-live）
+    roster_live_on = roster_live_auto_enabled() and not a.no_roster_live
     try:
         server = create_server(port=a.port, root=root, cache=cache, roster_dir=roster_dir,
                                capture_dir=capture_dir, port_game=a.port_game,
-                               avatar_auto=auto, model_scan_auto=model_auto)
+                               avatar_auto=auto, model_scan_auto=model_auto,
+                               roster_live_auto=roster_live_on)
     except OSError as e:
         print("端口 %d 无法使用（可能已被占用）：%s" % (a.port, e), file=sys.stderr)
         return 1
@@ -120,6 +127,10 @@ def main(argv=None):
           % (server.server_address[1], root), flush=True)
     print("官方资源在第一次调用模拟接口时加载（缓存目录 %s，游戏端口 %d）；头像自动补齐：%s"
           % (cache, a.port_game, "开（AOQI_AVATAR_AUTO_SYNC 未设为 0）" if auto else "关（AOQI_AVATAR_AUTO_SYNC=0）"),
+          flush=True)
+    print("背包/仓库内存自动同步：%s"
+          % ("开（每 4 秒只读监听 Air/My 奥奇，免管理员；设 AOQI_ROSTER_LIVE_AUTO=0 或 --no-roster-live 可关闭）"
+             if roster_live_on else "关（AOQI_ROSTER_LIVE_AUTO=0 或已传 --no-roster-live；仍可在更新数据页手动开启）"),
           flush=True)
     print("新精灵自动探测：%s"
           % ("开（AOQI_MODEL_AUTO_SCAN 未设为 0；启动后后台扫描一次建模缺口）" if model_auto

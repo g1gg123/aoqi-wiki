@@ -78,6 +78,11 @@ export const api = {
   rosterJobs: () => getJSON("/api/roster/jobs"),
   rosterJobLog: (id, lines) => getJSON("/api/roster/jobs/log" + query({ id, lines })),
   rosterJobStart: (body) => postJSON("/api/roster/jobs/start", body),
+  // 背包与仓库内存自动同步（方案 C）：只读内存、免管理员；state 不触发扫描，scan 带 3 秒硬超时
+  rosterLive: () => getJSON("/api/roster/live"),
+  rosterLiveStart: (body) => postJSON("/api/roster/live/start", body || {}),
+  rosterLiveStop: (body) => postJSON("/api/roster/live/stop", body || {}),
+  rosterLiveScan: (body) => postJSON("/api/roster/live/scan", body || {}),
   // 新精灵头像：status 只读文件（不加载官方资源、绝不触发同步）；sync 查运行状态；start 起后台补齐
   avatarStatus: () => getJSON("/api/avatar/status"),
   avatarSync: (id) => getJSON("/api/avatar/sync" + query({ job: id })),

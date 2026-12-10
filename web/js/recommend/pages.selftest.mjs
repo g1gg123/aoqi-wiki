@@ -208,7 +208,11 @@ const SWEEP_RESULT_PORTFOLIO3 = Object.assign({}, SWEEP_RESULT, {
 });
 const calls = [];
 const scenario = { jobPolls: 0, sweepPolls: 0, jobPostError: false, jobStuck: false,
-  live: null, solvers: null, mapElitesAvailable: true, sweepResult: null };
+  live: null, solvers: null, mapElitesAvailable: true, sweepResult: null,
+  rosterLiveScan: { ok: true, synced: true, reason: "scanned", state: { phase: "watching", supported: true,
+    pid: 4242, window_title: "Air奥奇传说", roster_generated_at: "2026-12-10T12:00:00",
+    last_sync_at: "2026-12-10T12:00:00", roster_count: 143, warehouse_pending_count: 0,
+    last_summary: "本次更新 2 只、新增 1 只（背包 2 / 仓库 0），保留未变动 141 只" } } };
 globalThis.fetch = async (url, options) => {
   const target = String(url);
   calls.push({ url: target, options: options || {} });
@@ -268,6 +272,8 @@ globalThis.fetch = async (url, options) => {
           requires: ["ribs", "ortools"], missing: [], note: "别名" },
       ],
     };
+  } else if (target.startsWith("/api/roster/live/scan")) {
+    body = scenario.rosterLiveScan;
   } else if (target.startsWith("/api/catalog")) {
     body = { pets: [{ race_id: 7666, base_race_id: 7666, name: "[灵初]至高王者·龙尊" },
       { race_id: 6984, base_race_id: 6984, name: "[灵初]殛灭战神·雷" }] };
@@ -506,6 +512,20 @@ button(freshBox3, "开始推荐").fire("click");
 await flushTicks(12);
 await runTimers(4);
 eq("缺 roster_freshness 不渲染横幅", findByClass(freshBox3, "rec-warn").length, 0);
+// 横幅内「从游戏内存刷新」：成功就地回显时间与摘要；无游戏给规格原文提示
+const refreshBtn = button(freshBox, "从游戏内存刷新");
+check("横幅内有从游戏内存刷新按钮", Boolean(refreshBtn));
+const scanBefore = calls.filter((item) => item.url.startsWith("/api/roster/live/scan")).length;
+refreshBtn.fire("click");
+await flushTicks(12);
+eq("点刷新只发一次 scan", calls.filter((item) => item.url.startsWith("/api/roster/live/scan")).length, scanBefore + 1);
+has("刷新成功就地回显最新同步", text(freshBox), "本次更新 2 只");
+scenario.rosterLiveScan = { ok: true, synced: false, reason: "no_game", state: { phase: "waiting_game" } };
+refreshBtn.fire("click");
+await flushTicks(12);
+has("无游戏时提示先开游戏", text(freshBox), "未检测到运行中的游戏窗口");
+scenario.rosterLiveScan = { ok: true, synced: true, reason: "scanned", state: { phase: "watching", last_sync_at: "2026-12-10T12:00:00", last_summary: "本次更新 2 只" } };
+
 
 // M4：求解器切换 / 必带精灵 / 先速余量 / 零模板 / 经验池
 scenario.jobPolls = 0;
