@@ -1,0 +1,22 @@
+{
+  "popup_consume_guard": {
+    "recognition": "OCR",
+    "expected": ["钻石", "购买", "消耗", "花费", "确定购买", "充值", "解锁", "元宝", "点券"],
+    "action": "DoNothing",
+    "description": "消费黑名单 OCR 哨兵：命中任意词条立即 PAUSED_NEEDS_HUMAN 并落盘截图，绝不点击确认（与 guard.CONSUME_BLACKLIST 同口径）"
+  },
+  "popup_unknown_close": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_modal_close_x.png",
+    "roi": [843, 50, 80, 60],
+    "target": [883, 80],
+    "action": "Click",
+    "description": "普通弹窗右上关闭（仅守阵弹窗口径；其余弹窗先截图上报再决定）"
+  },
+  "popup_dangerous_never_click": {
+    "recognition": "OCR",
+    "expected": ["确定购买", "钻石不足", "花费"],
+    "action": "DoNothing",
+    "description": "高危消费确认节点：只识别上报，任何自动化路径都不允许点击（挑战/购买/扫荡一律禁点）"
+  }
+}

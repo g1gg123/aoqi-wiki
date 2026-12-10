@@ -1,0 +1,319 @@
+{
+  "arena_home": {
+    "recognition": "TemplateMatch",
+    "template": "image/tab_legend.png",
+    "roi": [
+      128,
+      18,
+      110,
+      28
+    ],
+    "action": "DoNothing",
+    "description": "传奇竞技场页签选中态（竞技场主页左上）。经典页签为 image/tab_classic.png，ROI [15,18,110,28]。"
+  },
+  "arena_defend_modal": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_modal_challenge.png",
+    "roi": [
+      370,
+      458,
+      220,
+      56
+    ],
+    "action": "DoNothing",
+    "description": "守阵查看弹窗底部挑战按钮（仅识别，自动化绝不点击）。关闭按钮 image/btn_modal_close_x.png，中心 (883,80)。"
+  },
+  "arena_view_slot0": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_view_icon.png",
+    "roi": [
+      100,
+      280,
+      100,
+      80
+    ],
+    "target": [
+      148,
+      320
+    ],
+    "action": "Click",
+    "description": "左下槽位查看守阵（0 消耗只读点击）"
+  },
+  "arena_view_slot1": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_view_icon.png",
+    "roi": [
+      240,
+      150,
+      90,
+      90
+    ],
+    "target": [
+      283,
+      193
+    ],
+    "action": "Click",
+    "description": "左中槽位查看守阵（0 消耗只读点击）"
+  },
+  "arena_view_slot2": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_view_icon.png",
+    "roi": [
+      420,
+      95,
+      100,
+      80
+    ],
+    "target": [
+      469,
+      133
+    ],
+    "action": "Click",
+    "description": "顶部槽位查看守阵（0 消耗只读点击）"
+  },
+  "arena_view_slot3": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_view_icon.png",
+    "roi": [
+      615,
+      150,
+      90,
+      90
+    ],
+    "target": [
+      660,
+      192
+    ],
+    "action": "Click",
+    "description": "右中槽位查看守阵（0 消耗只读点击）"
+  },
+  "arena_view_slot4": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_view_icon.png",
+    "roi": [
+      755,
+      280,
+      100,
+      80
+    ],
+    "target": [
+      802,
+      319
+    ],
+    "action": "Click",
+    "description": "右下槽位查看守阵（0 消耗只读点击）"
+  },
+  "arena_modal_close": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_modal_close_x.png",
+    "roi": [
+      843,
+      50,
+      80,
+      60
+    ],
+    "target": [
+      883,
+      80
+    ],
+    "action": "Click",
+    "description": "守阵弹窗关闭 X（0 消耗）"
+  },
+  "arena_refresh_free": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_refresh.png",
+    "roi": [
+      590,
+      510,
+      140,
+      36
+    ],
+    "target": [
+      660,
+      528
+    ],
+    "action": "Click",
+    "description": "免费刷新对手（仅经护栏的 recover_or_navigate 可达；付费刷新弹窗由 common_popups 拦截）"
+  },
+  "arena_result_page": {
+    "recognition": "DirectHit",
+    "action": "DoNothing",
+    "description": "战斗结算页；知道了按钮 (488,369) 已实测校准（Step3）"
+  },
+  "arena_vs_tactics": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_vs_tactics.png",
+    "roi": [
+      220,
+      460,
+      120,
+      60
+    ],
+    "target": [
+      269,
+      488
+    ],
+    "action": "Click",
+    "description": "VS 弹窗左下战术入口（Step3 实机校准）"
+  },
+  "arena_tactics_top_tab": {
+    "recognition": "TemplateMatch",
+    "template": "image/tab_tactics_stage.png",
+    "roi": [
+      790,
+      0,
+      110,
+      50
+    ],
+    "target": [
+      837,
+      22
+    ],
+    "action": "Click",
+    "description": "布阵页顶部战术阶段，展开底部工具栏（Step3 实机校准）"
+  },
+  "arena_tactics_import": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_tactics_import.png",
+    "roi": [
+      285,
+      495,
+      110,
+      50
+    ],
+    "target": [
+      325,
+      518
+    ],
+    "action": "Click",
+    "description": "底部栏导入按钮（Step3 实机校准）"
+  },
+  "arena_import_field": {
+    "recognition": "TemplateMatch",
+    "template": "image/input_import_field.png",
+    "roi": [
+      380,
+      250,
+      220,
+      60
+    ],
+    "target": [
+      478,
+      278
+    ],
+    "action": "Click",
+    "description": "导入弹窗输入框中心（Step3 实机校准）"
+  },
+  "arena_import_submit": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_import_submit.png",
+    "roi": [
+      400,
+      350,
+      180,
+      60
+    ],
+    "target": [
+      480,
+      378
+    ],
+    "action": "Click",
+    "description": "导入弹窗导入阵型按钮（未自动提交时兜底，Step3 实机校准）"
+  },
+  "arena_import_preview_confirm": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_preview_confirm_import.png",
+    "roi": [
+      590,
+      495,
+      180,
+      55
+    ],
+    "target": [
+      660,
+      522
+    ],
+    "action": "Click",
+    "description": "导入预览页确定导入（Step3 实机校准）"
+  },
+  "arena_import_preview_close": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_preview_close_x.png",
+    "roi": [
+      885,
+      5,
+      70,
+      55
+    ],
+    "target": [
+      918,
+      32
+    ],
+    "action": "Click",
+    "description": "导入预览页关闭（放弃导入，Step3 实机校准）"
+  },
+  "arena_tactics_close": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_tactics_close_x.png",
+    "roi": [
+      885,
+      5,
+      70,
+      55
+    ],
+    "target": [
+      918,
+      32
+    ],
+    "action": "Click",
+    "description": "战术页关闭，返回 VS 弹窗（Step3 实机校准）"
+  },
+  "arena_vs_challenge": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_vs_challenge.png",
+    "roi": [
+      430,
+      458,
+      180,
+      58
+    ],
+    "target": [
+      506,
+      486
+    ],
+    "action": "Click",
+    "description": "VS 弹窗挑战开战按钮（仅经护栏与战前检查后可达，Step3 实机校准）"
+  },
+  "arena_battle_skip": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_battle_skip.png",
+    "roi": [
+      890,
+      510,
+      65,
+      45
+    ],
+    "target": [
+      936,
+      541
+    ],
+    "action": "Click",
+    "description": "战斗中右下角跳过（Step3 实机校准）"
+  },
+  "arena_result_confirm": {
+    "recognition": "TemplateMatch",
+    "template": "image/btn_result_confirm.png",
+    "roi": [
+      420,
+      340,
+      140,
+      60
+    ],
+    "target": [
+      488,
+      369
+    ],
+    "action": "Click",
+    "description": "结算页知道了（Step3 实机校准）"
+  }
+}

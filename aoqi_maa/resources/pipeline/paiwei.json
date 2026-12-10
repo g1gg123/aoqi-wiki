@@ -1,0 +1,72 @@
+{
+  "paiwei_home": {
+    "recognition": "DirectHit",
+    "target": [367, 368],
+    "action": "DoNothing",
+    "template": "paiwei_start_match.png",
+    "description": "排位赛主页: 金色「开始匹配」中心 (367,368) 已实测点击成功, 模板 paiwei_start_match.png 裁自 live_paiwei_home.png (2026-12-10); 大厅进排位入口 PAIWEI_OPEN_RANK=(798,279)。"
+  },
+  "paiwei_matching": {
+    "recognition": "DirectHit",
+    "target": [367, 368],
+    "action": "DoNothing",
+    "description": "匹配等待页: 同位按钮变为「取消匹配」中心 (367,368), 对手经 LiveSession 16_6_11 真实推送捕获 (p={uid,n,sp,isd,cf,cl,fts}, 2026-12-10 实机样本)。"
+  },
+  "paiwei_prep": {
+    "recognition": "DirectHit",
+    "target": [484, 420],
+    "action": "DoNothing",
+    "template": "paiwei_prep_ready.png",
+    "description": "排位准备页: 中央「准备」中心 (484,420)、左下「阵型」入口 (236,511)、右上蓝底白叉关闭 (879,44, 非战术页 (918,32))、倒计时区 ROI (430,332,100,32); 战术页导码流复用已实机坐标 (837,22)->(325,518)->(478,278)->(660,522)->(918,32); 120 秒倒计时, 局内只走 L1/L2/L3 快算; 战前门禁 inspect_paiwei_prep_preflight 先行校验。"
+  },
+  "paiwei_prep_close": {
+    "recognition": "DirectHit",
+    "target": [879, 44],
+    "action": "DoNothing",
+    "template": "paiwei_prep_close.png",
+    "description": "准备页右上蓝底白叉关闭中心 (879,44), 模板 paiwei_prep_close.png 裁自 live_paiwei_prep.png。"
+  },
+  "paiwei_rank_defend_view": {
+    "recognition": "DirectHit",
+    "target": [780, 170],
+    "action": "DoNothing",
+    "description": "传说榜守阵只读查看行按钮 (780,170/245/320/395), 关闭 (890,47); 经 view_defend 只读通道。"
+  },
+  "paiwei_in_battle": {
+    "recognition": "DirectHit",
+    "target": [936, 541],
+    "action": "DoNothing",
+    "description": "排位战斗中: 跳过按钮 (936,541) 已实测坐标 (battle_skip_xy), 仅识别不乱点。"
+  },
+  "paiwei_result_step1": {
+    "recognition": "DirectHit",
+    "target": [488, 369],
+    "action": "DoNothing",
+    "next": "paiwei_result_step2",
+    "description": "三段结算第 1 段「知道了」中心 (488, 369), 本轮实测点击成功。"
+  },
+  "paiwei_result_step2": {
+    "recognition": "DirectHit",
+    "target": [480, 498],
+    "action": "DoNothing",
+    "next": "paiwei_result_step3",
+    "description": "三段结算第 2 段落败/胜利页金色「确定」中心 (480, 498), 本轮实测点击成功。"
+  },
+  "paiwei_result_step3": {
+    "recognition": "DirectHit",
+    "target": [480, 525],
+    "action": "DoNothing",
+    "next": "paiwei_home",
+    "description": "三段结算第 3 段「战斗结果」页底部「关闭」中心 (480, 525), 点击回排位主页; 三段顺序由 PaiweiFlow.close_result_sequence 串行执行。"
+  },
+  "paiwei_result": {
+    "recognition": "DirectHit",
+    "action": "DoNothing",
+    "description": "排位结算页旧总称节点 (保留兼容): 实际关闭走 paiwei_result_step1..3 三段流转, 勿单点。"
+  },
+  "paiwei_consume_block": {
+    "recognition": "DirectHit",
+    "action": "DoNothing",
+    "description": "消费拦截节点: OCR 命中钻石/购买/消耗等黑名单立即 PAUSED_NEEDS_HUMAN, 绝不点击 (见 common_popups.json)。"
+  }
+}
