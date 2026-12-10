@@ -1155,6 +1155,11 @@ tr.arena-active td { background: var(--mid); }
 .rec-solver-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin: 4px 0; }
 .rec-solver-row > input { min-width: 130px; }
 .rec-solver-row > input[data-role="must-include-input"] { min-width: 300px; }
+.rec-pareto-compare { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 10px; margin: 8px 0; }
+.rec-pareto-title { font-weight: 600; margin-bottom: 6px; }
+.rec-pareto-items { display: flex; flex-wrap: wrap; gap: 8px; }
+.rec-pareto-item { display: flex; flex-direction: column; gap: 2px; border: 1px solid var(--line); border-radius: var(--radius); padding: 6px 8px; }
+.rec-dual { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 4px 0; font-weight: 600; }
 .rec-check { display: inline-flex; align-items: center; gap: 6px; margin: 4px 14px 4px 0;
   font-size: 12px; color: var(--muted); }
 .rec-badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }

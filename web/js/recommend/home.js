@@ -310,7 +310,7 @@ export async function render(c, query) {
   const solverHint = el("div", { class: "muted" });
   const solverBox = el("div", { class: "rec-section" },
     el("h3", {}, "求解器与硬约束"),
-    el("div", { class: "rec-solver-row" }, "求解器：", solverSelect,
+    el("div", { class: "rec-solver-row" }, "优化目标模式：", solverSelect,
       el("span", { class: "muted" }, "（切换后本 Tab 的推荐/扫榜都按该后端运行）")),
     el("div", { class: "rec-solver-row" }, "必带精灵：", mustIncludeInput,
       "先手速度余量：", speedMarginInput,
@@ -353,7 +353,7 @@ export async function render(c, query) {
       solverHint.textContent = "该后端在当前环境不可用（Python " + (python || "?") + "）："
         + D.SOLVER_NEEDS_HINT + "请用 Python 3.10 的 .venv-solver 启动服务。";
     } else {
-      solverHint.textContent = "当前环境：Python " + (python || "?")
+      solverHint.textContent = D.objectiveHint(solverSelect.value) + " 当前环境：Python " + (python || "?")
         + "；求解结果默认自动写入经验池（可手动关掉）。";
     }
   }
@@ -428,8 +428,8 @@ export async function render(c, query) {
   const singlePane = el("div", { class: "rec-pane" });
   const sweepPane = el("div", { class: "rec-pane" });
   const tabButtons = {
-    single: el("button", { class: "rec-tab active" }, "单守阵推荐"),
-    sweep: el("button", { class: "rec-tab" }, "通用攻阵扫榜（184 守阵库）"),
+    single: el("button", { class: "rec-tab active" }, "单守阵破阵（1 个守阵）"),
+    sweep: el("button", { class: "rec-tab" }, "多守阵通用扫榜（守阵库）"),
   };
   function switchTab(tab) {
     state.tab = tab;
@@ -792,11 +792,21 @@ export async function render(c, query) {
       nodes.push(el("div", { class: "rec-badges" }, badges.map((item) =>
         el("span", { class: "rec-badge", "data-role": "result-badge" }, item.label))));
     }
+    const cmp = D.paretoCompare(result);
+    if (cmp.available) {
+      nodes.push(el("div", { class: "rec-pareto-compare" },
+        el("div", { class: "rec-pareto-title" }, "帕累托前沿权衡对比（目标1 胜率 × 目标2 稳健性）"),
+        el("div", { class: "rec-pareto-items" }, cmp.items.map((it) => el("div", { class: "rec-pareto-item" },
+          el("span", { class: "rec-badge" }, "帕累托 · " + (it.paretoTag || "前沿权衡")),
+          el("span", {}, "#" + it.rank + " " + it.label),
+          el("span", { class: "muted" }, "胜率 " + it.weightedText + " · 稳健性 " + (it.robustness === undefined ? "—" : Number(it.robustness).toFixed(2))))))));
+    }
     nodes.push(el("div", { class: "rec-cards" }, rows.map((row) => {
       const mergedNames = Object.assign({}, state.petNames, D.namesFromLineup(row.lineup));
       const card = el("div", { class: "rec-card" + (row.rank === state.selectedRank ? " active" : ""),
         onclick: () => { state.selectedRank = row.rank; drawRecommendResult(job, true); drawGaps(job, row.rank); } },
       el("div", { class: "rec-card-head" }, el("span", { class: "rec-rank" }, "#" + row.rank),
+        row.isParetoFront ? el("span", { class: "rec-badge" }, "帕累托 · " + (row.paretoTag || "前沿权衡")) : null,
         el("span", {}, row.label),
         el("span", { class: "muted" }, row.counts ? "（" + row.counts + " 胜场）" : "")),
       el("div", { class: "rec-wilson" },
@@ -806,6 +816,11 @@ export async function render(c, query) {
         el("div", { class: "rec-wilson-fill", style: "left:" + row.wilson.leftPct.toFixed(1)
           + "%;width:" + Math.max(1, row.wilson.widthPct).toFixed(1) + "%" })) : null,
       boardNode(D.formationFromLineup(row.lineup), mergedNames),
+      row.objectiveMode === "multi_objective" ? el("div", { class: "rec-dual" },
+        el("span", {}, "目标1 综合胜率 " + row.weightedText),
+        el("span", {}, "目标2 实战稳健性 " + (row.robustness === undefined ? "—" : Number(row.robustness).toFixed(2))))
+        : (row.objectiveMode === "single_objective" ? el("div", { class: "rec-dual" },
+          el("span", {}, "🎯 单目标 · 纯胜率优先 " + row.weightedText)) : null),
       el("div", { class: "muted" }, "阵容：" + lineupText(row.lineup, mergedNames)),
       el("div", { class: "muted" }, "搜索变更："
         + ((row.raw && (row.raw.mutation_note || row.raw.operator)) || "模板/守阵迁移基线")),
@@ -1044,9 +1059,10 @@ export async function render(c, query) {
     }
     state.sweepRows = rows;
     const info = result.weight_info || {};
-    // M4：求解器徽章 + 单套最强通吃阵 / 互补阵容包（Oracle 联合覆盖率与提升 pp）
+    // M4：求解器徽章 + 帕累托权衡对比 + 单套最强通吃阵 / 互补阵容包（Oracle 联合覆盖率与提升 pp）
     const badges = D.solverBadges(result);
     const portfolio = D.portfolioView(result);
+    const sweepCmp = D.paretoCompare(result);
     fill(leaderboardBox,
       el("div", { class: "muted" },
         "模式：" + (result.mode_label || result.mode) + "；加权：" + (result.weight_label || result.weight_mode)
@@ -1055,6 +1071,13 @@ export async function render(c, query) {
         + (result.cancelled ? "；已取消（只展示已完成部分）" : "")),
       badges.length ? el("div", { class: "rec-badges" }, badges.map((item) =>
         el("span", { class: "rec-badge", "data-role": "result-badge" }, item.label))) : null,
+      sweepCmp.available ? el("div", { class: "rec-pareto-compare" },
+        el("div", { class: "rec-pareto-title" }, "帕累托前沿权衡对比（目标1 加权胜率 × 目标2 覆盖/保底）"),
+        el("div", { class: "rec-pareto-items" }, sweepCmp.items.map((it) => el("div", { class: "rec-pareto-item" },
+          el("span", { class: "rec-badge" }, "帕累托 · " + (it.paretoTag || "前沿权衡")),
+          el("span", {}, "#" + it.rank + " " + it.label),
+          el("span", { class: "muted" }, "加权胜率 " + it.weightedText + " · 保底质量 "
+            + (it.quality === undefined || it.quality === null ? "—" : Number(it.quality).toFixed(2))))))) : null,
       portfolio.single ? el("div", { class: "rec-portfolio" },
         el("h4", {}, "单套最强通吃阵"),
         el("div", { class: "muted" }, "#" + portfolio.single.rank + "　加权通吃 "
@@ -1088,7 +1111,9 @@ export async function render(c, query) {
         rows.map((row) => el("tr", { class: "rec-leaderboard-row",
           onclick: () => { state.expandedRank = state.expandedRank === row.rank ? null : row.rank; drawSweepDetail(job); } },
         el("td", {}, "#" + row.rank),
-        el("td", {}, row.label, el("div", { class: "muted" }, row.summary)),
+        el("td", {}, row.label,
+          row.isParetoFront ? el("span", { class: "rec-badge" }, "帕累托 · " + (row.paretoTag || "前沿权衡")) : null,
+          el("div", { class: "muted" }, row.summary)),
         el("td", { class: "num" }, row.weightedText),
         el("td", {}, row.wilson ? row.wilson.text : "—"),
         el("td", { class: "num" }, String(row.coverage.c50)),

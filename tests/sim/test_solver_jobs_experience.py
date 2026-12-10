@@ -412,7 +412,7 @@ def test_validate_sweep_payload_m4_fields():
 
 
 @pytest.mark.parametrize("payload,needle", [
-    ({"solver": "pymoo_ga"}, "solver"),
+    ({"solver": "bogus_solver"}, "solver"),
     ({"portfolio_size": 9}, "portfolio_size"),
     ({"portfolio_size": 0}, "portfolio_size"),
     ({"anchor_size": 3}, "anchor_size"),
@@ -1354,7 +1354,7 @@ def test_jobs_api_rejects_bad_m4_fields():
     with pytest.raises(rj.JobError) as excinfo:
         rj.validate_recommend_payload({"mode": "ranked", "speed_margin_min": 99999})
     assert "speed_margin_min" in str(excinfo.value)
-    for body in ({"mode": "all", "solver": "pymoo_ga"},
+    for body in ({"mode": "all", "solver": "bogus_solver"}, 
                  {"mode": "all", "portfolio_size": 99},
                  {"mode": "all", "anchor_size": 2}):
         with pytest.raises(rj.JobError):

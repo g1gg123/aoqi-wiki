@@ -316,7 +316,7 @@ eq("禁选精灵输入预填持久化配置", inputs.find((node) => String(node.
 eq("禁选英雄技输入预填持久化配置", inputs.find((node) => String(node.attrs.placeholder || "").includes("禁用英雄技"))
   .value, "307605");
 // Tab 与守阵库
-check("两个 Tab 存在", !!button(box, "单守阵推荐") && !!button(box, "通用攻阵扫榜（184 守阵库）"));
+check("两个 Tab 存在", !!button(box, "单守阵破阵（1 个守阵）") && !!button(box, "多守阵通用扫榜（守阵库）"));
 eq("守阵库 3 条", findByClass(box, "rec-opponent-row").length, 3);
 // XSS：未知玩家名只能变成文字
 check("守阵名不注入元素", box.innerHTML.indexOf("<img") < 0 && box.innerHTML.includes("&lt;img"));
@@ -364,7 +364,7 @@ has("养成差异默认展示 #1", text(box), "星神缺失");
 // M4：结果徽章（求解器后端 / 帕累托 / 经验池）
 const resultBadges = findByClass(box, "rec-badge").map((node) => text(node));
 check("结果徽章存在", resultBadges.length >= 3, resultBadges.join("|"));
-has("徽章含求解器后端", text(box), "求解器：pymoo");
+has("徽章含多目标模式", text(box), "多目标帕累托 (NSGA-II");
 has("徽章含帕累托前沿套数", text(box), "帕累托前沿 2 套");
 has("徽章含经验池条数", text(box), "经验池已记录 2 条");
 has("养成差异带红线", text(box), "星灵/星神/养成方案不随阵型代码自动同步");
@@ -376,7 +376,7 @@ await flushTicks(8);
 eq("复制内容", clipboard.text, "AQTESTLEGEND");
 has("复制后提示养成不同步", text(box), "已复制；注意：星灵/星神/养成方案不随阵型代码自动同步");
 // 切到扫榜
-const sweepTab = button(box, "通用攻阵扫榜（184 守阵库）");
+const sweepTab = button(box, "多守阵通用扫榜（守阵库）");
 sweepTab.fire("click");
 const panes = findByClass(box, "rec-pane");
 eq("扫榜 Tab 显示单守阵隐藏", [panes[0].style.display, panes[1].style.display], ["none", ""]);
@@ -405,7 +405,7 @@ has("展开明细显示最克守阵", text(box), "最克守阵");
 has("展开明细显示最怕守阵", text(box), "最怕守阵");
 has("展开明细显示全部守阵明细", text(box), "全部守阵明细");
 // 错误态：提交失败
-const backTab = button(box, "单守阵推荐");
+const backTab = button(box, "单守阵破阵（1 个守阵）");
 backTab.fire("click");
 scenario.jobPostError = true;
 button(box, "开始推荐").fire("click");
@@ -536,7 +536,7 @@ await home.render(solverBox, new URLSearchParams(""));
 const solverSelect = all(solverBox).find((node) => node.attrs["data-role"] === "solver-select");
 check("求解器下拉存在", !!solverSelect);
 eq("单守阵 Tab 的求解器选项", solverSelect.children.map((node) => node.attrs.value).join(","),
-  "pymoo,pymoo_ga");
+  "pymoo_ga,pymoo");
 eq("默认求解器是 pymoo", solverSelect.value, "pymoo");
 const solverLabels = solverSelect.children.map((node) => text(node));
 check("可用后端文案不带 .venv-solver 提示",
@@ -561,7 +561,7 @@ await flushTicks(12);
 const plainPost = calls.slice(plainCalls).filter((item) => item.url === "/api/recommend/jobs"
   && (item.options.method || "GET") === "POST").pop();
 const plainBody = plainPost ? JSON.parse(plainPost.options.body) : {};
-check("默认请求体不含 solver 键（pymoo 是默认值）", !("solver" in plainBody));
+check("默认请求体显式含 solver 键（RC-1）", plainBody.solver === "pymoo");
 check("默认请求体不含 collect_experience", !("collect_experience" in plainBody));
 await runTimers(4);
 // 切求解器不再联动经验池开关：勾选状态独立于求解器
@@ -600,17 +600,17 @@ await flushTicks(12);
 const solverPost = calls.filter((item) => item.url === "/api/recommend/jobs"
   && (item.options.method || "GET") === "POST").pop();
 const solverBody = JSON.parse(solverPost.options.body);
-check("默认后端 pymoo 不写 solver 键", !("solver" in solverBody));
+check("默认后端 pymoo 显式写 solver 键", solverBody.solver === "pymoo");
 eq("推荐请求带必带精灵", solverBody.must_include_species, [7788, 7789]);
 eq("推荐请求带先速余量", solverBody.speed_margin_min, 80);
 eq("推荐请求带零模板", solverBody.zero_template, true);
 eq("推荐请求带经验池开关", solverBody.collect_experience, true);
 await runTimers(4);
 // 切到扫榜 Tab：后端集合变成 map_elites/pymoo（都是新后端），零模板行隐藏
-button(solverBox, "通用攻阵扫榜（184 守阵库）").fire("click");
+button(solverBox, "多守阵通用扫榜（守阵库）").fire("click");
 const sweepSolverSelect = all(solverBox).find((node) => node.attrs["data-role"] === "solver-select");
 eq("扫榜 Tab 的求解器选项",
-  sweepSolverSelect.children.map((node) => node.attrs.value).join(","), "map_elites,pymoo");
+  sweepSolverSelect.children.map((node) => node.attrs.value).join(","), "pymoo_ga,pymoo,map_elites");
 eq("扫榜 Tab 默认求解器是 pymoo", sweepSolverSelect.value, "pymoo");
 const unavailableLabel = sweepSolverSelect.children
   .filter((node) => node.attrs.value === "map_elites").map((node) => text(node))[0];
@@ -654,7 +654,7 @@ const parallelRows = findByClass(parallelBox, "rec-opponent-row");
 parallelRows[0].fire("click");
 button(parallelBox, "开始推荐").fire("click");
 await flushTicks(12);
-button(parallelBox, "通用攻阵扫榜（184 守阵库）").fire("click");
+button(parallelBox, "多守阵通用扫榜（守阵库）").fire("click");
 button(parallelBox, "开始扫榜").fire("click");
 await flushTicks(12);
 await runTimers(10);
@@ -670,7 +670,7 @@ scenario.sweepPolls = 0;
 timers.length = 0;
 const portfolioBox = new FakeNode("div");
 await home.render(portfolioBox, new URLSearchParams(""));
-button(portfolioBox, "通用攻阵扫榜（184 守阵库）").fire("click");
+button(portfolioBox, "多守阵通用扫榜（守阵库）").fire("click");
 button(portfolioBox, "开始扫榜").fire("click");
 await flushTicks(12);
 await runTimers(6);

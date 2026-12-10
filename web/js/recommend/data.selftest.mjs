@@ -174,12 +174,12 @@ eq("扫榜守阵上限", sweep.max_opponents, 20);
 eq("扫榜未知模式退回 all", D.sweepBody({ mode: "duel" }).mode, "all");
 
 // ---------------------------------------------------------------- M4：求解器与硬约束
-eq("默认请求体不含任何 M4 字段（逐字节向后兼容）",
+eq("默认请求体含 solver 且不含其它 M4 字段（RC-1）",
   Object.keys(D.recommendBody({ mode: "ranked", bans: {} })).join(","),
-  "mode,budget,top,verify,bans");
+  "mode,budget,top,verify,bans,solver");
 eq("默认扫榜请求体不含任何 M4 字段",
   Object.keys(D.sweepBody({ mode: "all", bans: {} })).join(","),
-  "mode,weight_mode,max_candidates,seeds,top_k,bans");
+  "mode,weight_mode,max_candidates,seeds,top_k,bans,solver");
 const m4body = D.recommendBody({ mode: "ranked", bans: {}, solver: "pymoo_ga",
   mustInclude: "7788, 7789 7790", speedMargin: "80", zeroTemplate: true,
   collectExperience: true });
@@ -188,10 +188,10 @@ eq("推荐请求带必带精灵", m4body.must_include_species, [7788, 7789, 7790
 eq("推荐请求带先手速度余量", m4body.speed_margin_min, 80);
 eq("推荐请求带零模板开关", m4body.zero_template, true);
 eq("推荐请求带经验池开关", m4body.collect_experience, true);
-check("默认求解器 pymoo 不写 solver 键",
-  !("solver" in D.recommendBody({ mode: "ranked", bans: {}, solver: "pymoo" })));
-check("不给 solver 时也不写 solver 键",
-  !("solver" in D.recommendBody({ mode: "ranked", bans: {} })));
+check("默认求解器 pymoo 显式写 solver 键（RC-1）",
+  D.recommendBody({ mode: "ranked", bans: {}, solver: "pymoo" }).solver === "pymoo");
+check("不给 solver 时写默认 solver 键",
+  D.recommendBody({ mode: "ranked", bans: {} }).solver === "pymoo");
 check("经验池开关显式 false 也写进请求体",
   D.recommendBody({ mode: "ranked", bans: {}, collectExperience: false })
     .collect_experience === false);
@@ -221,8 +221,8 @@ const m4sweep = D.sweepBody({ mode: "all", bans: {}, solver: "map_elites",
 eq("扫榜请求带求解器后端", m4sweep.solver, "map_elites");
 eq("扫榜请求带互补阵容包套数", m4sweep.portfolio_size, 6);
 eq("扫榜请求带锚点池规模", m4sweep.anchor_size, 20);
-check("扫榜默认后端 pymoo 不写 solver 键",
-  !("solver" in D.sweepBody({ mode: "all", bans: {}, solver: "pymoo" })));
+check("扫榜默认后端 pymoo 显式写 solver 键",
+  D.sweepBody({ mode: "all", bans: {}, solver: "pymoo" }).solver === "pymoo");
 check("互补阵容包默认 3 不写键",
   !("portfolio_size" in D.sweepBody({ mode: "all", bans: {} })));
 check("锚点池越界不写键",
@@ -242,12 +242,12 @@ check("求解器选项只剩新后端（旧版局部搜索已移除）",
     .every((item) => item.key === "pymoo" || item.key === "pymoo_ga" || item.key === "map_elites"));
 const options = D.solverOptions("single", solverPayload);
 eq("单守阵两个后端（旧版局部搜索已移除）", options.length, 2);
-eq("单守阵后端顺序", options.map((item) => item.key).join(","), "pymoo,pymoo_ga");
-eq("不可用后端文案带提示", options[0].label, "pymoo NSGA-II（多目标帕累托）（需 .venv-solver）");
-eq("扫榜两个后端（都是新后端）", D.solverOptions("sweep", solverPayload).length, 2);
+eq("单守阵后端顺序", options.map((item) => item.key).join(","), "pymoo_ga,pymoo");
+eq("不可用后端文案带提示", options[0].label, "单目标优化 (GA · 纯胜率优先)（需 .venv-solver）");
+eq("扫榜三个后端（GA/NSGA-II/MAP-Elites）", D.solverOptions("sweep", solverPayload).length, 3);
 eq("扫榜选项里有 map_elites",
   D.solverOptions("sweep", solverPayload).map((item) => item.key).join(","),
-  "map_elites,pymoo");
+  "pymoo_ga,pymoo,map_elites");
 
 const badges = D.solverBadges({ evaluation: { solver_backend: "pymoo", algorithm: "nsga2" },
   pareto_front: [{}, {}], archive_summary: { enabled: true, coverage: 0.4, num_elites: 12,

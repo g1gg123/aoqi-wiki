@@ -210,3 +210,26 @@ def test_reserve_conversion_is_bounded_by_charges():
     engine.execute(owner, "normal", owner.spec["skills"]["normal"])
     assert engine.pending_extra == []                      # 没有第二份储备，不再发
     assert not engine.statuses.has("0:1", "连携储备")
+
+
+# ------------------------------------------------- 连携在异灵随从之前（阶段一修复 1）
+# 真机 67 场 PVP 战报全扫：7532 超杀后共 25 次「本体连携 + 异灵随从」同现，
+# 25/25 都是本体连携在先、异灵随从在后（如 bi_44722972598：2188 用 207721 后连携 206877 再异灵 207382）。
+
+def test_link_precedes_pending_alien_follow():
+    engine = _combo_engine()
+    add(engine, "0:1", "待发连携")
+    engine.grant_extra_action("0:100", "随从超杀", "测试")
+    engine._trigger_links(engine.units["0:1"])
+    kinds = [kind for _uid, kind in engine.pending_extra]
+    assert kinds[0] == "连携"
+    assert any("随从超杀" in kind for kind in kinds[1:])
+
+def test_links_keep_relative_order_when_inserted():
+    engine = _combo_engine()
+    engine.grant_extra_action("0:100", "随从超杀", "测试")
+    add(engine, "0:101", "待发连携")
+    add(engine, "0:102", "待发连携")
+    engine._trigger_links(engine.units["0:1"])
+    assert engine.pending_extra[0] == ("0:101", "连携")
+    assert engine.pending_extra[1] == ("0:102", "连携")

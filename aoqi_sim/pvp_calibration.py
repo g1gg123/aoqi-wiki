@@ -1973,8 +1973,26 @@ def first_skill_divergence(real_battle, sim_battle, base_of=None, units=None):
                 "diverged_field": None, "fields": [], "reason": "两端都没有 skill 事件",
                 "real_actor": None, "sim_actor": None, "actor_role_key": None,
                 "actor_roles": {"real": None, "sim": None}}
+    # 次序对齐（阶段一修复 3）：相邻两手互换（连携与异灵随从次序颠倒）时记一条 order 分叉并继续对齐，
+    # 不再把次序差异误报成「行动者不同」。empty 口径与 _same_action_record 同源。
+    order_swap = None
     for index in range(min(len(real), len(sim))):
         left, right = real[index], sim[index]
+        if order_swap is None and index + 1 < min(len(real), len(sim)):
+            nxt_l, nxt_r = real[index + 1], sim[index + 1]
+            if (not _same_action_record(left, right, roles_real, roles_sim)
+                    and _same_action_record(left, nxt_r, roles_real, roles_sim)
+                    and _same_action_record(nxt_l, right, roles_real, roles_sim)):
+                order_swap = {"found": True, "index": index,
+                              "actor": left.get("actor") or right.get("actor"),
+                              "real": left, "sim": right, "diverged_field": "order",
+                              "fields": _compare_skill_records(left, right),
+                              "reason": "相邻两手次序颠倒（真机 %s→%s，模拟 %s→%s），按角色续对齐"
+                                        % (left.get("actor"), nxt_l.get("actor"),
+                                           right.get("actor"), nxt_r.get("actor"))}
+                order_swap.update(_actor_role_info(left, right, roles_real, roles_sim))
+                # 第一手已记分叉；第二手是同一互换的另一半，一并跳过继续往后对齐
+                return order_swap
         if _same_action_record(left, right, roles_real, roles_sim):
             continue
         field = "actor" if left.get("actor") != right.get("actor") else "si"
@@ -1995,6 +2013,8 @@ def first_skill_divergence(real_battle, sim_battle, base_of=None, units=None):
                          % (len(real), len(sim), index)}
         out.update(_actor_role_info(left, right, roles_real, roles_sim))
         return out
+    if order_swap is not None:
+        return order_swap
     out = {"found": False, "index": None, "actor": None, "real": None, "sim": None,
            "diverged_field": None, "fields": [],
            "reason": "两端的 (actor, si) 序列完全一致（共 %d 条）" % len(real)}

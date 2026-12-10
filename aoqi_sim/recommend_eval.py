@@ -2419,6 +2419,11 @@ def worker_eval(job):
                          for seed in seeds],
                 "timings": {"build_seconds": build_seconds, "run_seconds": 0.0},
                 "worker": dict(_WORKER["stats"])}
+    # 阶段二 A4：跨请求 LRU 命中则整批种子直接复用（逐场结果深拷贝返回，状态零串扰）。
+    _lru_keys = [_sim_cache_key(cache, job["code"], key[1], s, job.get("max_rounds"), _WORKER.get("mode"), _WORKER.get("bans")) for s in seeds]
+    _lru_vals = [_sim_cache_get(k) for k in _lru_keys]
+    if seeds and all(v is not None for v in _lru_vals):
+        return {"index": job["index"], "runs": _lru_vals, "timings": {"build_seconds": build_seconds, "run_seconds": 0.0}, "worker": dict(_WORKER["stats"]), "sim_cache_hit": True}
     run_started = time.perf_counter()
     # 任务级回合上限（Phase 2 fast 档快筛口径）：只临时改这份**已装配输入**的 scene.max_rounds，
     # 跑完立刻还原，所以同一 Worker 里同一候选进精评时仍是引擎默认口径。
@@ -2436,6 +2441,8 @@ def worker_eval(job):
             else:
                 scene["max_rounds"] = saved
     run_seconds = time.perf_counter() - run_started
+    for _k, _v in zip(_lru_keys, runs):
+        _sim_cache_put(_k, _v)
     _WORKER["stats"]["seeds_run"] += len(runs)
     return {"index": job["index"], "runs": runs,
             "timings": {"build_seconds": build_seconds, "run_seconds": run_seconds},
@@ -2677,6 +2684,45 @@ class JobRunner(object):
         #: R3-1-4：同一次推荐内 (code, affix, max_rounds, seed) → 逐场结果的复用索引。
         self._run_memo = {}
         self.memo_seeds_reused = 0
+        self._lru_prefix = self._build_lru_prefix(self.config)
+
+    @staticmethod
+    def _build_lru_prefix(config):
+        """主进程侧跨请求 LRU 缓存前缀（多进程下同样命中，不再局限子进程内存）。"""
+        cfg = config or {}
+        opp_raw = cfg.get("opponent")
+        if not opp_raw:
+            return None
+        try:
+            opp = normalize_opponent(opp_raw)
+        except Exception:                              # noqa: BLE001
+            opp = opp_raw if isinstance(opp_raw, dict) else {}
+        try:
+            enemy_sig = str(opp.get("uid") or "") + ":" + str(opp.get("defense_buff") or "") + ":" + hashlib.md5(
+                json.dumps(opp.get("cf") or {}, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()[:12]
+        except Exception:                              # noqa: BLE001
+            return None
+        try:
+            bans_obj = lineup_mod._resolve_mode(cfg.get("mode"), cfg.get("bans"))[2]
+            bans_sig = str(bans_obj.to_dict()) if hasattr(bans_obj, "to_dict") else str(bans_obj or "")
+        except Exception:                              # noqa: BLE001
+            bans_sig = str(cfg.get("bans") or "")
+        scene_name = str(cfg.get("scene_name") or DEFAULT_SCENE)
+        mode_str = str(cfg.get("mode") or "")
+        return (SIM_CACHE_VERSION, enemy_sig, scene_name, mode_str, bans_sig)
+
+    def _lru_key(self, base, seed):
+        prefix = self._lru_prefix
+        if prefix is None:
+            return None
+        code, effective, limit = base
+        try:
+            aff = int(effective or 0)
+        except Exception:                              # noqa: BLE001
+            aff = 0
+        return (prefix[0], code, aff, prefix[1], 0, prefix[2], prefix[3], prefix[4],
+                int(seed), None if limit is None else int(limit))
 
     def __enter__(self):
         return self
@@ -2856,7 +2902,16 @@ class JobRunner(object):
         for job in jobs:
             base = self._job_memo_key(job)
             seeds = [int(seed) for seed in (job.get("seeds") or ())]
-            missing = [seed for seed in seeds if (base, seed) not in self._run_memo]
+            missing = []
+            for seed in seeds:
+                if (base, seed) in self._run_memo:
+                    continue
+                lkey = self._lru_key(base, seed)
+                hit = _sim_cache_get(lkey) if lkey is not None else None
+                if hit is not None:
+                    self._run_memo[(base, seed)] = hit
+                else:
+                    missing.append(seed)
             plans.append((job, seeds, missing))
             if missing:
                 request = dict(job)
@@ -2882,6 +2937,10 @@ class JobRunner(object):
                 if run is None:
                     continue
                 self._run_memo[(base, seed)] = run
+                if not run.get("error"):
+                    lkey = self._lru_key(base, seed)
+                    if lkey is not None:
+                        _sim_cache_put(lkey, run)
                 by_index[seed] = run
             runs = []
             for seed in seeds:
@@ -2906,3 +2965,61 @@ class JobRunner(object):
                 item["error"] = error
             out.append(item)
         return out
+
+
+# ---------------------------------------------------------------- 跨请求模拟结果 LRU 缓存（阶段二 A4）
+ 
+ #: 引擎语义签名版本：引擎/关键口径变更时递增，旧缓存键自动失效。
+SIM_CACHE_VERSION = 1
+SIM_CACHE_MAXSIZE = 20000
+ 
+from collections import OrderedDict as _OrderedDict
+ 
+_SIM_LRU = _OrderedDict()
+_SIM_LRU_HITS = [0]
+ 
+ 
+def _sim_cache_key(cache, code, affix, seed, max_rounds, mode, bans):
+     try:
+         enemy_affix = int(getattr(cache, 'affix', 0) or 0)
+     except Exception:
+         enemy_affix = 0
+     enemy_sig = ''
+     try:
+         opp = getattr(cache, 'opponent', None) or {}
+         enemy_sig = str(opp.get('uid') or '') + ':' + hashlib.md5(json.dumps(opp.get('cf') or {}, sort_keys=True, default=str).encode('utf-8')).hexdigest()[:12]
+     except Exception:
+         enemy_sig = ''
+     bans_sig = ''
+     try:
+         bans_sig = str(bans.to_dict()) if bans is not None and hasattr(bans, 'to_dict') else str(bans or '')
+     except Exception:
+         bans_sig = ''
+     return (SIM_CACHE_VERSION, code, int(affix or 0), enemy_sig, enemy_affix,
+             str(getattr(cache, 'scene_name', '') or ''), str(mode or ''), bans_sig,
+             int(seed), None if max_rounds is None else int(max_rounds))
+ 
+ 
+def _sim_cache_get(key):
+     value = _SIM_LRU.get(key)
+     if value is not None:
+         _SIM_LRU.move_to_end(key)
+         _SIM_LRU_HITS[0] += 1
+         return copy.deepcopy(value)
+     return None
+ 
+ 
+def _sim_cache_put(key, value):
+     _SIM_LRU[key] = copy.deepcopy(value)
+     _SIM_LRU.move_to_end(key)
+     while len(_SIM_LRU) > SIM_CACHE_MAXSIZE:
+         _SIM_LRU.popitem(last=False)
+ 
+ 
+def clear_sim_cache():
+     _SIM_LRU.clear()
+     _SIM_LRU_HITS[0] = 0
+ 
+ 
+def sim_cache_info():
+     return {'size': len(_SIM_LRU), 'maxsize': SIM_CACHE_MAXSIZE, 'hits': int(_SIM_LRU_HITS[0]), 'version': SIM_CACHE_VERSION}

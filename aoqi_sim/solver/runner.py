@@ -47,6 +47,116 @@ _LOG = logging.getLogger(__name__)
 #: 求解器后端名（报告里 `evaluation.solver_backend` 的取值）
 SOLVER_BACKEND = "pymoo"
 
+
+def normalize_solver(solver):
+    """solver 参数归一：pymoo/pymoo_nsga2 是多目标 NSGA-II，pymoo_ga 是单目标 GA。"""
+    text = str(solver or "").strip().lower()
+    if text == "":
+        return "pymoo"
+    if text in ("pymoo", "pymoo_nsga2"):
+        return text
+    if text == "pymoo_ga":
+        return "pymoo_ga"
+    if text == "map_elites":
+        return "map_elites"
+    raise ValueError("求解器后端只能是：pymoo_ga、pymoo、pymoo_nsga2、map_elites（收到 %r）" % (solver,))
+
+
+def _objective_meta(backend, pool=False):
+    is_ga = backend == "pymoo_ga"
+    is_nsga = backend in ("pymoo", "pymoo_nsga2")
+    is_map = backend == "map_elites"
+    if is_map:
+        algo = "map_elites"
+        mode = "multi_objective"
+        n_obj = 2
+    elif is_ga:
+        algo = "ga"
+        mode = "single_objective"
+        n_obj = 1
+    else:
+        algo = "nsga2"
+        mode = "multi_objective"
+        n_obj = 2
+    if pool:
+        objectives = ([{"key": "weighted_win_rate", "label": "加权胜率"}] if n_obj == 1 else [{"key": "weighted_win_rate", "label": "加权胜率"}, {"key": "quality", "label": "覆盖率与尾风险保底"}])
+    else:
+        objectives = ([{"key": "f1", "label": "胜率（Wilson 下界）"}] if n_obj == 1 else [{"key": "f1", "label": "胜率（Wilson 下界）"}, {"key": "f2", "label": "实战稳健性"}])
+    return {"algorithm": algo, "objective_mode": mode, "n_obj": n_obj, "objectives": objectives}
+
+
+def _pareto_layers(points):
+    """points: [(f1, f2), ...] → (rank 列表, 是否非支配列表)。越大越好，最大化口径。"""
+    n = len(points)
+    ranks = [0] * n
+    remaining = list(range(n))
+    rank_val = 0
+    while remaining:
+        front = []
+        for i in remaining:
+            dominated = False
+            for j in remaining:
+                if i == j:
+                    continue
+                if points[j][0] >= points[i][0] and points[j][1] >= points[i][1] and (points[j][0] > points[i][0] or points[j][1] > points[i][1]):
+                    dominated = True
+                    break
+            if not dominated:
+                front.append(i)
+        for i in front:
+            ranks[i] = rank_val
+        remaining = [i for i in remaining if i not in set(front)]
+        rank_val += 1
+        if rank_val > n + 2:
+            break
+    return ranks
+
+
+def _apply_pareto_ranking(items, get_f, guard_drop=0.15, robust_tag="稳健最优"):
+    """多目标最终定序（阶段二 B3）：基于精评 (f1, f2) 算非支配分层与角色标签并重排。"""
+    if not items:
+        return items
+    points = [get_f(it) for it in items]
+    ranks = _pareto_layers(points)
+    f1s = [p[0] for p in points]
+    f2s = [p[1] for p in points]
+    max_f1 = max(f1s) if f1s else 0.0
+    min_f1 = min(f1s) if f1s else 0.0
+    min_f2 = min(f2s) if f2s else 0.0
+    span_f1 = (max_f1 - min_f1) or 1.0
+    max_f2 = max(f2s) if f2s else 0.0
+    span_f2 = (max_f2 - min_f2) or 1.0
+    front_idx = [i for i, r in enumerate(ranks) if r == 0]
+    best_f1_idx = max(front_idx, key=lambda i: points[i][0]) if front_idx else 0
+    robust_candidates = [i for i in front_idx if points[i][0] >= max_f1 - guard_drop]
+    best_f2_idx = (max(robust_candidates, key=lambda i: points[i][1]) if robust_candidates else (max(front_idx, key=lambda i: points[i][1]) if front_idx else 0))
+    def _utility(i):
+        return 0.60 * ((points[i][0] - min_f1) / span_f1) + 0.40 * ((points[i][1] - min_f2) / span_f2)
+    best_util_idx = max(front_idx, key=_utility) if front_idx else 0
+    for pos, it in enumerate(items):
+        it["pareto_rank"] = int(ranks[pos])
+        it["is_pareto_front"] = bool(ranks[pos] == 0)
+        if ranks[pos] != 0:
+            tag = ""
+        elif pos == best_util_idx:
+            tag = "均衡首选"
+        elif pos == best_f1_idx:
+            tag = "胜率最优"
+        elif pos == best_f2_idx:
+            tag = robust_tag
+        else:
+            tag = "前沿权衡"
+        it["pareto_tag"] = tag
+        it["pareto_utility"] = round(float(_utility(pos)), 6)
+    def _key(it):
+        guard_ok = 0 if (it.get("is_pareto_front") and get_f(it)[0] >= max_f1 - guard_drop) else 1
+        front_rank = int(it.get("pareto_rank") or 0)
+        return (guard_ok, front_rank, -float(it.get("pareto_utility") or 0.0), -float(get_f(it)[0]), str(it.get("signature") or ""))
+    items.sort(key=_key)
+    for pos, it in enumerate(items, 1):
+        it["rank"] = pos
+    return items
+
 #: `solver` 参数认的别名（`recommend_jobs` 的 Web 任务与 CLI 共用）
 SOLVER_ALIASES = ("pymoo", "pymoo_nsga2", "pymoo_ga")
 
@@ -619,6 +729,8 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                                    capture_index=capture_index, task=task, uid=uid,
                                    name=name)
         specs = [spec]
+    if len(specs) > 1:
+        raise ValueError("solve_single 只支持单个守阵（收到 %d 条）；多守阵请改用 solve_pool" % len(specs))
     primary = specs[0]
     scene_name = scene_name or primary.scene_name
     if mode is None:
@@ -630,8 +742,9 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
     # holdout 语义（2026-12-09）：`holdout_seeds=None` = **没显式传**，继承 preset 默认值
     # （standard 10 颗 / deep 16 颗；fast 与 smoke 仍是 0）；显式传 `0` 一律关闭。
     # 这样「显式 0」的单测与旧调用 100% 兼容，而默认调用第一次有了独立验证集。
+    _backend = normalize_solver(solver)
     config = PymooSolverConfig.from_preset(
-        preset, algorithm=("ga" if solver == "pymoo_ga" else "nsga2"),
+        preset, algorithm=("ga" if _backend == "pymoo_ga" else "nsga2"),
         pop_size=pop_size, n_gen=n_gen, coarse_seeds=coarse_seeds, fine_top_k=fine_top_k,
         fine_seeds=fine_seeds, refine_top_k=refine_top_k, refine_seeds=refine_seeds,
         seed_base=seed_base, holdout_seeds=holdout_seeds,
@@ -766,7 +879,7 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
         team_size=_team_size(model), max_rounds_ref=_rounds_ref(config),
         code_fn=lambda genome: code_of_genome(genome, roster, src, mapping=mapping))
     objective = SingleDefenderObjective(
-        scorer, primary, team_size=_team_size(model), single_objective=False,
+        scorer, primary, team_size=_team_size(model), single_objective=(config.algorithm == "ga"),
         max_rounds_ref=_rounds_ref(config), progress=progress)
     # ---- 搜索上下文（给领域算子用；失败不阻断，只是变异退化成从零探索）----
     search_context = None
@@ -854,6 +967,7 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
     finally:
         scorer.close()
     timings.update(run.timings)
+    run.solver_backend = _backend
     # ---- 报告 ----
     return _report(context, primary, specs, config, run, scorer, model, features,
                    counter_tags, warm_stats, affix, affix_locked, mode, mode_rule,
@@ -1726,6 +1840,11 @@ def _recommendation(item, holdout_stats=None):
         "lineup": _lineup_of_genome(genome, None),
         "per_defender": [dict(entry) for entry in
                          ((score.per_defender if score is not None else ()) or ())],
+        "objective_mode": item.get("objective_mode"),
+        "is_pareto_front": bool(item.get("is_pareto_front") or False),
+        "pareto_rank": item.get("pareto_rank"),
+        "pareto_tag": item.get("pareto_tag") or "",
+        "pareto_utility": item.get("pareto_utility"),
     }
     if holdout_stats:
         payload["holdout"] = {key: holdout_stats.get(key) for key in
@@ -1799,27 +1918,48 @@ def _report(context, primary, specs, config, run, scorer, model, features, count
         for note in holdout.get("warnings") or ():
             if note not in warnings:
                 warnings.append(note)
+    _is_ga = config.algorithm == "ga"
+    _backend_real = getattr(run, "solver_backend", "pymoo_ga" if _is_ga else "pymoo")
+    _obj_meta = _objective_meta(_backend_real, pool=False)
+    if not _is_ga:
+        def _f1f2(it):
+            sc = it.get("score")
+            if sc is None:
+                return (0.0, 0.0)
+            return (float(sc.rank_score or 0.0) + float(sc.shaping_bonus or 0.0), float(sc.robustness or 0.0))
+        _apply_pareto_ranking(ranked, _f1f2)
+        shown = ranked[:top_n] if top_n else ranked
+    else:
+        for _it in ranked:
+            _it["pareto_rank"] = None
+            _it["is_pareto_front"] = False
+            _it["pareto_tag"] = ""
+            _it["pareto_utility"] = None
+            _it["objective_mode"] = "single_objective"
+    if not _is_ga:
+        for _it in ranked:
+            _it["objective_mode"] = "multi_objective"
     recommendations = []
     for item in shown:
         recommendations.append(_recommendation(item, holdout_stats.get(item.get("signature"))))
     pareto_front = []
-    for entry in run.pareto or ():
-        record = (run.coarse_scores or {}).get(entry.get("signature"))
-        objectives = list(entry.get("objectives") or ())
-        pareto_front.append({
-            "signature": entry.get("signature"),
-            "formation_code": (record.code if record is not None else None),
-            "objectives": objectives,
-            "rank_score": (float(record.rank_score or 0.0) if record is not None else None),
-            "robustness": (float(record.robustness or 0.0) if record is not None else None),
-            "genome": (entry["genome"].to_dict() if entry.get("genome") is not None
-                       else None),
-        })
+    if not _is_ga:
+        for _it in ranked:
+            if _it.get("is_pareto_front"):
+                _sc = _it.get("score")
+                pareto_front.append({"signature": _it.get("signature"), "formation_code": (_sc.code if _sc is not None else None), "objectives": (_f1f2(_it) if _sc is not None else []), "rank_score": (float(_sc.rank_score or 0.0) if _sc is not None else None), "robustness": (float(_sc.robustness or 0.0) if _sc is not None else None), "pareto_tag": _it.get("pareto_tag") or "", "pareto_rank": _it.get("pareto_rank"), "genome": (_sc.genome.to_dict() if (_sc is not None and _sc.genome is not None) else None)})
     model_stats = dict(getattr(model, "stats", {}) or {})
     evaluation = dict(run.evaluation or {})
+    _saved_calls = evaluation.get("sim_calls_saved")
+    if _saved_calls is None and scorer is not None:
+        _saved_calls = getattr(scorer, "sim_calls_saved", 0)
     evaluation.update({
-        "solver_backend": SOLVER_BACKEND,
-        "algorithm": config.algorithm,
+        "solver_backend": _backend_real,
+        "algorithm": _obj_meta["algorithm"],
+        "objective_mode": _obj_meta["objective_mode"],
+        "n_obj": _obj_meta["n_obj"],
+        "objectives": _obj_meta["objectives"],
+        "sim_calls_saved": int(_saved_calls or 0),
         "preset": config.preset,
         "workers": int(config.workers),
         "sim_calls": int(evaluation.get("sim_calls") or 0),
@@ -1869,7 +2009,7 @@ def _report(context, primary, specs, config, run, scorer, model, features, count
         "counter_tags": list(counter_tags or ()),
         "enemy_features": {"defense_buff": (features or {}).get("defense_buff"),
                            "unit_count": (features or {}).get("unit_count")},
-        "solver": {"backend": SOLVER_BACKEND, "algorithm": config.algorithm,
+        "solver": {"backend": _backend_real, "algorithm": _obj_meta["algorithm"],
                    "preset": config.preset, "zero_template": bool(config.zero_template),
                    "must_include_species": list(
                        getattr(model.constraints, "must_include_species", ()) or ()),
@@ -2722,8 +2862,45 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
     selected_index = [entry.get("index") for entry in (portfolio.get("selected") or ())]
     portfolio_block = _portfolio_block(portfolio, finalists, selected_index, specs)
     evaluation = dict(run.get("evaluation") or {})
+    _pool_meta = _objective_meta(backend, pool=True)
+    pool_pareto_front = []
+    for item in finalists:
+        item["objective_mode"] = _pool_meta["objective_mode"]
+    if backend != "map_elites" and backend != "pymoo_ga":
+        def _pf(it):
+            m = it.get("metrics") or {}
+            return (float(m.get("weighted_rank_score") or 0.0), float(m.get("quality") or 0.0))
+        _apply_pareto_ranking(finalists, _pf, robust_tag="覆盖/保底最优")
+        for item in finalists:
+            if item.get("is_pareto_front"):
+                _sc = item.get("score")
+                pool_pareto_front.append({
+                    "signature": item.get("signature"),
+                    "formation_code": (_sc.code if _sc is not None else None),
+                    "objectives": list(_pf(item)),
+                    "weighted_rank_score": _pf(item)[0],
+                    "quality": _pf(item)[1],
+                    "pareto_tag": item.get("pareto_tag") or "",
+                    "pareto_rank": item.get("pareto_rank"),
+                })
+    else:
+        for item in finalists:
+            item["pareto_rank"] = None
+            item["is_pareto_front"] = False
+            item["pareto_tag"] = ""
+            item["pareto_utility"] = None
+    ranking = [_pool_row(item, specs, model=model) for item in finalists]
+    shown = finalists[:top_n] if top_n else finalists
+    _pool_saved_calls = evaluation.get("sim_calls_saved")
+    if _pool_saved_calls is None and scorer is not None:
+        _pool_saved_calls = getattr(scorer, "sim_calls_saved", 0)
     evaluation.update({
         "solver_backend": ("map_elites" if backend == "map_elites" else backend),
+        "algorithm": _pool_meta["algorithm"],
+        "objective_mode": _pool_meta["objective_mode"],
+        "n_obj": _pool_meta["n_obj"],
+        "objectives": _pool_meta["objectives"],
+        "sim_calls_saved": int(_pool_saved_calls or 0),
         "engine": ("pyribs" if backend == "map_elites" else "pymoo"),
         "preset": cfg["preset"],
         "workers": int(cfg["workers"]),
@@ -2824,6 +3001,7 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
         "pool_stats": dict(pool_meta.get("stats") or ()),
         "constraints_summary": constraints_summary,
         "evaluation": evaluation,
+        "pareto_front": pool_pareto_front,
         "archive_summary": dict(run.get("archive") or {}),
         "best_single": best_single,
         "defenders_catalog": catalog,
@@ -2931,6 +3109,11 @@ def _pool_row(item, specs, model=None):
                           if genome is not None else None),
         "affix_match": (True if genome is not None else None),
         "genome": (genome.to_dict() if genome is not None else None),
+        "objective_mode": item.get("objective_mode"),
+        "is_pareto_front": bool(item.get("is_pareto_front") or False),
+        "pareto_rank": item.get("pareto_rank"),
+        "pareto_tag": item.get("pareto_tag") or "",
+        "pareto_utility": item.get("pareto_utility"),
         "descriptor": list(item.get("descriptor") or ()),
         "per_defender": [dict(entry) for entry in
                          ((score.per_defender if score is not None else ()) or ())],

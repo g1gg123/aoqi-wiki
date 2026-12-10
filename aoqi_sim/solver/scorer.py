@@ -279,6 +279,9 @@ class SimulatorScorer(object):
         self.holdout_sim_calls = 0
         #: 代码生成失败的候选数（不计入 sim_calls，但报告要如实说）
         self.code_errors = 0
+        #: 阶段二 A3 早停记账：探针后跳过的剩余种子仿真场次汇总（仅进化/粗筛阶段）。
+        self.sim_calls_saved = 0
+        self.early_stopped = 0
         self._runs = {}
         self._codes = {}
         self._code_errors = {}
@@ -346,8 +349,38 @@ class SimulatorScorer(object):
     # ---- 打分 ----
 
     def score_batch(self, genomes, defenders=None, budget=None):
-        """批量打分：先把缺失的 (守阵, 阵容, 种子) 一次性丢进池，再统一折算统计。"""
+        return self._score_batch_impl(genomes, defenders, budget)
+
+    def _score_batch_impl(self, genomes, defenders=None, budget=None):
         budget = (budget or self.default_budget()).normalized()
+        if len(budget.seeds) >= 4 and str(budget.stage or "") == "search":
+            return self._score_with_early_stop(genomes, defenders, budget)
+        return self._score_batch_full(genomes, defenders, budget)
+
+    def _score_with_early_stop(self, genomes, defenders, budget):
+        targets = list(defenders or self.defenders)
+        n_def = max(1, len(targets))
+        probe = EvalBudget(seeds=tuple(budget.seeds[:2]), max_rounds=budget.max_rounds, stage=budget.stage)
+        probed = self._score_batch_full(genomes, defenders, probe)
+        stop_flags = [_should_early_stop(r) for r in probed]
+        for flag in stop_flags:
+            if flag:
+                self.early_stopped += 1
+                self.sim_calls_saved += (len(budget.seeds) - 2) * n_def
+        if not any(stop_flags):
+            return self._score_batch_full(genomes, defenders, budget)
+        survivors = [g for g, f in zip(genomes or (), stop_flags) if not f]
+        full = self._score_batch_full(survivors, defenders, budget) if survivors else []
+        out = []
+        pos = 0
+        for result, flag in zip(probed, stop_flags):
+            if flag:
+                out.append(result)
+            else:
+                out.append(full[pos]); pos += 1
+        return out
+
+    def _score_batch_full(self, genomes, defenders=None, budget=None):
         targets = list(defenders or self.defenders)
         if not targets:
             raise ValueError("SimulatorScorer 需要至少一个 DefenderSpec")
@@ -748,7 +781,30 @@ class SimulatorScorer(object):
                 "workers": int(self.workers),
                 "shm_enabled": bool(shm),
                 "build_seconds": round(self.build_seconds, 3),
+                "sim_calls_saved": int(self.sim_calls_saved),
+                "early_stopped": int(self.early_stopped),
                 "per_defender": summary}
+
+
+def _should_early_stop(result):
+    """探针结果是否足够差到可早停（阶段二 A3，只对进化/粗筛探针调用）。"""
+    if result is None or not result.is_valid():
+        return True
+    stats = result.stats or {}
+    wins = int(stats.get("wins") or 0)
+    if wins > 0:
+        return False
+    wipe = stats.get("wipe_rate")
+    avg_alive = stats.get("avg_alive")
+    if isinstance(wipe, (int, float)) and not isinstance(wipe, bool) and float(wipe) >= 0.5:
+        return True
+    if isinstance(avg_alive, (int, float)) and not isinstance(avg_alive, bool) and float(avg_alive) <= 0:
+        return True
+    draws = int(stats.get("draws") or 0)
+    losses = int(stats.get("losses") or 0)
+    if losses >= 2 and draws == 0 and wipe is None and avg_alive is None:
+        return True
+    return False
 
 
 # ---------------------------------------------------------------- 代理模型（计划 2 挂点）

@@ -484,6 +484,36 @@ def test_first_divergence_length():
     assert divergence["sim"]["si"] == 102
 
 
+def test_first_divergence_order_swap():
+    """相邻两手互换（如连携与异灵随从次序颠倒）应报 order 而非 actor。"""
+    real = {"actions": [
+        {"kind": "skill", "skill_id": 101, "source": {"team_id": 0, "fighter_id": 1}, "targets": []},
+        {"kind": "skill", "skill_id": 102, "source": {"team_id": 0, "fighter_id": 2}, "targets": []},
+    ]}
+    sim = {"log": [
+        {"type": "出手", "actor": "0:2", "skill_id": 102, "vigour": 0},
+        {"type": "出手", "actor": "0:1", "skill_id": 101, "vigour": 0},
+    ]}
+    divergence = calib.first_skill_divergence(real, sim)
+    assert divergence["found"] is True
+    assert divergence["diverged_field"] == "order"
+    assert divergence["index"] == 0
+
+
+def test_first_divergence_real_mismatch_still_actor():
+    """次序对不上的真分叉仍报 actor，不被 order 对齐吞掉。"""
+    real = {"actions": [
+        {"kind": "skill", "skill_id": 101, "source": {"team_id": 0, "fighter_id": 1}, "targets": []},
+        {"kind": "skill", "skill_id": 102, "source": {"team_id": 0, "fighter_id": 2}, "targets": []},
+    ]}
+    sim = {"log": [
+        {"type": "出手", "actor": "0:9", "skill_id": 999, "vigour": 0},
+        {"type": "出手", "actor": "0:1", "skill_id": 101, "vigour": 0},
+    ]}
+    divergence = calib.first_skill_divergence(real, sim)
+    assert divergence["diverged_field"] == "actor"
+
+
 def test_first_divergence_identical_and_empty():
     real = {"actions": [
         {"kind": "skill", "skill_id": 101, "source": {"team_id": 0, "fighter_id": 1}, "targets": []},

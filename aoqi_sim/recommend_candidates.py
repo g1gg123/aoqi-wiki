@@ -1782,7 +1782,7 @@ def _candidate(code, decoded, source, label, meta, notes, affix=None):
             "decoded": decoded}
 
 
-def generate_candidates(src, roster, capture_dir=None, opponent=None, template_codes=(),
+def _generate_candidates_impl(src, roster, capture_dir=None, opponent=None, template_codes=(),
                         max_candidates=100, allow_substitute=True, include_capture=True,
                         include_templates=True, hero_priority=HERO_PRIORITY, log=None,
                         scene_name=None, min_mains=3, mode=None, bans=None, affix=None,
@@ -2174,6 +2174,23 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
         main_counts[count] = main_counts.get(count, 0) + 1
     stats["main_counts"] = dict((str(key), value) for key, value in sorted(main_counts.items()))
     return candidates, stats
+
+
+def generate_candidates(src, roster, capture_dir=None, opponent=None, template_codes=(),
+                        max_candidates=100, allow_substitute=True, include_capture=True,
+                        include_templates=True, hero_priority=HERO_PRIORITY, log=None,
+                        scene_name=None, min_mains=3, mode=None, bans=None, affix=None,
+                        benchmark_dir=None, benchmark_codes=None):
+    """候选生成入口（阶段二 A1）：全程包在 `memoized_registry()` 里。"""
+    from . import recommend_eval as _eval_mod
+    with _eval_mod.memoized_registry():
+        return _generate_candidates_impl(
+            src, roster, capture_dir=capture_dir, opponent=opponent,
+            template_codes=template_codes, max_candidates=max_candidates,
+            allow_substitute=allow_substitute, include_capture=include_capture,
+            include_templates=include_templates, hero_priority=hero_priority, log=log,
+            scene_name=scene_name, min_mains=min_mains, mode=mode, bans=bans, affix=affix,
+            benchmark_dir=benchmark_dir, benchmark_codes=benchmark_codes)
 
 
 def backfill_lineup(plan, full, by_base, base_of, main_limit, power_of=None, src=None):

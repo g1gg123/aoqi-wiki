@@ -150,7 +150,7 @@ def test_replay_sync_uses_reported_gains_without_consuming_engine_random():
                        for i in range(4)] + [make_unit(1, 8, 0)]
     engine = engine_of(units, {plugin["id"]: plugin})
     engine.current_kind = "ultimate"
-    assert REPORT_BUFF_IDS == {"连携储备": 40165}
+    assert REPORT_BUFF_IDS == {"连携储备": 40165, "灵力枷锁": 40099}  # 阶段一补登枷锁编号
 
     engine.report_status_gains = {40165: ["0:3", "0:5"]}
     state_before = engine.judge.rng.getstate()

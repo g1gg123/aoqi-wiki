@@ -2529,7 +2529,18 @@ class Engine(object):
                 break
             self.consume_status(u.uid, "待发连携", "待发连携")
             self.combo_used[u.team] += 1
-            self.pending_extra.append((u.uid, "连携"))
+            # 连携是「己阵精灵出手后立刻出手」（EntryConfigXML [连携]），在「出手后」钩子里排入的
+            # 跟随/随从/异灵超杀之前结算：真机 25/25 次均为本体连携（变身技能）在异灵随从之前
+            # （bi_44722972598 等 67 场 PVP 战报全扫）。原实现按 FIFO 一律追加队尾，
+            # 当 [异灵超杀] 插件在 _trigger_links 之前执行时，异灵随从会被排到连携前面。
+            # 改为插到队首的待发额外出手中「连携/连击」之后、跟随类之前，保持连携相对次序不变。
+            insert_at = 0  # MUTATION_OFF
+            for idx, (_uid, _kind) in enumerate(self.pending_extra):
+                if _kind in ("连携", "连击", "二段连击"):
+                    insert_at = idx + 1
+                else:
+                    break
+            self.pending_extra.insert(insert_at, (u.uid, "连携"))
 
     def peek_extra(self):
         return self.pending_extra[0] if self.pending_extra else (None, None)

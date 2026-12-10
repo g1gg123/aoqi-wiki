@@ -29,6 +29,9 @@ ACCUMULATE_DURATION_STATUSES = frozenset(("集中·全体", "执辉圣骑"))
 # （`1_40165_<批次>`；自己获得记在出手方 cn 的 ad_bfs，队友获得记在目标 tn 的 ad_bfs）。
 # 只登记有证据的状态，不按名字猜。
 REPORT_BUFF_IDS = {"连携储备": 40165}
+# [灵力枷锁] 显示串 buffId=40099（BufferDescConfigXML「通用-灵力枷锁」）：95 场语料 108 次出现全部
+# 与 ses=-1 同现（结算前出现、结算后清除）；重放执行前按它同步本条 bd 的枷锁（见 replay）。
+REPORT_BUFF_IDS["灵力枷锁"] = 40099
 # 引擎统一「处于变身状态 / 变身后」认定名单（单一事实来源，供 psychic_runtime、plugins、race_6248 共用）：
 # · 变身：无极神虾 4856（6248 潮汐之力 / 7712、7704 通灵形态出手后）及 begin_morph（6658/7152）
 # · 变身契约：7532 极变身为契约精灵（F 系列 S2 战报实证）

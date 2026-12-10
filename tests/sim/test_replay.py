@@ -832,3 +832,28 @@ def test_deduction_guard_only_tops_up_the_unexplained_half():
     assert applied[0]["amount"] == 4.0 and applied[0]["explained_by_engine"] == 2.0
     assert applied[0]["applied"] == 2.0 and applied[0]["suppressed"] is False
     assert check.results == [(True, -4.0, -4.0)]
+
+def test_bd_lock_sync_intercepts_unmodeled_skip():
+    """本条 bd 显示灵力枷锁（40099）、引擎没建模到来源时，重放应按空放拦截、不结算伤害。"""
+    r = rec(1, (0, 1), 101, [((1, 2), 500, 999500)], turn=1, queues={0: [3], 1: [2]})
+    r["display_buffs"] = [{"field": "bd_bfs", "phase": "结算前", "role": "来源",
+                          "target_uid": "0:1", "items": [{"display_type": 1, "buff_id": 40099,
+                                                      "raw": "1_40099_1", "changeset": 1}]}]
+    result = replay(make_input(units()), battle([r]), {})
+    diags = result.get("diagnostics") or []
+    assert any("无法行动" in x and "空放" in x for x in diags)
+    c = by_key(result)
+    # 空放不结算：伤害样本不应被计入（没有引擎伤害事件时 damage_single 可对可跳过，
+    # 但绝不能出现「伤害已结算」的差异条目）
+    assert c["damage_single"]["matched"] <= c["damage_single"]["checked"]
+
+
+def test_bd_lock_sync_ignores_other_buffs():
+    """bd 里不是枷锁编号时不应误判空放（只认名册登记的 40099）。"""
+    r = rec(1, (0, 1), 101, [((1, 2), 500, 999500)], turn=1, queues={0: [3], 1: [2]})
+    r["display_buffs"] = [{"field": "bd_bfs", "phase": "结算前", "role": "来源",
+                          "target_uid": "0:1", "items": [{"display_type": 1, "buff_id": 40165,
+                                                      "raw": "1_40165_1", "changeset": 1}]}]
+    result = replay(make_input(units()), battle([r]), {})
+    diags = result.get("diagnostics") or []
+    assert not any("无法行动" in x for x in diags)

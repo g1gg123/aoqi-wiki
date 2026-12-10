@@ -15,6 +15,7 @@ from . import miracle as miracle_rules
 from .engine import REPEAT_PREFIX, WHITEBOARD_RACES, Engine
 from .model import uid_of
 from .plugins import TRANSFORM_STATUS
+from .status import REPORT_BUFF_IDS, Status
 
 CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn_side", "回合交替"),
           ("regular_actor", "常规出手者"), ("skill_choice", "技能选择"), ("target", "选目标"),
@@ -733,6 +734,35 @@ def _display_buff_groups(groups, role_default):
                        "target_uid": item.get("target_uid")}
                       for item in group.get("items") or [] if isinstance(item, dict)]})
     return out
+
+
+def _actor_bd_no_action(rec, actor):
+    """本条技能记录结算前（bd）显示出的无法行动状态名列表（灵力枷锁 40099）。
+
+    真机空放时枷锁只在 bd 出现、ad 清除，引擎侧若没有该状态（来源未建模）就漏拦。
+    只认来源（cn）与行动者本人（tn）两处、phase=结算前、display_type=1（出现）的条目，
+    且 buffId 必须在 REPORT_BUFF_IDS 名册里登记为「灵力枷锁」/「无法行动」，不按名字猜。"""
+    names = []
+    groups = list(rec.get("display_buffs") or [])
+    for target in rec.get("targets") or []:
+        if not isinstance(target, dict):
+            continue
+        if _uid(target.get("team_id"), target.get("fighter_id")) == actor:
+            groups += list(target.get("display_buffs") or [])
+    wanted = {bid: name for name, bid in REPORT_BUFF_IDS.items()
+              if name in ("灵力枷锁", "无法行动")}
+    for group in groups:
+        if not isinstance(group, dict) or group.get("phase") != "结算前":
+            continue
+        if group.get("target_uid") not in (None, actor):
+            continue
+        for item in group.get("items") or []:
+            if not isinstance(item, dict) or item.get("display_type") != 1:
+                continue
+            name = wanted.get(item.get("buff_id"))
+            if name and name not in names:
+                names.append(name)
+    return names
 
 
 def _report_status_gains(rec):
@@ -2460,7 +2490,16 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None, src
         # 无法行动（[灵力枷锁]/[无法行动]）：战报仍有一条 ses=-1 的出手记录，但整次出手不结算
         # （无伤害、无出手后效果、不扣气势；E 系列第 2 轮 R7：e5 #63，14 场 23/23 条 ses=-1 都吻合）。
         servant_action = extra_kind in ("跟随出手", "随从超杀") and eng._is_servant(u)
+        # 本条 bd 的无法行动状态（灵力枷锁 40099）：引擎没建模到来源时执行前临时挂上让空放对齐，
+        # 判定后立刻摘掉——真机 ad 就清除，留着会污染下一条。f21-e13 记录 22/59 即此类（ses=-1 共 108 次全同现）。
+        _bd_synced = []
+        if u.alive and not eng.statuses.has(actor, "灵力枷锁") and not eng.statuses.has(actor, "无法行动"):
+            for _bd_name in _actor_bd_no_action(rec, actor):
+                eng.add_status(actor, Status(_bd_name, "战报bd同步"), "战报bd同步")
+                _bd_synced.append(_bd_name)
         skipped_action = eng._skip_action(actor) if u.alive else False
+        for _bd_name in _bd_synced:
+            eng.remove_status(actor, _bd_name, "战报bd同步")
         # 战报同格异灵是生命为 0 的神使，跟随本体的额外出手照常执行
         executed = (u.alive or servant_action) and not skipped_action
         execution_segments = []

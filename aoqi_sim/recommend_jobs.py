@@ -57,7 +57,7 @@ HOLDOUT_SEEDS_MAX = 100
 #: 单守阵推荐认的后端（全部走 aoqi_sim.solver.runner；旧版局部搜索已移除）
 RECOMMEND_SOLVERS = ("pymoo", "pymoo_nsga2", "pymoo_ga")
 #: 环境池扫榜认的后端（全部走 solve_pool 的环境池求解）
-SWEEP_SOLVERS = ("map_elites", "pyribs", "pymoo")
+SWEEP_SOLVERS = ("map_elites", "pyribs", "pymoo", "pymoo_nsga2", "pymoo_ga")
 #: 两个入口的默认后端（与前端 web/js/recommend/data.js 的 DEFAULT_SOLVER 同口径）
 DEFAULT_SOLVER = "pymoo"
 #: 会跑「新求解器」的后端——也是跑完会自动落盘经验池的后端
@@ -117,6 +117,9 @@ def _int_field(body, name, low=None, high=None, default=None):
     value = body.get(name, default)
     if value is None or value == "":
         return default
+    # 阶段二 A2：workers 显式给 0 = 要自适应默认并发（与未传同义），不在参数层报错。
+    if name == "workers" and value == 0:
+        return None
     if isinstance(value, bool):
         raise JobError("%s 应为整数（收到布尔值）" % name)
     try:
@@ -287,6 +290,27 @@ def _codes_field(value):
         if text and text not in out:
             out.append(text)
     return out
+
+
+def default_workers():
+    """Web 任务未显式给 workers 时的默认并发度（阶段二 A2）：环境变量可覆写。"""
+    raw = os.environ.get("AOQI_SOLVER_DEFAULT_WORKERS")
+    if raw not in (None, "") :
+        try:
+            value = int(raw)
+            if value >= 1:
+                return min(value, 32)
+        except (TypeError, ValueError):
+            pass
+    return min(max(os.cpu_count() or 1, 1), 8)
+
+
+def resolve_workers(value):
+    """显式 1 保留单进程；None / 0（0 应在参数层已归一）→ 自适应默认。"""
+    if value is None:
+        return default_workers()
+    number = int(value)
+    return number if number >= 1 else default_workers()
 
 
 def validate_recommend_payload(body):
@@ -1025,7 +1049,7 @@ class JobManager(object):
 
         kwargs = {"context": context, "mode": params["mode"], "bans": bans,
                   "opponent": opponent, "scene_name": scene,
-                  "preset": budget, "workers": params.get("workers"),
+                "preset": budget, "workers": resolve_workers(params.get("workers")),
                   "top": params.get("top") or 5,
                   "affix": params.get("affix"), "progress": progress,
                   # Phase 2（P2-5）：holdout 默认不启用，显式给了才透传。
@@ -1175,8 +1199,8 @@ class JobManager(object):
                   "max_candidates": params["max_candidates"],
                   "max_opponents": params["max_opponents"], "seeds": params["seeds"],
                   "bans": params["bans"], "rules_path": self.rules_path,
-                  "use_saved_bans": params.get("use_saved_bans", True),
-                  "workers": params.get("workers"), "affix": params.get("affix"),
+                "use_saved_bans": params.get("use_saved_bans", True),
+                "workers": resolve_workers(params.get("workers")), "affix": params.get("affix"),
                   "query": params.get("query"), "capture_file": params.get("capture_file"),
                   "top_k": params.get("top_k") or sweep_mod.DEFAULT_TOP_K,
                   "progress_cb": progress,

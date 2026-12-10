@@ -183,7 +183,20 @@ export function rankingRows(payload) {
     ? [payload.ranking, payload.top, payload.candidates, payload.rows]
     : [];
   const rows = sources.find((item) => Array.isArray(item)) || [];
+  const ev = (payload && payload.evaluation) || {};
   return rows.map((row, index) => ({
+    robustness: row.robustness,
+    isParetoFront: Boolean(row.is_pareto_front),
+    paretoRank: row.pareto_rank,
+    paretoTag: row.pareto_tag || "",
+    objectiveMode: row.objective_mode || ev.objective_mode || "",
+    algorithm: row.algorithm || ev.algorithm || "",
+    nObj: row.n_obj !== undefined ? row.n_obj : ev.n_obj,
+    objectives: row.objectives || ev.objectives || [],
+    weightedRankScore: row.weighted_rank_score,
+    coverage70: row.coverage_70_rate !== undefined ? row.coverage_70_rate : row.coverage_70,
+    tailCvar: row.tail_cvar,
+    quality: row.quality,
     rank: row.rank === null || row.rank === undefined ? index + 1 : row.rank,
     label: row.label || ("候选 " + (index + 1)),
     source: row.source || "",
@@ -439,15 +452,16 @@ export function decodeHandoff(text) {
 //: 单守阵破阵可用后端（与 aoqi_sim/recommend_jobs.py 的 RECOMMEND_SOLVERS 同口径）。
 //: 旧版局部搜索（模板 + 局部搜索）已从前端移除，这里只列新求解器。
 export const RECOMMEND_SOLVERS = [
-  { key: "pymoo", label: "pymoo NSGA-II（多目标帕累托）", needs: ["pymoo", "ortools"] },
-  { key: "pymoo_ga", label: "pymoo GA（单目标进化）", needs: ["pymoo", "ortools"] },
+  { key: "pymoo_ga", label: "单目标优化 (GA · 纯胜率优先)", needs: ["pymoo", "ortools"] },
+  { key: "pymoo", label: "多目标帕累托 (NSGA-II · 胜率 × 稳健性)", needs: ["pymoo", "ortools"] },
 ];
 
 //: 环境池可用后端（与 SWEEP_SOLVERS 同口径）
 export const SWEEP_SOLVERS = [
-  { key: "map_elites", label: "pyribs MAP-Elites（质量多样性 + 互补阵容包）",
+  { key: "pymoo_ga", label: "单目标优化 (GA · 纯胜率优先)", needs: ["pymoo", "ortools"] },
+  { key: "pymoo", label: "多目标帕累托 (NSGA-II · 胜率 × 覆盖与保底)", needs: ["pymoo", "ortools"] },
+  { key: "map_elites", label: "MAP-Elites · 多样性档案库",
     needs: ["ribs", "ortools"] },
-  { key: "pymoo", label: "pymoo 进化（环境池）", needs: ["pymoo", "ortools"] },
 ];
 
 //: 默认求解器：pymoo（新求解器取代旧版局部搜索）。默认值不写进请求体，
@@ -515,8 +529,8 @@ export function speedMarginValue(value) {
  */
 function fillSolverFields(body, source, kind) {
   const solver = String(source.solver || "").trim();
-  // 默认求解器 pymoo 不写键（后端同口径默认）；显式选了别的后端才发 solver
-  if (solver && solver !== DEFAULT_SOLVER) body.solver = solver;
+  // 阶段二 RC-1：始终显式发送 solver（含默认值），不再省略。
+  body.solver = solver || DEFAULT_SOLVER;
   const must = mustIncludeIds(source.mustInclude);
   if (must.ids.length) body.must_include_species = must.ids;
   const margin = speedMarginValue(source.speedMargin);
@@ -632,9 +646,13 @@ export function solverBadges(payload) {
       .find((item) => item.key === backend);
     badges.push({ key: "solver_backend", label: "求解器：" + (known ? known.label : backend) });
   }
-  if (evaluation.algorithm) badges.push({ key: "algorithm", label: "算法：" + evaluation.algorithm });
+  const isSingle = evaluation.objective_mode === "single_objective" || evaluation.algorithm === "ga" || evaluation.n_obj === 1;
+  const isMulti = evaluation.objective_mode === "multi_objective" || evaluation.algorithm === "nsga2" || evaluation.n_obj === 2;
+  if (isSingle) badges.push({ key: "objective_mode", label: "🎯 单目标优化 (GA · 纯胜率优先)" });
+  else if (isMulti) badges.push({ key: "objective_mode", label: "⚖️ 多目标帕累托 (NSGA-II · 胜率 × 稳健性)" });
+  else if (evaluation.algorithm) badges.push({ key: "algorithm", label: "算法：" + evaluation.algorithm });
   const pareto = Array.isArray(source.pareto_front) ? source.pareto_front : [];
-  if (pareto.length) badges.push({ key: "pareto", label: "帕累托前沿 " + pareto.length + " 套" });
+  if (pareto.length && !isSingle) badges.push({ key: "pareto", label: "帕累托前沿 " + pareto.length + " 套" });
   const archive = source.archive_summary || {};
   if (archive && archive.enabled) {
     badges.push({ key: "archive",
@@ -654,6 +672,31 @@ export function solverBadges(payload) {
       label: "经验池已记录 " + Number(source.experience_logged || 0) + " 条" });
   }
   return badges;
+}
+
+export function objectiveHint(solverKey) {
+  if (solverKey === "pymoo_ga") return "单目标：只最大化胜率（Wilson 下界），结果按胜率从高到低排。";
+  if (solverKey === "map_elites") return "MAP-Elites：在多样性档案里保留不同风格的强阵，并组互补阵容包。";
+  return "多目标：同时权衡胜率与稳健性（扫榜为加权胜率与覆盖/保底），前沿解带角色徽章。";
+}
+
+export function paretoCompare(payload) {
+  const ev = (payload && payload.evaluation) || {};
+  const isMulti = ev.objective_mode === "multi_objective" || ev.algorithm === "nsga2" || ev.n_obj === 2;
+  const rows = rankingRows(payload || {});
+  const fronts = rows.filter((r) => r.isParetoFront);
+  if (!isMulti || !fronts.length) return { available: false, items: [] };
+  const pick = (tag) => fronts.find((r) => r.paretoTag === tag) || null;
+  const util = pick("均衡首选");
+  const win = pick("胜率最优") || fronts.reduce((a, b) => (((b.raw || {}).rank_score || 0) > ((a.raw || {}).rank_score || 0) ? b : a), fronts[0]);
+  let rob = pick("稳健最优") || pick("覆盖/保底最优");
+  if (!rob) rob = fronts.reduce((a, b) => (((b.raw || {}).robustness || 0) > ((a.raw || {}).robustness || 0) ? b : a), fronts[0]);
+  const seen = new Set();
+  const items = [];
+  for (const r of [util, win, rob]) {
+    if (r && !seen.has(r.rank)) { seen.add(r.rank); items.push(r); }
+  }
+  return { available: items.length > 0, items };
 }
 
 /** 环境池报告 → 「单套最强通吃阵」+「互补阵容包（Oracle 联合覆盖率 + 提升 pp）」。 */
