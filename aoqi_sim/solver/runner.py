@@ -190,7 +190,7 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
                        template_file=None, max_candidates=60, mapping=None,
                        progress=None, log=None, include_capture=True, benchmark_dir=None,
                        program_dir=None, experience_dir=None, model=None,
-                       deshield_ratio=0.0, max_dragons=_UNSET):
+                       deshield_ratio=0.0, max_dragons=_UNSET, max_psychics=_UNSET):
     """从「本人模板 / 历史战报胜阵 / 守阵迁移 / 经验池速杀攻阵」生成热启动基因组。
 
     复用 `recommend_candidates.generate_candidates`（与旧版候选池**同一套来源与校验**），
@@ -220,7 +220,8 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
     `source_b_kept` / `source_b_trimmed` 记录 5 的截断情况，便于验收观测。
     """
     from .. import recommend_candidates as cand_mod
-    from .constraints import (DEFAULT_MAX_DRAGONS, count_dragons)
+    from .constraints import (DEFAULT_MAX_DRAGONS, DEFAULT_MAX_PSYCHICS,
+                              count_dragons, count_psychics)
 
     # 龙尊上限：显式参数优先（可传 None 显式关闭，或传整数上限）；缺省（_UNSET）时
     # 优先跟随 model.max_dragons，没传 model 时退回默认值 DEFAULT_MAX_DRAGONS（2）。
@@ -232,19 +233,30 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
     dragon_cap = None if resolved_dragons is None else max(0, int(resolved_dragons))
     by_base = getattr(model, "by_base", None) if model is not None else None
     dragon_stats = {"dragon_repaired": 0, "dragon_dropped": 0, "dragon_cap": dragon_cap}
+    # 通灵师上限（2026-12-10，与龙尊同口径）：缺省跟随 model.max_psychics 或默认 1。
+    if max_psychics is _UNSET:
+        resolved_psychics = (getattr(model, "max_psychics", DEFAULT_MAX_PSYCHICS)
+                             if model is not None else DEFAULT_MAX_PSYCHICS)
+    else:
+        resolved_psychics = max_psychics
+    psychic_cap = None if resolved_psychics is None else max(0, int(resolved_psychics))
+    psychic_stats = {"psychic_repaired": 0, "psychic_dropped": 0, "psychic_cap": psychic_cap}
 
     def _drop_dragons(genomes):
-        """把超限热启动修回 / 丢弃（**所有来源统一过这道闸**，绝不漏判）。"""
-        if dragon_cap is None:
+        """把超限热启动修回 / 丢弃（所有来源统一过龙尊+通灵师双闸，绝不漏判）。"""
+        if dragon_cap is None and psychic_cap is None:
             return list(genomes)
         kept = []
         for genome in genomes:
             try:
-                current = count_dragons(src, genome.bases(), by_base=by_base)
+                d_over = dragon_cap is not None and count_dragons(src, genome.bases(), by_base=by_base) > dragon_cap
             except Exception:                          # noqa: BLE001 - 判定失败按超限处理
-                dragon_stats["dragon_dropped"] += 1
-                continue
-            if current <= dragon_cap:
+                d_over = True
+            try:
+                p_over = psychic_cap is not None and count_psychics(src, genome.bases(), by_base=by_base) > psychic_cap
+            except Exception:                          # noqa: BLE001 - 判定失败按超限处理
+                p_over = True
+            if not d_over and not p_over:
                 kept.append(genome)
                 continue
             fixed = None
@@ -252,14 +264,25 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
                 try:
                     fixed = model.repair(genome)
                 except Exception as exc:               # noqa: BLE001 - 修复失败按丢弃处理
-                    log("求解器：热启动龙尊修复失败（%s）" % (exc,))
+                    log("求解器：热启动数量上限修复失败（%s）" % (exc,))
                     fixed = None
-            if fixed is not None and count_dragons(
-                    src, fixed.bases(), by_base=by_base) <= dragon_cap:
-                dragon_stats["dragon_repaired"] += 1
+            fixed_ok = False
+            if fixed is not None:
+                try:
+                    fixed_ok = (dragon_cap is None or count_dragons(src, fixed.bases(), by_base=by_base) <= dragon_cap) and (psychic_cap is None or count_psychics(src, fixed.bases(), by_base=by_base) <= psychic_cap)
+                except Exception:                      # noqa: BLE001 - 复核失败按丢弃
+                    fixed_ok = False
+            if fixed_ok:
+                if d_over:
+                    dragon_stats["dragon_repaired"] += 1
+                if p_over:
+                    psychic_stats["psychic_repaired"] += 1
                 kept.append(fixed)
             else:
-                dragon_stats["dragon_dropped"] += 1
+                if d_over:
+                    dragon_stats["dragon_dropped"] += 1
+                if p_over:
+                    psychic_stats["psychic_dropped"] += 1
         return kept
 
     progress = progress or (lambda *_a, **_k: None)
@@ -390,7 +413,10 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
                    # 龙尊上限记账：修复数 / 丢弃数 / 生效上限（None = 不限制）
                    "dragon_repaired": int(dragon_stats["dragon_repaired"]),
                    "dragon_dropped": int(dragon_stats["dragon_dropped"]),
-                   "dragon_cap": dragon_stats["dragon_cap"]}
+                   "dragon_cap": dragon_stats["dragon_cap"],
+                   "psychic_repaired": int(psychic_stats["psychic_repaired"]),
+                   "psychic_dropped": int(psychic_stats["psychic_dropped"]),
+                   "psychic_cap": psychic_stats["psychic_cap"]}
 
 
 def _defender_prior_contributions(frequency, defends, src, has_base_of=True):
@@ -549,7 +575,7 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                  use_context_cache=True, context_cache_override=None,
                  max_candidates=None, defenders=None, benchmark_dir=None,
                  experience_dir=None, deshield_ratio=0.0, anti_tank_override=None,
-                 max_dragons=None):
+                 max_dragons=None, max_psychics=None):
     """单守阵求解（也可传多条守阵，为 M3 铺路）：返回结构化报告 dict。
 
     参数口径与旧版报告保持一致（`context` / `opponent` / `capture_dir` /
@@ -698,6 +724,8 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
         anti_tank_mode=anti_tank_mode)
     if max_dragons is not None:
         constraints_kwargs["max_dragons"] = max_dragons
+    if max_psychics is not None:
+        constraints_kwargs["max_psychics"] = max_psychics
     constraints = SolverConstraints(**constraints_kwargs)
     model = ConstraintModel(src, roster, constraints)
     timings["constraints"] = time.perf_counter() - phase
@@ -726,7 +754,7 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
                 # anti-draw（2026-12-08）：经验池高胜速杀攻阵
                 experience_dir=experience_dir, model=model,
                 deshield_ratio=float(deshield_ratio or 0.0),
-                max_dragons=model.max_dragons)
+                max_dragons=model.max_dragons, max_psychics=model.max_psychics)
         except Exception as exc:                       # noqa: BLE001 - 热启动失败退回纯冷启动
             warnings.append("热启动候选生成失败，已退回纯 CP-SAT 冷启动：%s" % (exc,))
             log("求解器：热启动失败（%s）" % (exc,))
@@ -1835,6 +1863,8 @@ def _report(context, primary, specs, config, run, scorer, model, features, count
         "main_limit": int(getattr(model, "main_limit", 6) or 6),
         "link_limit": int(getattr(model, "link_limit", 1) or 1),
         "team_max": int(getattr(model, "team_max", 6) or 6),
+        "max_dragons": getattr(model, "max_dragons", None),
+        "max_psychics": getattr(model, "max_psychics", None),
         "pool": int(len(getattr(model, "pool", ()) or ())),
         "counter_tags": list(counter_tags or ()),
         "enemy_features": {"defense_buff": (features or {}).get("defense_buff"),
@@ -1995,7 +2025,7 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
                roster_path=None, offline=None, use_context_cache=True,
                context_cache_override=None, template_max=None, max_candidates=None,
                solver_options=None, modes=None, benchmark_dir=None,
-               experience_dir=None, max_dragons=None, deshield_ratio=0.0):
+               experience_dir=None, max_dragons=None, max_psychics=None, deshield_ratio=0.0):
     """环境守阵池通用强阵求解：返回结构化报告 dict（含单套最佳与互补阵容包）。
 
     两种后端：
@@ -2151,6 +2181,8 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
         anti_tank_mode=anti_tank_mode)
     if max_dragons is not None:
         constraints_kwargs["max_dragons"] = max_dragons
+    if max_psychics is not None:
+        constraints_kwargs["max_psychics"] = max_psychics
     constraints = SolverConstraints(**constraints_kwargs)
     model = ConstraintModel(src, roster, constraints)
     timings["constraints"] = time.perf_counter() - phase
@@ -2196,8 +2228,8 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
                         include_capture=base,
                         # 环境先验：真实战报胜阵同样进环境池的热启动池（含 map_elites）
                         benchmark_dir=benchmark_dir, program_dir=program_dir,
-                        # 龙尊上限（硬约束）：池模式同样一条不漏地过闸
-                        max_dragons=model.max_dragons,
+                        # 龙尊+通灵师上限（硬约束）：池模式同样一条不漏地过闸
+                        max_dragons=model.max_dragons, max_psychics=model.max_psychics,
                         deshield_ratio=float(deshield_ratio or 0.0))
                 seen_warm = set(genome.signature() for genome in warm)
                 for genome in chunk:
@@ -2323,11 +2355,13 @@ def legacy_template_genomes(context, capture_dir=None, mode="all", bans=None,
     超限的旧模板一律丢弃（记账 `dragon_dropped`）。
     """
     from .. import recommend_sweep as sweep_mod
-    from .constraints import DEFAULT_MAX_DRAGONS, count_dragons
+    from .constraints import (DEFAULT_MAX_DRAGONS, DEFAULT_MAX_PSYCHICS,
+                              count_dragons, count_psychics)
 
     stats = {"requested": int(max_candidates or 0), "generated": 0, "converted": 0,
              "failed": 0, "source": "legacy_templates",
-             "dragon_dropped": 0, "dragon_cap": int(DEFAULT_MAX_DRAGONS)}
+             "dragon_dropped": 0, "dragon_cap": int(DEFAULT_MAX_DRAGONS),
+             "psychic_dropped": 0, "psychic_cap": int(DEFAULT_MAX_PSYCHICS)}
     if int(max_candidates or 0) <= 0:
         return [], stats
     try:
@@ -2359,6 +2393,10 @@ def legacy_template_genomes(context, capture_dir=None, mode="all", bans=None,
         seen.add(signature)
         if count_dragons(context.get("src") or {}, genome.bases()) > int(DEFAULT_MAX_DRAGONS):
             stats["dragon_dropped"] += 1
+            continue
+        # 通灵师上限（硬约束，2026-12-10）：旧模板路径同样过闸，双通灵师一律丢弃。
+        if count_psychics(context.get("src") or {}, genome.bases()) > int(DEFAULT_MAX_PSYCHICS):
+            stats["psychic_dropped"] += 1
             continue
         genomes.append(genome)
     stats["converted"] = len(genomes)
@@ -2719,6 +2757,8 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
         "main_limit": int(getattr(model, "main_limit", 6) or 6),
         "link_limit": int(getattr(model, "link_limit", 1) or 1),
         "team_max": int(getattr(model, "team_max", 6) or 6),
+        "max_dragons": getattr(model, "max_dragons", None),
+        "max_psychics": getattr(model, "max_psychics", None),
         "pool": int(len(getattr(model, "pool", ()) or ())),
         "counter_tags": [],
         "solver": {"backend": ("map_elites" if backend == "map_elites" else backend),

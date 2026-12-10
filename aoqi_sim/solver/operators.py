@@ -819,6 +819,9 @@ def is_legal_genome(model, genome, roster=None, src=None, mapping=None):
     1. `model._accept(genome, required_counter_tags)` 校验求解器硬约束（含锁定格位精确校验）；
     2. 再用本体口径的阵型代码过官方门禁。
 
+    求解器硬约束包含龙尊上限（`max_dragons<=2`）与通灵师上限（`max_psychics<=1`），
+    因此双通灵师 / 三龙尊子代都会被判非法并送 `model.repair()`，不会被「已合法零改动」放过。
+
     **为什么不能直接用 `model.validate()`**：`ConstraintModel` 内部的 `_code_of` 走
     `genome.genome_to_code()`，而那条路径会把主精灵写成**背包实例（可能是皮肤号）**；
     `_validate_decoded_formation` 的「英雄技授予者」判定却认**解码出来的本体**，于是
@@ -852,6 +855,8 @@ def _accepts_genome(model, genome):
     """求解器硬约束自检（`model._accept`）；模型没提供时按「通过」处理。
 
     `_accept` 只做**求解器侧**的硬约束（人数、必带、锁定格位、对策标签、先手速度），
+    并含龙尊上限（`max_dragons`）与通灵师上限（`max_psychics<=1`）两道数量闸
+    （口径均为 `genome.bases()`，含契约/召唤与携带位）。
     不碰官方门禁，所以与后面的 `code_of_genome` 校验是互补的两道门，不重复也不冲突。
     """
     accept = getattr(model, "_accept", None)
@@ -1084,6 +1089,7 @@ class LineupRepair(Repair):
 #:    `IMMIGRANT_RETRIES` 次轻量定向变异 + 合法性修复；
 #: 2. **冷启动移民**：每代替换最末 `max(2, pop_size // 10)` 个冗余槽位为全新的合法个体
 #:    （`ConstraintModel.sample_diverse` 走的是同一套 CP-SAT 硬约束，含 `max_dragons <= 2`）。
+#:    同一套硬约束含 `max_psychics <= 1`（通灵师至多上阵 1 只，2026-12-10）。
 IMMIGRANT_RETRIES = 3
 IMMIGRANT_MIN_COUNT = 2
 IMMIGRANT_POP_RATIO = 0.1

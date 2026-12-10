@@ -59,6 +59,20 @@ DEFAULT_MAX_DRAGONS = 2
 #: `[龙尊觉醒]` 的官方词条标记（与 `assemble._DRAGON` 同源）。
 DRAGON_LEGEND_MARK = "[龙尊觉醒]"
 
+# ---------------------------------------------------------------- 通灵师上限（硬约束，与龙尊上限同口径）
+#
+# 2026-12-10 实测（job `50277193e69e`）：传奇竞技场 5+1 推荐里 4/14 套同时上阵
+# 2 只通灵师（`6705` 魔法神通灵师 + `7319` 物理神通灵师；`6521` + `7712`），
+# 因为约束核只限制了「通灵技至多激活 1 个」，没有限制「通灵师本体至多上阵 1 只」。这里与
+# `max_dragons=2` 对齐落成硬约束：所有路径（CP-SAT / 贪心降级 / 修复 / 热启动 / 嫁接）
+# 共用同一套判定，契约/召唤与同格携带位的通灵师同样计入总数。
+
+#: 一套阵容最多允许上阵几只通灵师（物理神通灵师 28 / 魔法神通灵师 38）。
+DEFAULT_MAX_PSYCHICS = 1
+
+#: 通灵师职业编号（与 `aoqi_sim.jobs.SPECIAL_GROUP` 的「通灵师」分组同源）。
+PSYCHIC_JOB_CODES = frozenset((28, 38))
+
 
 def _record_of(src, race):
     """按 raceId 取图鉴记录（兼容 `str` / `int` 两种键；取不到返回空 dict）。"""
@@ -179,6 +193,75 @@ def _resolve_max_dragons(constraints):
         return int(DEFAULT_MAX_DRAGONS)
     return max(0, value)
 
+
+def is_psychic_race(src, race, base=None):
+    """该本体是不是通灵师（**唯一权威判定口径**：物理神通灵师 28 / 魔法神通灵师 38）。
+
+    判据：图鉴记录（依次查 `race`、`base` 两个键）的 `job` 里含 `28` 或 `38`
+    （用 `aoqi_sim.jobs.job_codes` 切复合职业，如 `38-34`），或记录的通灵技号
+    `psychicsSkillNo`（注意拼写带 `s`）是有效正整数。因游戏里每方只能激活 1 个
+    通灵技、上阵第 2 只通灵师等于白占一格，这里按硬约束拦下。
+    """
+    from aoqi_sim import jobs as jobs_mod
+
+    for value in (race, base):
+        record = _record_of(src, value)
+        if not record:
+            continue
+        try:
+            if set(jobs_mod.job_codes(record.get("job"))) & PSYCHIC_JOB_CODES:
+                return True
+        except Exception:                                  # noqa: BLE001 - 职业脏值不阻断判定
+            pass
+        try:
+            if int(record.get("psychicsSkillNo") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def count_psychics(src, bases, by_base=None):
+    """一组本体里通灵师的数量（去重；`by_base` 命中时直接读预计算标记）。
+
+    `by_base` 未命中（外部热启动里的本体、夹具替身）时回退调 `is_psychic_race`，
+    **绝不漏判**。与 `count_dragons` 完全同口径。
+    """
+    index = by_base if isinstance(by_base, dict) else {}
+    seen = set()
+    total = 0
+    for value in bases or ():
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            key = int(value)
+        except (TypeError, ValueError):
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        item = index.get(key)
+        flag = getattr(item, "is_psychic", None) if item is not None else None
+        if isinstance(flag, bool):
+            if flag:
+                total += 1
+            continue
+        if is_psychic_race(src, key):
+            total += 1
+    return total
+
+
+def _resolve_max_psychics(constraints):
+    """`SolverConstraints.max_psychics` -> `None`（不限制）或非负整数。"""
+    value = getattr(constraints, "max_psychics", DEFAULT_MAX_PSYCHICS)
+    if value is None:
+        return None
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return int(DEFAULT_MAX_PSYCHICS)
+    return max(0, value)
+
 #: 守阵机制标签 → 我方对策标签（`enemy_features` → `build_counter_pool`）
 COUNTER_MAP = {
     "heal": ("anti_heal", "soul_drain"),
@@ -277,6 +360,8 @@ class Candidate:
     has_dispel: bool = False
     #: 是否拥有 `[龙尊觉醒]`（龙尊上限硬约束的判定来源，见 `is_dragon_race`）。
     is_dragon: bool = False
+    #: 是不是通灵师（通灵师上限硬约束的判定来源，见 `is_psychic_race`）。
+    is_psychic: bool = False
 
     @property
     def is_attacker(self) -> bool:
@@ -367,6 +452,12 @@ class SolverConstraints:
     #: 因此 3 龙尊阵容在实战里等于白占一个位置。默认 2（硬约束）；
     #: `None` 表示不限制，整数 >= 0 表示硬上限。
     max_dragons: Optional[int] = DEFAULT_MAX_DRAGONS
+    #: **每套阵容最多几只通灵师**（物理神通灵师 28 / 魔法神通灵师 38 硬上限）。
+    #:
+    #: 一方只能激活 1 个通灵技，第 2 只通灵师上阵等于白占一格
+    #: （2026-12-10 实测 job `50277193e69e`：4/14 套推荐双通灵师上阵）。
+    #: 默认 1（硬约束）；`None` 表示不限制，整数 >= 0 表示硬上限。
+    max_psychics: Optional[int] = DEFAULT_MAX_PSYCHICS
     #: 契约/召唤上限；缺省按模式规则（6+1 / 5+1 的第二个数字）
     link_limit: Optional[int] = None
     #: 是否允许同格携带（神使/天觉召唤/书灵）；缺省允许
@@ -530,6 +621,8 @@ class ConstraintModel(object):
         self.team_min, self.team_max = self.constraints.team_size()
         # 龙尊上限（默认 2）：`None` = 不限制；整数 = 硬上限。
         self.max_dragons: Optional[int] = _resolve_max_dragons(self.constraints)
+        # 通灵师上限（默认 1）：`None` = 不限制；整数 = 硬上限。
+        self.max_psychics: Optional[int] = _resolve_max_psychics(self.constraints)
         self.pool: List[Candidate] = []
         self.by_base: Dict[int, Candidate] = {}
         self.banned_bases: Set[int] = set()
@@ -694,6 +787,7 @@ class ConstraintModel(object):
                 has_shield_break=(COUNTER_TAGS.index("shield_break") in tags),
                 has_dispel=(COUNTER_TAGS.index("dispel") in tags),
                 is_dragon=is_dragon_race(self.src, race, base),
+                is_psychic=is_psychic_race(self.src, race, base),
             ))
         self.pool = pool
         self.by_base = dict((item.base_race_id, item) for item in pool)
@@ -799,6 +893,11 @@ class ConstraintModel(object):
             dragons = count_dragons(self.src, set(locked) | set(must), by_base=self.by_base)
             if dragons > int(self.max_dragons):
                 return False
+        # 通灵师上限（硬约束，与龙尊上限同口径）：必带 + 锁定里的通灵师数超过上限 -> 不可解
+        if self.max_psychics is not None:
+            psychics = count_psychics(self.src, set(locked) | set(must), by_base=self.by_base)
+            if psychics > int(self.max_psychics):
+                return False
         return True
 
     def _new_model(self) -> Tuple[Any, Any, Any, Any]:
@@ -831,6 +930,12 @@ class ConstraintModel(object):
             dragons = [y[item.index] for item in self.pool if item.is_dragon]
             if dragons:
                 model.Add(sum(dragons) <= int(self.max_dragons))
+        if self.max_psychics is not None:
+            # 通灵师上限（硬约束）：通灵师本体最多上阵 `max_psychics` 只（默认 1）。
+            # 注意这与下方「通灵技变量至多选 1 个」是两回事：前者限上阵只数，后者限激活技能数。
+            psychics = [y[item.index] for item in self.pool if item.is_psychic]
+            if psychics:
+                model.Add(sum(psychics) <= int(self.max_psychics))
         forced = [int(base) for base in self._must]
         forced.extend(int(base) for _slot, base in self._locked)
         for base in forced:
@@ -888,9 +993,9 @@ class ConstraintModel(object):
                tuple(int(base) for base in self._must),
                tuple((int(slot), int(base)) for slot, base in self._locked),
                tuple(self.contract_pairs), tuple(self.carry_pairs),
-               # 龙尊上限必须进缓存键：否则换一个 `max_dragons` 会拿到旧模型原型，
-               # 硬约束形同不存在（实测这种坑最容易出现在 A/B 与单测里）。
-               self.max_dragons)
+                # 龙尊上限必须进缓存键：否则换一个 `max_dragons` 会拿到旧模型原型，
+                # 硬约束形同不存在（实测这种坑最容易出现在 A/B 与单测里）。
+               self.max_dragons, self.max_psychics)
         if self._proto_key != key or self._proto is None:
             self._proto = self._new_model()
             self._proto_key = key
@@ -936,6 +1041,8 @@ class ConstraintModel(object):
         self.team_min, self.team_max = self.constraints.team_size()
         # 龙尊上限：默认 2（硬约束）；`None` 表示不限制，整数按 `max(0, int(...))` 读。
         self.max_dragons: Optional[int] = _resolve_max_dragons(constraints)
+        # 通灵师上限：默认 1（硬约束）；`None` 表示不限制。
+        self.max_psychics: Optional[int] = _resolve_max_psychics(constraints)
         self._build_pool()
         self._build_pairs()
         self._clamp_team_size()
@@ -1192,6 +1299,8 @@ class ConstraintModel(object):
             whiteboard = False
             dragon_count = 0
             dragon_cap = self.max_dragons
+            psychic_count = 0
+            psychic_cap = self.max_psychics
             seeds = [int(base) for base in self._must]
             seeds.extend(int(base) for _slot, base in self._locked)
             for base in seeds:
@@ -1202,6 +1311,7 @@ class ConstraintModel(object):
                 picked.add(item.index)
                 whiteboard = whiteboard or item.is_whiteboard
                 dragon_count += 1 if item.is_dragon else 0
+                psychic_count += 1 if item.is_psychic else 0
             for item in sorted(self.pool, key=self._greedy_key(rng, attempt)):
                 if len(chosen) >= self.team_max:
                     break
@@ -1212,10 +1322,14 @@ class ConstraintModel(object):
                 # 龙尊上限（硬约束）：降级路径同样必须守住
                 if item.is_dragon and dragon_cap is not None and dragon_count >= dragon_cap:
                     continue
+                # 通灵师上限（硬约束）：降级路径同样必须守住（默认 1）
+                if item.is_psychic and psychic_cap is not None and psychic_count >= psychic_cap:
+                    continue
                 chosen.append(item.index)
                 picked.add(item.index)
                 whiteboard = whiteboard or item.is_whiteboard
                 dragon_count += 1 if item.is_dragon else 0
+                psychic_count += 1 if item.is_psychic else 0
             if len(chosen) < self.team_min:
                 continue
             packed = tuple(sorted(int(self.pool[index].base_race_id) for index in chosen))
@@ -1273,6 +1387,11 @@ class ConstraintModel(object):
         if self.max_dragons is not None:
             if self.dragon_count(genome) > int(self.max_dragons):
                 return False
+        # 通灵师上限（硬约束，**统一门禁**，与龙尊上限同口径）：口径是 `genome.bases()`
+        # （主精灵 + 契约/召唤 + 同格携带的全部上阵本体），防召唤/携带位塞入第二只通灵师。
+        if self.max_psychics is not None:
+            if self.psychic_count(genome) > int(self.max_psychics):
+                return False
         for base in self._must:
             if int(base) not in present:
                 return False
@@ -1324,6 +1443,12 @@ class ConstraintModel(object):
         if genome is None:
             return 0
         return count_dragons(self.src, genome.bases(), by_base=self.by_base)
+
+    def psychic_count(self, genome: LineupGenome) -> int:
+        """这套基因里的通灵师数（`genome.bases()` 口径，去重；契约/携带位同样计入）。"""
+        if genome is None:
+            return 0
+        return count_psychics(self.src, genome.bases(), by_base=self.by_base)
 
     # ---- 修复 ----
 
@@ -1474,6 +1599,18 @@ class ConstraintModel(object):
                 kept_dragons = set(ordered[:int(self.max_dragons)])
                 bases = [base for base in bases
                          if not self.by_base[base].is_dragon or base in kept_dragons]
+        # 通灵师上限（硬约束，与龙尊上限同口径）：保留战力/优先级最高的 `max_psychics` 只，
+        # 其余剔除（后续补位只会补非通灵师）。排序口径同龙尊：受保护 > 战力高 > 本体号小。
+        if self.max_psychics is not None:
+            psychics = [base for base in bases if self.by_base[base].is_psychic]
+            if len(psychics) > int(self.max_psychics):
+                protected_set = set(protected)
+                ordered = sorted(psychics, key=lambda base: (base not in protected_set,
+                                                            -self.by_base[base].power,
+                                                            base))
+                kept_psychics = set(ordered[:int(self.max_psychics)])
+                bases = [base for base in bases
+                         if not self.by_base[base].is_psychic or base in kept_psychics]
         if len(bases) > self.team_max:
             keep = set(protected)
             ordered = sorted(bases, key=lambda base: (base not in keep,
@@ -1484,6 +1621,8 @@ class ConstraintModel(object):
             have_whiteboard = any(self.by_base[base].is_whiteboard for base in bases)
             dragon_count = 0 if self.max_dragons is None else sum(
                 1 for base in bases if self.by_base[base].is_dragon)
+            psychic_count = 0 if self.max_psychics is None else sum(
+                1 for base in bases if self.by_base[base].is_psychic)
             for item in sorted(self.pool, key=lambda it: (-it.power, it.base_race_id)):
                 if len(bases) >= self.team_min:
                     break
@@ -1495,9 +1634,14 @@ class ConstraintModel(object):
                 if item.is_dragon and self.max_dragons is not None \
                         and dragon_count >= int(self.max_dragons):
                     continue
+                # 通灵师上限（硬约束）：补位同样不能把通灵师补超，也不能补超龙尊（上行已拦）
+                if item.is_psychic and self.max_psychics is not None \
+                        and psychic_count >= int(self.max_psychics):
+                    continue
                 bases.append(item.base_race_id)
                 have_whiteboard = have_whiteboard or item.is_whiteboard
                 dragon_count += 1 if item.is_dragon else 0
+                psychic_count += 1 if item.is_psychic else 0
         if not bases:
             return raw
         genes = [self.by_base[base].index for base in bases]
@@ -1520,6 +1664,10 @@ class ConstraintModel(object):
             # 绝不能因为「官方校验通过」就把超限解当成最终结果放出去。
             if legal and self.max_dragons is not None \
                     and self.dragon_count(current) > int(self.max_dragons):
+                legal = False
+            # 通灵师上限（硬约束）：官方门禁不管通灵师数量，同样必须在这里再拦一次。
+            if legal and self.max_psychics is not None \
+                    and self.psychic_count(current) > int(self.max_psychics):
                 legal = False
             if legal:
                 return current

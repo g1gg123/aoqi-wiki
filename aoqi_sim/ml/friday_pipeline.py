@@ -394,8 +394,9 @@ def sample_probe_genomes(context, species, count, mode=None, seed=42, log=None):
     用 Plan 1 的 `ConstraintModel.sample_diverse` + `SolverConstraints(must_include_species=...)`，
     与求解器同一套合法性门禁；`sample_diverse` 多给 30% 再截断（它会去重/跳过非法）。
     """
-    from ..solver.constraints import (DEFAULT_MAX_DRAGONS, ConstraintModel,
-                                      SolverConstraints, count_dragons)
+    from ..solver.constraints import (DEFAULT_MAX_DRAGONS, DEFAULT_MAX_PSYCHICS,
+                                      ConstraintModel, SolverConstraints,
+                                      count_dragons, count_psychics)
     from ..solver.genome import LineupGenome
 
     log = log or (lambda *_a, **_k: None)
@@ -403,7 +404,8 @@ def sample_probe_genomes(context, species, count, mode=None, seed=42, log=None):
     if not wanted:
         raise FridayPipelineError("探针采样需要至少一只新精灵")
     constraints = SolverConstraints(mode=mode, must_include_species=tuple(wanted),
-                                     max_dragons=DEFAULT_MAX_DRAGONS)
+                                     max_dragons=DEFAULT_MAX_DRAGONS,
+                                     max_psychics=DEFAULT_MAX_PSYCHICS)
     ask = max(int(count), int(math.ceil(float(count) * 1.3)))
     with ConstraintModel(context["src"], context["roster"], constraints) as model:
         genomes = model.sample_diverse(ask, seed=int(seed))
@@ -411,7 +413,8 @@ def sample_probe_genomes(context, species, count, mode=None, seed=42, log=None):
     # 龙尊上限（硬约束）双保险：`sample_diverse` 已守，这里再拦一次（防外部热启动漏判）
     src = context.get("src") or {}
     genomes = [item for item in genomes
-               if count_dragons(src, item.bases()) <= int(DEFAULT_MAX_DRAGONS)]
+               if count_dragons(src, item.bases()) <= int(DEFAULT_MAX_DRAGONS)
+               and count_psychics(src, item.bases()) <= int(DEFAULT_MAX_PSYCHICS)]
     if len(genomes) > int(count):
         genomes = genomes[:int(count)]
     log("探针候选：%d 套（要求必含 %s，实际采样 %d 套）"
@@ -929,8 +932,9 @@ def build_control_group(context, config, species, count=None, seed=None, log=Non
     唯一差别是「阵容里不许出现新精灵本体」。用 `ConstraintModel` 采样后逐条剔除，
     拿到 `count` 套为止（采不到就如实少给，绝不冻结用空列表充数）。
     """
-    from ..solver.constraints import (DEFAULT_MAX_DRAGONS, ConstraintModel,
-                                      SolverConstraints, count_dragons)
+    from ..solver.constraints import (DEFAULT_MAX_DRAGONS, DEFAULT_MAX_PSYCHICS,
+                                      ConstraintModel, SolverConstraints,
+                                      count_dragons, count_psychics)
     from ..solver.genome import LineupGenome
 
     log = log or (lambda *_a, **_k: None)
@@ -942,6 +946,12 @@ def build_control_group(context, config, species, count=None, seed=None, log=Non
         except Exception:                                      # noqa: BLE001 - 判定失败按超限
             return int(DEFAULT_MAX_DRAGONS) + 1
 
+    def psychic_count(genome):
+        try:
+            return count_psychics(src, genome.bases())
+        except Exception:                                      # noqa: BLE001 - 判定失败按超限
+            return int(DEFAULT_MAX_PSYCHICS) + 1
+
     wanted = set(int(item) for item in (species or ()))
     allowed = set()
     for race in wanted:
@@ -949,7 +959,8 @@ def build_control_group(context, config, species, count=None, seed=None, log=Non
     count = int(count or config.control_samples)
     if count <= 0:
         return []
-    constraints = SolverConstraints(mode=config.mode, max_dragons=DEFAULT_MAX_DRAGONS)
+    constraints = SolverConstraints(mode=config.mode, max_dragons=DEFAULT_MAX_DRAGONS,
+                                    max_psychics=DEFAULT_MAX_PSYCHICS)
     ask = max(count * 4, count + 32)
     out: List[Any] = []
     seen = set()
@@ -964,6 +975,8 @@ def build_control_group(context, config, species, count=None, seed=None, log=Non
                     continue
                 # 龙尊上限（硬约束）双保险：对照组同样不许出现 3 龙尊
                 if dragon_count(genome) > int(DEFAULT_MAX_DRAGONS):
+                    continue
+                if psychic_count(genome) > int(DEFAULT_MAX_PSYCHICS):
                     continue
                 bases = set(int(base) for base in genome.bases())
                 if bases & allowed:
@@ -1243,8 +1256,9 @@ def _graft_elite_genomes(context, wanted, limit, mode=None, scene_name="排位�
     import random
 
     from ..solver.constraints import CachedValidator
-    from ..solver.constraints import (DEFAULT_MAX_DRAGONS, count_dragons,
-                                      is_dragon_race)
+    from ..solver.constraints import (DEFAULT_MAX_DRAGONS, DEFAULT_MAX_PSYCHICS,
+                                      count_dragons, count_psychics,
+                                      is_dragon_race, is_psychic_race)
     from ..solver.genome import LineupGenome
     from ..solver import runner as runner_mod
 
@@ -1263,12 +1277,19 @@ def _graft_elite_genomes(context, wanted, limit, mode=None, scene_name="排位�
         except Exception:                                      # noqa: BLE001 - 判定失败按超限
             return int(DEFAULT_MAX_DRAGONS) + 1
 
+    def psychic_count(genome):
+        """这套基因的通灵师数（`genome.bases()` 口径，与龙尊数同口径）。"""
+        try:
+            return count_psychics(src, genome.bases())
+        except Exception:                                      # noqa: BLE001 - 判定失败按超限
+            return int(DEFAULT_MAX_PSYCHICS) + 1
+
     try:
         elites, _stats = runner_mod.warm_start_genomes(
             src, roster, capture_dir=context.get("capture_dir"),
             scene_name=scene_name, mode=mode, max_candidates=max(48, int(limit * 2)),
             include_capture=True, log=lambda *_a, **_k: None,
-            max_dragons=DEFAULT_MAX_DRAGONS)
+            max_dragons=DEFAULT_MAX_DRAGONS, max_psychics=DEFAULT_MAX_PSYCHICS)
     except Exception:                                          # noqa: BLE001 - 热启动失败不阻断
         return []
     if not elites:
@@ -1282,6 +1303,8 @@ def _graft_elite_genomes(context, wanted, limit, mode=None, scene_name="排位�
             continue
         # 热启动骨架自身就要合规（理论上前一步已经过滤，这里是双保险）
         if dragon_count(genome) > int(DEFAULT_MAX_DRAGONS):
+            continue
+        if psychic_count(genome) > int(DEFAULT_MAX_PSYCHICS):
             continue
         bases = set(int(base) for base in genome.bases())
         if bases & wanted:
@@ -1299,7 +1322,13 @@ def _graft_elite_genomes(context, wanted, limit, mode=None, scene_name="排位�
             target_is_dragon = bool(is_dragon_race(src, target_sp))
             existing_dragons = [idx for idx in occupied
                                 if is_dragon_race(src, genome.slots[idx])]
-            if target_is_dragon and existing_dragons:
+            # 新精灵本身是通灵师时同理优先替换原阵的通灵师位（避免双通灵师上阵）
+            target_is_psychic = bool(is_psychic_race(src, target_sp))
+            existing_psychics = [idx for idx in occupied
+                                 if is_psychic_race(src, genome.slots[idx])]
+            if target_is_psychic and existing_psychics:
+                positions = existing_psychics[:1]
+            elif target_is_dragon and existing_dragons:
                 positions = existing_dragons[:1]
             else:
                 positions = rng.sample(occupied, min(2, len(occupied)))
@@ -1325,6 +1354,8 @@ def _graft_elite_genomes(context, wanted, limit, mode=None, scene_name="排位�
                 # **龙尊上限硬校验**：官方门禁不管龙尊数量，必须在这里单独拦一次
                 if dragon_count(cand) > int(DEFAULT_MAX_DRAGONS):
                     continue
+                if psychic_count(cand) > int(DEFAULT_MAX_PSYCHICS):
+                    continue
                 try:
                     code = cand.to_formation_code(roster, src)
                     if not validator.errors(code):
@@ -1335,7 +1366,8 @@ def _graft_elite_genomes(context, wanted, limit, mode=None, scene_name="排位�
                     break
     except Exception:                                          # noqa: BLE001
         legal = [item for item in raw
-                 if dragon_count(item) <= int(DEFAULT_MAX_DRAGONS)][:int(limit)]
+                 if dragon_count(item) <= int(DEFAULT_MAX_DRAGONS)
+                 and psychic_count(item) <= int(DEFAULT_MAX_PSYCHICS)][:int(limit)]
     if legal:
         log("精英嫁接池：%d 套（基于主流强阵融入新精灵）" % (len(legal),))
     return legal

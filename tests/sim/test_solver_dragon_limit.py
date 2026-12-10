@@ -80,7 +80,9 @@ DIRTY_LINEUPS = (
 )
 
 #: 一套合规的 6 主「2 龙尊」对照组（用于证明闸门不会误伤干净热启动）。
-CLEAN_LINEUP = (7722, 7580, 7532, 7712, 7396, 7319)
+# 2026-12-10 通灵师上限后此处需合规：旧对照组同时含 7712 与 7319 两只通灵师，
+# 会被 max_psychics=1 拦下；把 7319 换成非通灵非龙尊的 7434（29-21 超级英雄/神速）。
+CLEAN_LINEUP = (7722, 7580, 7532, 7712, 7396, 7434)
 
 
 def _genome_of(bases):
@@ -399,8 +401,10 @@ def test_dragons_behind_contract_and_carry_count_toward_limit(model):
     assert model.dragon_count(fixed) <= 2, "修复后仍是 %d 龙尊：%r" % (
         model.dragon_count(fixed), fixed.bases())
     # 主精灵 0 龙尊但契约 + 携带 2 只龙尊 = 2，仍然合法（**不能把上限算成「主精灵口径」**）
+    # 2026-12-10：主精灵里原含 7712/7319/6521/6705 四只通灵师，会被 max_psychics=1 拦下；
+    # 换成非通灵非龙尊的 7434/7282/7569/6780，保证这条断言只测龙尊口径。
     edge = genome_mod.LineupGenome(
-        slots=(7532, 7712, 7396, 7319, 6521, 6705, None, None, None),
+        slots=(7532, 7434, 7282, 7569, 6780, 7213, None, None, None),
         links=(("召唤", 0, 7580),),
         carried=((1, 6984),),
         link_slots=((0, 3),),

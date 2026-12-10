@@ -1500,7 +1500,8 @@ def _initial_genomes(config, model, warm_genomes, operators, rng, log=None):
     stats = {"warm": 0, "cold": 0, "requested": want,
              "warm_available": len(warm), "warm_ratio": float(config.warm_ratio),
              "deshielded": 0, "deshield_available": 0,
-             "dragon_repaired": 0, "dragon_dropped": 0}
+             "dragon_repaired": 0, "dragon_dropped": 0,
+             "psychic_repaired": 0, "psychic_dropped": 0}
     warm = _gate_dragons(model, warm, stats, log=log)
     # 热启动：全量注入（`zero_template` 时跳过）
     warm_n = 0 if (config.zero_template or not warm) else len(warm)
@@ -1572,9 +1573,10 @@ def _gate_dragons(model, genomes, stats=None, log=None):
     if model is None or not items:
         return items
     cap = getattr(model, "max_dragons", None)
-    if cap is None:
+    psychic_cap = getattr(model, "max_psychics", None)
+    if cap is None and psychic_cap is None:
         return items
-    from .constraints import count_dragons
+    from .constraints import count_dragons, count_psychics
     src = getattr(model, "src", None) or {}
     by_base = getattr(model, "by_base", None)
     accept = getattr(model, "_accept", None)
@@ -1582,10 +1584,27 @@ def _gate_dragons(model, genomes, stats=None, log=None):
     kept = []
     repaired = 0
     dropped = 0
+    psychic_repaired = 0
+    psychic_dropped = 0
+
+    def _over(genome):
+        try:
+            d_over = cap is not None and count_dragons(src, genome.bases(), by_base=by_base) > int(cap)
+        except Exception:
+            d_over = True
+        try:
+            p_over = psychic_cap is not None and count_psychics(src, genome.bases(), by_base=by_base) > int(psychic_cap)
+        except Exception:
+            p_over = True
+        return d_over, p_over
+
     for genome in items:
+        d_over, p_over = _over(genome)
         try:
             healthy = bool(accept(genome, ())) if callable(accept) else True
         except Exception:                                    # noqa: BLE001 - 判定失败按不合法
+            healthy = False
+        if d_over or p_over:
             healthy = False
         if healthy:
             kept.append(genome)
@@ -1598,24 +1617,34 @@ def _gate_dragons(model, genomes, stats=None, log=None):
                 fixed = None
         if fixed is None:
             dropped += 1
+            if p_over:
+                psychic_dropped += 1
             continue
         try:
-            ok = count_dragons(src, fixed.bases(), by_base=by_base) <= int(cap)
+            f_d_over, f_p_over = _over(fixed)
+            ok = not f_d_over and not f_p_over
             ok = ok and (bool(accept(fixed, ())) if callable(accept) else True)
         except Exception:                                    # noqa: BLE001
             ok = False
         if ok:
             repaired += 1
+            if p_over:
+                psychic_repaired += 1
             kept.append(fixed)
         else:
             dropped += 1
+            if p_over:
+                psychic_dropped += 1
     if isinstance(stats, dict):
         stats["dragon_repaired"] = int(stats.get("dragon_repaired") or 0) + repaired
         stats["dragon_dropped"] = int(stats.get("dragon_dropped") or 0) + dropped
-        stats["dragon_cap"] = int(cap)
+        stats["dragon_cap"] = int(cap) if cap is not None else None
+        stats["psychic_repaired"] = int(stats.get("psychic_repaired") or 0) + psychic_repaired
+        stats["psychic_dropped"] = int(stats.get("psychic_dropped") or 0) + psychic_dropped
+        stats["psychic_cap"] = int(psychic_cap) if psychic_cap is not None else None
     if (repaired or dropped) and callable(log):
-        log("龙尊上限：热启动修复 %d 套、丢弃 %d 套（上限 %d 只）"
-            % (repaired, dropped, int(cap)))
+        log("数量上限闸门：龙尊修复 %d 套、丢弃 %d 套（上限 %s 只）；通灵师修复 %d 套、丢弃 %d 套（上限 %s 只）"
+            % (repaired, dropped, cap, psychic_repaired, psychic_dropped, psychic_cap))
     return kept
 
 
@@ -1628,12 +1657,18 @@ def _gate_finalists(model, finalists, stats=None, progress=None):
     items = list(finalists or ())
     if model is None or not items:
         return items
-    if getattr(model, "max_dragons", None) is None:
+    if getattr(model, "max_dragons", None) is None and getattr(model, "max_psychics", None) is None:
         return items
     accept = getattr(model, "_accept", None)
     repair = getattr(model, "repair", None)
+    from .constraints import count_psychics as _count_psychics
+    _src = getattr(model, "src", None) or {}
+    _by_base = getattr(model, "by_base", None)
+    _pcap = getattr(model, "max_psychics", None)
     repaired = 0
     dropped = 0
+    psychic_repaired = 0
+    psychic_dropped = 0
     out = []
     for item in items:
         genome = item.get("genome")
@@ -1641,8 +1676,14 @@ def _gate_finalists(model, finalists, stats=None, progress=None):
             dropped += 1
             continue
         try:
+            p_over = _pcap is not None and _count_psychics(_src, genome.bases(), by_base=_by_base) > int(_pcap)
+        except Exception:
+            p_over = True
+        try:
             healthy = bool(accept(genome, ())) if callable(accept) else True
         except Exception:                                    # noqa: BLE001 - 判定失败按不合法
+            healthy = False
+        if p_over:
             healthy = False
         if healthy:
             out.append(item)
@@ -1655,24 +1696,35 @@ def _gate_finalists(model, finalists, stats=None, progress=None):
                 fixed = None
         if fixed is None:
             dropped += 1
+            if p_over:
+                psychic_dropped += 1
             continue
         try:
-            ok = bool(accept(fixed, ())) if callable(accept) else True
+            f_p_over = _pcap is not None and _count_psychics(_src, fixed.bases(), by_base=_by_base) > int(_pcap)
+            ok = (not f_p_over) and (bool(accept(fixed, ())) if callable(accept) else True)
         except Exception:                                    # noqa: BLE001
             ok = False
         if ok:
             out.append(dict(item, genome=fixed, signature=fixed.signature(),
                             score=None, repaired=True))
             repaired += 1
+            if p_over:
+                psychic_repaired += 1
         else:
             dropped += 1
+            if p_over:
+                psychic_dropped += 1
     if isinstance(stats, dict):
         stats["dragon_repaired"] = int(stats.get("dragon_repaired") or 0) + repaired
         stats["dragon_dropped"] = int(stats.get("dragon_dropped") or 0) + dropped
         stats["dragon_cap"] = int(getattr(model, "max_dragons", 0) or 0)
+        stats["psychic_repaired"] = int(stats.get("psychic_repaired") or 0) + psychic_repaired
+        stats["psychic_dropped"] = int(stats.get("psychic_dropped") or 0) + psychic_dropped
+        _cap_val = getattr(model, "max_psychics", None)
+        stats["psychic_cap"] = int(_cap_val) if _cap_val is not None else None
     if (repaired or dropped) and callable(progress):
-        progress("龙尊上限：精评候选修复 %d 套、丢弃 %d 套（上限 %d 只）"
-                 % (repaired, dropped, int(getattr(model, "max_dragons", 0) or 0)))
+        progress("数量上限终闸：精评候选修复 %d 套、丢弃 %d 套（龙尊上限 %s 只、通灵师上限 %s 只）"
+                 % (repaired, dropped, getattr(model, "max_dragons", 0), getattr(model, "max_psychics", 0)))
     return out
 
 

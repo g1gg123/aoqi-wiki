@@ -201,8 +201,9 @@ def enemy_progress_of(final, units, winner=None):
 
     只读**已有的** `Engine.run()['final']`，不做任何额外仿真，所以是零开销字段：
 
-    - `enemy_kill_rate` = 敌方阵亡单位数 / 敌方单位总数（按终局快照里的 team 归属统计，
-      伴生单位（克隆/异灵/神使）只要有 `alive` 就一起计入分母）；
+    - `enemy_kill_rate` = 敌方阵亡单位数 / 敌方单位总数（按终局快照里的 team 归属统计；
+      不可受击伴生（异灵/神使，`_non_living_kinds`）**不进分母**——它们打不死，
+      进分母只会把破阵进度系统性拉低，与引擎 `_check_end` 的存活口径对齐）
     - `enemy_hp_dealt_rate` = 敌方已损失血量 / 敌方初始总血量上限。初始上限优先读输入单位
       的 `initial.max_hp`，缺失时退回终局快照的 `max_hp`（引擎的 `max_hp` 会随「生命上限
       提升」变化，此时用输入端的静态上限才是「初始总血量」的真口径）。
@@ -215,6 +216,7 @@ def enemy_progress_of(final, units, winner=None):
         return 1.0, 1.0
     if not isinstance(final, dict) or not final:
         return None, None
+    non_living = _non_living_kinds()
     # 敌方阵营号：输入单位里 team != 0 的那一边（默认 1）。
     enemy_team = 1
     totals = {}
@@ -245,6 +247,9 @@ def enemy_progress_of(final, units, winner=None):
             continue
         if int(team) != int(enemy_team):
             continue
+        # 不可受击伴生（异灵/神使）不进统计：source 缺失时按 uid 的 `#异灵` 后缀兜底识别。
+        if _is_non_living_unit(source, uid, non_living):
+            continue
         total += 1
         if not snapshot.get("alive"):
             killed += 1
@@ -265,6 +270,42 @@ def enemy_progress_of(final, units, winner=None):
         return round(kill_rate, 9), None
     hp_rate = min(1.0, max(0.0, lost_sum / max_hp_sum))
     return round(kill_rate, 9), round(hp_rate, 9)
+
+
+def _non_living_kinds(inp=None):
+    """不可受击伴生类型（异灵/神使）名单，默认时代口径 `('异灵', '神使')`。
+
+    与引擎胜负判定同源：`engine.Engine._check_end` 用的就是 `self.era.non_living_kinds`
+    （`era.EraPack` 默认 `("异灵", "神使")`，灵初/新世代时代包同值）。`inp` 给了战斗输入
+    时按输入顶层 `era` 解析时代包（与引擎 `Engine.__init__` 同口径：缺省 `lingchu`），
+    解析失败退回默认名单，绝不抛异常拖垮跑批。
+    """
+    era_id = None
+    if isinstance(inp, dict):
+        era_id = inp.get("era")
+    try:
+        from .era import default_era_id, get_era
+
+        pack = get_era(era_id or default_era_id())
+        kinds = tuple(pack.non_living_kinds or ())
+    except Exception:                                      # noqa: BLE001 - 名单解析失败退回默认口径
+        kinds = ("异灵", "神使")
+    return kinds if kinds else ("异灵", "神使")
+
+
+def _is_non_living_unit(unit, uid=None, non_living=()):
+    """该单位是不是不可计存活/进度的伴生（异灵/神使）。
+
+    主判据：输入单位的 `relation.kind` 命中 `non_living`（与引擎 `_check_end` 的
+    `u.spec.get("relation")` 同一字段）。`unit` 缺失时退回 uid 形态：形如
+    `1:200#异灵` 的伴生条目（引擎给异灵伴生用的 uid 后缀），只认 `#异灵` 后缀，
+    其它形态（如 `#神使` 并不存在）不猜。
+    """
+    if isinstance(unit, dict):
+        relation = unit.get("relation")
+        if isinstance(relation, dict) and relation.get("kind") in (non_living or ()):
+            return True
+    return str(uid or "").rstrip().endswith("#异灵")
 
 
 def _team_of_uid(uid):
@@ -2087,7 +2128,14 @@ def run_seeds(inp, seeds, plugins, max_rounds=None):
     """
     scene = inp.get("scene") or {}
     limit = max_rounds if max_rounds is not None else scene.get("max_rounds")
-    my_uids = [u["uid"] for u in inp.get("units") or () if int(u.get("team", 0)) == 0]
+    # 我方存活统计**排除不可受击伴生**（异灵/神使）：引擎判团灭时同样排除它们
+    # （era.non_living_kinds），但旧口径把神使算进 alive —— 携神使阵容被全灭时
+    # 神使恒 alive=True，worst_alive/wipe_rate 永远干净，彻底逃避 wipe_risk 惩罚
+    # （2026-12-10 实测：7078 携 6862 神使垄断 13/14 推荐）。这里与 _check_end 同口径。
+    non_living = _non_living_kinds(inp)
+    my_uids = [u["uid"] for u in inp.get("units") or ()
+               if int(u.get("team", 0)) == 0
+               and not _is_non_living_unit(u, u.get("uid"), non_living)]
     margin = input_speed_margin(inp)
     runs = []
     for seed in seeds:

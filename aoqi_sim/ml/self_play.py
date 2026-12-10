@@ -702,7 +702,8 @@ def _generate_candidates(candidate_generator, round_index, league, rng, count,
     - 缺省路径：`SolverConstraints` 显式带上 `max_dragons`，`sample_diverse` 内部即硬约束；
     - 显式生成器（调用方自定义）：**不信任**外部产物，逐套复核 `count_dragons` 后过滤。
     """
-    from ..solver.constraints import DEFAULT_MAX_DRAGONS, count_dragons
+    from ..solver.constraints import (DEFAULT_MAX_DRAGONS, DEFAULT_MAX_PSYCHICS,
+                                      count_dragons, count_psychics)
 
     src = context.get("src") or {}
 
@@ -714,6 +715,8 @@ def _generate_candidates(candidate_generator, round_index, league, rng, count,
             try:
                 if count_dragons(src, genome.bases()) > int(DEFAULT_MAX_DRAGONS):
                     continue
+                if count_psychics(src, genome.bases()) > int(DEFAULT_MAX_PSYCHICS):
+                    continue
             except Exception:                                  # noqa: BLE001 - 判定失败按超限
                 continue
             kept.append(genome)
@@ -724,7 +727,8 @@ def _generate_candidates(candidate_generator, round_index, league, rng, count,
         return _guard(produced)
     from ..solver.constraints import ConstraintModel, SolverConstraints
 
-    constraints = SolverConstraints(mode=mode, max_dragons=DEFAULT_MAX_DRAGONS)
+    constraints = SolverConstraints(mode=mode, max_dragons=DEFAULT_MAX_DRAGONS,
+                                    max_psychics=DEFAULT_MAX_PSYCHICS)
     with ConstraintModel(context["src"], context["roster"], constraints) as model:
         try:
             genomes = model.sample_diverse(int(count), seed=int(rng.randrange(100000)))
