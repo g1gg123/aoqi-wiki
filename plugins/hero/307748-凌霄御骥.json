@@ -1,0 +1,109 @@
+{
+  "id": "英雄技:307748",
+  "name": "凌霄御骥（英雄技）",
+  "status": "待验证",
+  "source": {
+    "kind": "英雄技",
+    "skill_id": 307748
+  },
+  "hero": {
+    "skill_id": 307748,
+    "text": "己阵使用神水、神无极精灵大于等于5位时触发：己阵变身精灵每个大回合首次出手前，获得1次[回气储备]，后续出手前获得[全伤提升·3000]（持续1次完整出手）",
+    "requires": {
+      "element_count_gte": {
+        "elements": [
+          "22",
+          "27"
+        ],
+        "n": 5
+      }
+    }
+  },
+  "note": "资源版本 20261210104569650。原文取自 output/lingchu.json 英雄技 307748「凌霄御骥」技能效果段（属性效果段由 initial.hero_bonus 自动计入，inputs.py 英雄技装配口径，本插件只承接技能效果段）。只挂授予者（7748 本体/皮肤）一人。\n\n【实现口径】用两个标记状态跨时机分工（同一次出手前两条触发器会连跑，必须靠时机先后隔离）：① 大回合开始给己阵全体挂「凌霄御骥·待发」（duration 大回合 1）；② when=出手前 + actor.transformed=true + actor.status=凌霄御骥·待发 ⇒ 行动者 +1 次[回气储备]、移除待发、挂「凌霄御骥·后续」（duration 大回合 1）；③ when=出手开始（更早的时机）+ actor.transformed=true + actor.status=凌霄御骥·后续 ⇒ 行动者 +[全伤提升·3000]（持续1次完整出手）。首次出手时③先跑见不到后续标记 ✓、②后跑发回气 ✓；后续出手③发全伤、②因待发已无不发 ✓。变身判定用 2026-12-11 新增的 actor.transformed 条件（读出手开始快照，无上下文读实时 TRANSFORMED_STATUSES，含爆破形态）。\n\n【待核验假设】· 授予者阵亡后英雄技失效（未写 allow_dead_owner；若官方英雄技全阵常驻口径不同，改此条）。· 中途登场单位（召唤/克隆）开战未挂待发标记 ⇒ 不参与本大回合；次大回合开始会补挂（大回合开始对全体）。· 连携额外出手是否计「后续出手」按出手开始参与③结算（prepare_action 每出手调用）。· 属性效果段数值按 initial.hero_bonus 既有口径计入己阵全体，不在本插件重复发放。",
+  "triggers": [
+    {
+      "when": "大回合开始",
+      "target": "己阵全体",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "凌霄御骥·待发",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "max_stacks": 1,
+          "duration": {
+            "unit": "大回合",
+            "left": 1
+          }
+        }
+      ]
+    },
+    {
+      "when": "出手开始",
+      "if": {
+        "actor.side": "己阵",
+        "actor.transformed": true,
+        "actor.status": "凌霄御骥·后续"
+      },
+      "target": "行动者",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "全伤提升",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "value": 3000.0
+          },
+          "duration": {
+            "unit": "出手",
+            "left": 1
+          }
+        }
+      ]
+    },
+    {
+      "when": "出手前",
+      "if": {
+        "actor.side": "己阵",
+        "actor.transformed": true,
+        "actor.status": "凌霄御骥·待发"
+      },
+      "target": "行动者",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "回气储备",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "charges": 1,
+          "max_stacks": 1
+        },
+        {
+          "effect": "移除状态",
+          "name": "凌霄御骥·待发"
+        },
+        {
+          "effect": "加状态",
+          "name": "凌霄御骥·后续",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "max_stacks": 1,
+          "duration": {
+            "unit": "大回合",
+            "left": 1
+          }
+        }
+      ]
+    }
+  ]
+}

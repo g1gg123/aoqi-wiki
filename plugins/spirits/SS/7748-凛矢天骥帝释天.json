@@ -1,0 +1,85 @@
+{
+  "id": "精灵:7748:凛矢天骥帝释天",
+  "name": "灵初凛矢天骥·帝释天·变身为敌阵同横排最后精灵",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "受到攻击前或出手后，若自身未处于变身状态，则变身为敌阵同横排最后1位精灵"
+  },
+  "note": "资源版本 20261210104569650。原文取自 output/lingchu.json（207748/927748）。本插件登记 2 条 clauses 未建模子句（register 逐字，不改 assemble.py）：超杀子句与天命变身子句。英雄技 307748 与元素技 507748 分别由 plugins/hero/307748 与 plugins/element/507748 实现，不在本插件重复。\n\n【实现口径】① 超杀：when=出手结算后 + actor.is_owner + skill.kind=ultimate + owner.morphed=false（原文「上述所有效果无法被变身精灵使用」）⇒ 自身 +[连携]（立刻再出手 1 次）+[回气储备]（charges=1）。② 天命变身（两条触发器同 do）：when=攻击前 + target.is_owner + owner.transformed=false + owner.morphed=false（受击前支）；when=出手结算后 + actor.is_owner + owner.transformed=false + owner.morphed=false（出手后支）；do=变身 effect，source=「敌阵同横排末位」（同横排存活敌方纵深最大者），until=大回合（仿精灵:6658:星冕 precedent，原文明示持续时间缺失，见下条待核）。双守卫中 owner.transformed 读出手开始快照（快照有意排除[变身]MORPH_STATUS)，owner.morphed 补实时[变身]判定防同大回合重复变身；变身后用来源单位技能骨架（engine begin_morph 口径），本精灵自己的超杀子句在变身期间被 morphed 守卫挡住（与 6658 F 系列证据同口径）。\n\n【待核验假设（Tier 1 草案，无真机，留周末战报反哺）】· 变身持续 until=大回合 为草案默认（原文未写持续时间；官方 BufferDesc 有「变身受击判断/变身出手判断」双标记，服务端可能按受击或出手各一次的更细口径结算）。· 同横排无存活敌方时选择器选不到人 ⇒ 变身 effect 记 unsupported 不变身（原文未写回落，与 6658 的「无则变攻击目标」不同）。· 受击前变身先于本次攻击伤害结算（攻击前时机），本次伤害按变身后属性/技能结算，伤害归属按来源单位骨架+自身养成混合口径（6658 先例）。· 变身期间再次受击/出手不重复触发（双守卫）。",
+  "triggers": [
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.morphed": false
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "额外出手",
+          "kind": "连携",
+          "times": 1
+        },
+        {
+          "effect": "加状态",
+          "name": "回气储备",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "charges": 1,
+          "max_stacks": 1
+        }
+      ]
+    },
+    {
+      "when": "攻击前",
+      "if": {
+        "target.is_owner": true,
+        "owner.transformed": false,
+        "owner.morphed": false
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "变身",
+          "source": "敌阵同横排末位",
+          "until": "大回合"
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "owner.transformed": false,
+        "owner.morphed": false
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "变身",
+          "source": "敌阵同横排末位",
+          "until": "大回合"
+        }
+      ]
+    }
+  ],
+  "register": [
+    {
+      "races": [
+        7748
+      ],
+      "text": "出手后，获得1次[连携]与1次[回气储备]（上述所有效果无法被变身精灵使用）"
+    },
+    {
+      "races": [
+        7748
+      ],
+      "text": "受到攻击前或出手后，若自身未处于变身状态，则变身为敌阵同横排最后1位精灵",
+      "order": 1
+    }
+  ]
+}

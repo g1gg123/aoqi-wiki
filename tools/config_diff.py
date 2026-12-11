@@ -18,7 +18,8 @@
         --out tmp/dict-updated.json
 
 默认（`--kind battleconfig`）只快照本项目实际消费的两张表（SkillDescConfigXML、SkillExecuteXML）；
-加 `--all-tables` 再收录 EntryConfigXML 与 BufferDescConfigXML。
+加 `--all-tables` 再收录 EntryConfigXML、BufferDescConfigXML 与 SkillConfigSimple（技能文案表，
+抓老精灵平衡性文案修订；旧快照没有这张表时 diff 会优雅跳过并提示）。
 """
 import argparse
 import json
@@ -31,7 +32,7 @@ from aoqi_client import provenance as provenance_mod  # noqa: E402
 from aoqi_client import snapshot as snapshot_mod  # noqa: E402
 from aoqi_client.extract import (BUFFER_DESC_XML, ENTRY_XML, ExtractError,  # noqa: E402
                                  SKILL_DESC_XML, SKILL_EXECUTE_XML, _xml_root,
-                                 create_param_names, extract_pets,
+                                 create_param_names, extract_pets, extract_skills,
                                  extract_skill_desc_report, extract_skill_execute_report)
 from aoqi_client.lingchu import clean_desc  # noqa: E402
 
@@ -71,6 +72,21 @@ def buffer_snapshot(swf_bytes):
         rows[raw_id] = {"raw": attrs,
                         "normalized": {"name": node.get("nm"), "desc": clean_desc(node.get("beffect"))}}
     return snapshot_mod.table_snapshot(rows, note="状态名称/说明表")
+
+
+def skill_simple_snapshot(swf_bytes):
+    """SkillConfigSimple（技能文案表）→ 行快照：raw 原文 + normalized（name 原样、desc 经 clean_desc）。
+
+    这张表能抓到老精灵的平衡性文案修订（如 7704/7712 通灵形态技能删[集中·全体]、灵盾比例变更），
+    是 SkillDescConfigXML（只有技能属性、无文案）看不到的信号；纳入 --all-tables。
+    """
+    skills = extract_skills(swf_bytes)
+    rows = {}
+    for sid, item in skills.items():
+        rows[str(sid)] = {"raw": dict(item),
+                          "normalized": {"name": item.get("name"),
+                                         "desc": clean_desc(item.get("desc"))}}
+    return snapshot_mod.table_snapshot(rows, note="技能文案表 SkillConfigSimple（name/desc）")
 
 
 def dictionary_snapshot(swf_paths, interfaces=None):
@@ -125,6 +141,11 @@ def build_snapshot_from_swf(path, label=None, all_tables=False):
     if all_tables:
         tables["EntryConfigXML"] = entries_snapshot(data)
         tables["BufferDescConfigXML"] = buffer_snapshot(data)
+        try:
+            tables["SkillConfigSimple"] = skill_simple_snapshot(data)
+        except ExtractError as exc:
+            tables["SkillConfigSimple"] = snapshot_mod.table_snapshot(
+                {}, note="提取失败：%s" % exc)
     # 版本只写「文件名推断」的依据：离线 SWF 没有版本清单，不用 mtime 当已确认版本
     version, basis = provenance_mod.version_from_filename(path)
     source = {

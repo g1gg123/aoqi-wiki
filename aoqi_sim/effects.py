@@ -785,10 +785,10 @@ def _check_value(v, kind, where):
         raise PluginError("%s 应为 {threshold: 0到1, at_or_below: 0到1, above: 0到1}" % where)
     if kind == "panel_param" and not (
             isinstance(v, dict) and set(v) == {"stat", "factor"}
-            and v["stat"] in ("暴击率", "格挡率")
+            and v["stat"] in ("暴击率", "格挡率", "破击率")
             and isinstance(v["factor"], (int, float)) and not isinstance(v["factor"], bool)
             and v["factor"] >= 0):
-        raise PluginError("%s 应为 {stat: 暴击率/格挡率, factor: 非负数值}" % where)
+        raise PluginError("%s 应为 {stat: 暴击率/格挡率/破击率, factor: 非负数值}" % where)
     if kind == "tags" and not (isinstance(v, list) and all(t in TAGS for t in v)):
         raise PluginError("%s：标签应取自 %s" % (where, "、".join(TAGS)))
     if kind == "slot_boost" and not (

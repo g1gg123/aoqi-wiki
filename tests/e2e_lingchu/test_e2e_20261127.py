@@ -41,13 +41,11 @@ def _skill(text, skill_id, multiplier):
 
 
 # 20261127 官方 107713/207713（7712）与 107705/207705（7704）的「出手后…」子句：
-# 通灵形态出手后给的是**形态自己那份**灵盾（7712 = 50%、7704 = 25%），
+# 通灵形态出手后给的是**形态自己那份**灵盾（2026-12-11 改版后 7712 = 75%、7704 = 50%，且已无[集中·全体]），
 # 与通灵技 807712/807704 触发通灵时的 30% 灵盾是两个不同时机。
 FORM_CLAUSE = {
-    R7712: "出手后，令自身变身为无极神虾（下1次出手前解除），获得[集中·全体]（持续3个敌阵完整回合），"
-           "获得自身50%基础生命值上限的灵盾值",
-    R7704: "出手后，令自身变身为无极神虾（下1次出手前解除），获得[集中·全体]（持续3个敌阵完整回合），"
-           "获得自身25%基础生命值上限的灵盾值",
+    R7712: "出手后，令自身变身为无极神虾（下1次出手前解除），获得自身75%基础生命值上限的灵盾值",
+    R7704: "出手后，令自身变身为无极神虾（下1次出手前解除），获得自身50%基础生命值上限的灵盾值",
 }
 FORM_SKILLS = {R7712: (107713, 207713), R7704: (107705, 207705)}
 
@@ -112,7 +110,7 @@ def _in_psychic_form(run, uid):
 
 def test_7712_psychic_form_action_transforms_focus_shield_and_soul(
         make_unit, make_dummy, make_battle, open_battle, entry_ids, handler_races, lingchu_races):
-    """7712 通灵形态出手：挂[变身]与[集中·全体]（3 个对方完整回合）、50% 基础生命灵盾，并收 4 点魂。"""
+    """7712 通灵形态出手：挂[变身]、75% 基础生命灵盾（2026-12-11 改版已删[集中·全体]），并收 4 点魂。"""
     unit, texts = _spirit(make_unit, entry_ids, handler_races, lingchu_races, R7712, 0, "0:7712")
     _bind_psychic(unit, texts, 807712)
     enemy = make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8)
@@ -127,17 +125,15 @@ def test_7712_psychic_form_action_transforms_focus_shield_and_soul(
     helpers.act(run, "0:7712", "normal")
 
     assert run.has_status("0:7712", "变身"), run.status_names("0:7712")
-    focus = run.status("0:7712", "集中·全体")
-    assert focus is not None, run.status_names("0:7712")
-    assert focus.duration == {"unit": "对方完整回合", "left": 3}, focus.duration
-    assert run.shield("0:7712") == int(0.5 * BASE_HP), run.shield("0:7712")
+    assert run.status("0:7712", "集中·全体") is None, "2026-12-11 改版已删除[集中·全体]"
+    assert run.shield("0:7712") == int(0.75 * BASE_HP), run.shield("0:7712")
     # 「己阵精灵变身后，获得 4 点通灵之魂」
     assert _soul(run) - before == 4, (_soul(run), before)
 
 
-def test_7704_psychic_form_shield_is_a_quarter(
+def test_7704_psychic_form_shield_is_a_half(
         make_unit, make_dummy, make_battle, open_battle, entry_ids, handler_races, lingchu_races):
-    """7704（S 档）同一套机制，灵盾比例按规格取 25%。"""
+    """7704（S 档）同一套机制，2026-12-11 改版后灵盾 50%（旧版 25%）。"""
     unit, texts = _spirit(make_unit, entry_ids, handler_races, lingchu_races, R7704, 0, "0:7704")
     _bind_psychic(unit, texts, 807704)
     enemy = make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8)
@@ -147,11 +143,12 @@ def test_7704_psychic_form_shield_is_a_quarter(
     helpers.start_round(run, 1)
     helpers.act(run, "0:7704", "normal")
     assert run.has_status("0:7704", "变身"), run.status_names("0:7704")
-    assert run.shield("0:7704") == int(0.25 * BASE_HP), run.shield("0:7704")
+    assert run.status("0:7704", "集中·全体") is None, "2026-12-11 改版已删除[集中·全体]"
+    assert run.shield("0:7704") == int(0.5 * BASE_HP), run.shield("0:7704")
 
 
 @pytest.mark.parametrize("race,rate,psychic_skill", [
-    (R7712, 0.5, 807712), (R7704, 0.25, 807704)])
+    (R7712, 0.75, 807712), (R7704, 0.5, 807704)])
 def test_psychic_form_clause_does_not_double_fire(
         race, rate, psychic_skill,
         make_unit, make_dummy, make_battle, open_battle, entry_ids, handler_races, lingchu_races):
@@ -177,7 +174,7 @@ def test_psychic_form_clause_does_not_double_fire(
     shield_events = [event for event in run.events("灵盾") if event.get("unit") == uid]
     assert len(shield_events) == 1, shield_events          # 双发会变成 2 次
     assert run.shield(uid) == int(rate * BASE_HP), run.shield(uid)
-    assert run.has_status(uid, "集中·全体"), run.status_names(uid)
+    assert not run.has_status(uid, "集中·全体"), run.status_names(uid)  # 2026-12-11 改版已删除
 
 
 def test_transform_is_removed_at_next_action_start(
@@ -702,9 +699,9 @@ def test_7712_real_server_psychic_loop_gains_4_plus_5_on_immediate_turn(
     run.engine.begin_turn(0, "0:7712")
     helpers.act(run, "0:7712", "normal")
     run.engine.end_turn(0)
-    # 关键实机断言：0 → +4（变身无极神虾）→ +5（规则 3）= 9 魂，且叠加 30%+50%=80% 灵盾，不会无限自循环
+    # 关键实机断言：0 → +4（变身无极神虾）→ +5（规则 3）= 9 魂；灵盾 30%(通灵)+75%(形态，2026-12-11 改版)=105%，不会无限自循环
     assert _soul(run) == 9, _soul(run)
-    assert run.shield("0:7712") == int(0.8 * BASE_HP), run.shield("0:7712")
+    assert run.shield("0:7712") == int(1.05 * BASE_HP), run.shield("0:7712")
     assert len([e for e in run.events("通灵") if e.get("unit") == "0:7712"]) == 1
 
 

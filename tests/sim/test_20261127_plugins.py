@@ -164,10 +164,9 @@ def test_7700_registers_both_snapshots():
 # ---- 3. 通灵形态子句的 register（Phase 4 P0-1）----
 
 FORM_CLAUSE = {
-    7712: "出手后，令自身变身为无极神虾（下1次出手前解除），获得[集中·全体]（持续3个敌阵完整回合），"
-          "获得自身50%基础生命值上限的灵盾值",
-    7704: "出手后，令自身变身为无极神虾（下1次出手前解除），获得[集中·全体]（持续3个敌阵完整回合），"
-          "获得自身25%基础生命值上限的灵盾值",
+    # 2026-12-11 官方改版：删[集中·全体]，7712 灵盾 50%→75%、7704 灵盾 25%→50%
+    7712: "出手后，令自身变身为无极神虾（下1次出手前解除），获得自身75%基础生命值上限的灵盾值",
+    7704: "出手后，令自身变身为无极神虾（下1次出手前解除），获得自身50%基础生命值上限的灵盾值",
 }
 FORM_SKILLS = {7712: (107713, 207713), 7704: (107705, 207705)}
 PSYCHIC_SKILL = {7712: 807712, 7704: 807704}
@@ -186,7 +185,7 @@ def _form(race):
 
 @pytest.mark.parametrize("race", sorted(FORM_CLAUSE))
 def test_psychic_form_clause_is_registered(race, legends, entry_ids, handler_races):
-    """通灵形态「出手后…」子句必须逐字登记：否则 assemble 会再翻一份，灵盾与[集中·全体]双发。"""
+    """通灵形态「出手后…」子句必须逐字登记：否则 assemble 会再翻一份，灵盾双发。"""
     unit = _unit(race, race)
     unit["psychic"] = {"skill_id": PSYCHIC_SKILL[race], "spec": {}, "form": _form(race)}
     unmodeled = assemble_unit(unit, legends[race]["神运技"], entry_ids, handler_races)

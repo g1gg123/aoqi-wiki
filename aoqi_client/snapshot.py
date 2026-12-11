@@ -17,6 +17,9 @@ import json
 
 SCHEMA_VERSION = 1
 
+# 旧快照可能没有的新表：任一侧缺失时优雅跳过（只提示，不把整表算成新增/删除）
+OPTIONAL_TABLES = frozenset(("SkillConfigSimple",))
+
 
 def table_snapshot(rows, count=None, diagnostics=None, repairs=None, note=None):
     """一张表 → {rows, count, diagnostics, repairs, note}。
@@ -105,8 +108,13 @@ def diff_snapshots(a, b):
     b = b or {}
     a_tables, b_tables = a.get("tables") or {}, b.get("tables") or {}
     tables, totals = [], {"added": 0, "removed": 0, "changed": 0}
+    warnings = []
     for name in sorted(set(a_tables) | set(b_tables), key=str):
         if name not in a_tables or name not in b_tables:
+            if name in OPTIONAL_TABLES:
+                warnings.append("旧快照缺少表 %s（新版 snapshot 已纳入），该表已跳过对比；"
+                                "用新版 snapshot 重做两侧快照可得全量技能文案对比" % name)
+                continue
             missing_in = "a" if name not in a_tables else "b"
             other = b_tables.get(name) or a_tables.get(name) or {}
             keys = _sorted_keys(other.get("rows") or {})
@@ -129,7 +137,6 @@ def diff_snapshots(a, b):
         if added or removed or changed:
             tables.append({"table": name, "missing_in": None, "added": added, "removed": removed,
                            "changed": changed, "counts": counts})
-    warnings = []
     if a.get("schema_version") != b.get("schema_version"):
         warnings.append("两个快照的 schema_version 不同（%r / %r），差异结果仅供参考"
                         % (a.get("schema_version"), b.get("schema_version")))
@@ -155,6 +162,53 @@ def _source_summary(snap):
     return source
 
 
+def _is_placeholder_turned(row):
+    """旧行 name/desc 为空或占位「？？」→ 新行填正文（≠真新增，单列展示）。"""
+    for field in row.get("fields") or []:
+        if not field.get("field", "").endswith((".name", ".desc")):
+            continue
+        before = field.get("a")
+        if before in (None, "") or "？？" in str(before):
+            return True
+    return False
+
+
+def _render_skill_simple(item, limit):
+    """SkillConfigSimple 专列：新增 / 占位转正 / 文案修订三分（行数守 limit）。"""
+    lines = []
+    if item.get("missing_in"):
+        lines.append("只在一侧存在（%s 侧缺失）。" % item["missing_in"])
+    if item["added"]:
+        lines.append("### 新增技能（%d）" % len(item["added"]))
+        lines.append("新增：%s" % "、".join(map(str, _clip(item["added"], limit))))
+    turned, revised = [], []
+    for row in item["changed"]:
+        (turned if _is_placeholder_turned(row) else revised).append(row)
+    def _line(row):
+        parts = []
+        for f in row["fields"]:
+            if f["field"].startswith("normalized."):
+                parts.append("%s：%r → %r" % (f["field"][len("normalized."):],
+                                             _short(f["a"]), _short(f["b"])))
+        return "- %s：%s" % (row["key"], "；".join(parts) or "（仅 raw 变化，见 JSON）")
+    for title, group in (("占位转正（？？→正文）", turned), ("文案修订", revised)):
+        if not group:
+            continue
+        lines.append("### %s（%d）" % (title, len(group)))
+        shown = group if limit is None or len(group) <= limit else group[:limit]
+        lines.extend(_line(row) for row in shown)
+        if len(shown) < len(group):
+            lines.append("……（其余 %d 项见 JSON）" % (len(group) - len(shown)))
+    if item["removed"]:
+        lines.append("删除：%s" % "、".join(map(str, _clip(item["removed"], limit))))
+    return lines
+
+
+def _short(value):
+    text = "" if value is None else str(value)
+    return text if len(text) <= 140 else text[:140] + "……"
+
+
 def render_diff(diff, limit=None):
     """差异 → Markdown 文本；相同快照写成「零差异」。"""
     lines = ["# 配置快照差异", ""]
@@ -173,6 +227,9 @@ def render_diff(diff, limit=None):
                                                 counts["changed"]))
     for item in diff.get("tables") or []:
         lines += ["", "## %s" % item["table"]]
+        if item["table"] == "SkillConfigSimple":
+            lines += _render_skill_simple(item, limit)
+            continue
         if item.get("missing_in"):
             lines.append("只在一侧存在（%s 侧缺失）。" % item["missing_in"])
         if item["added"]:

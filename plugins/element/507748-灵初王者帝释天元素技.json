@@ -1,0 +1,32 @@
+{
+  "id": "元素技:507748",
+  "name": "灵初王者帝释天元素技",
+  "status": "待验证",
+  "source": {
+    "kind": "官方元能技",
+    "skill_id": 507748,
+    "text": "1.将1位精灵的属性变为神水；\n2.进入战斗时，令己阵所有神水精灵获得[元素活化]"
+  },
+  "note": "资源版本 20261210104569650。改属性（第 1 段）由 aoqi_sim/inputs.py 的 ELEMENT_SKILLS[507748] 登记在阵型代码装配时先完成（element=22 神水），本插件只承担「2.」段。挂载：走专用元素技路径（ELEMENT_PLUGIN_SKILLS 含 507748），优先施放者（7748 本体，技能号−500000 推定）一份，找不到施放者时回落每个匹配神水单位各一份（与 507688/507692 同形），回落时 params.caster 取该单位自己。装配登记：inputs.py ELEMENT_SKILLS 与 ELEMENT_PLUGIN_SKILLS 已于 2026-12-11 同批补 507748 两处。",
+  "params": {
+    "caster": null
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "己阵指定神属性精灵",
+      "filter": {
+        "element": "22"
+      },
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "元素活化",
+          "tags": [
+            "正面"
+          ]
+        }
+      ]
+    }
+  ]
+}

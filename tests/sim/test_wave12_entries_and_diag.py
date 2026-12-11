@@ -511,13 +511,14 @@ def test_heal_effect_accepts_base_with_target_hp_tiers_and_rejects_bare_base():
 
 
 # ================================================================ 8. Batch B 联锁
-def test_transformed_status_set_is_the_five_forms():
-    assert set(TRANSFORMED_STATUSES) == {"变身", "变身契约", "龙形态", "圣剑形态", "圣盾形态"}
+def test_transformed_status_set_is_the_six_forms():
+    # 2026-12-11 周五更新：按裁定加入爆破形态（7744 离阳龙魄·敖九），集合由 5 种扩为 6 种
+    assert set(TRANSFORMED_STATUSES) == {"变身", "变身契约", "龙形态", "圣剑形态", "圣盾形态", "爆破形态"}
 
 
 @pytest.mark.parametrize("name", TRANSFORMED_STATUSES)
 def test_owner_transformed_reads_every_form_without_action_context(name):
-    """无出手上下文（大回合开始等）时，实时分支认全部 5 种形态。"""
+    """无出手上下文（大回合开始等）时，实时分支认全部 6 种形态。"""
     unit = make_unit(0, 104, 4, race_id=9001, base_race_id=9001)
     unit["plugins"] = [{"id": "测试:形态", "plugin": _inline("测试:形态", [
         {"when": "大回合开始", "if": {"owner.transformed": True}, "target": "自身",

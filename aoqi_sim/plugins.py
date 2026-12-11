@@ -89,6 +89,8 @@ _ROW_DEFENSE_SELECTOR = re.compile(r"^同横排双防最大值最低其他([1-9]
 # 「己阵站位最后的4位神平衡精灵(不包括自身)」（阿洛伊斯 6618 天命）：纵深从大到小取 N 位，
 # 职业可省（省掉时不限职业），「其他」= 原句的「(不包括自身)」
 _OWN_BACK_SELECTOR = re.compile(r"^己阵站位最后([1-9])位(?:(神速|神攻|神平衡|神盾))?(其他)?精灵$")
+# 「敌阵站位最后2位存活精灵」（7744 离阳龙魄）：敌方存活按格子编号从大到小取，不限主体种类
+_ENEMY_BACK_SELECTOR = re.compile(r"^敌阵站位最后([1-9])位存活精灵$")
 # 「己阵站位最前的2位神速精灵」（第 3 批 H6 破天道魂断归墟）：纵深 slot // 3 从大到小…
 # 反过来取：纵深小者优先，同纵深取格子编号小者
 _OWN_FRONT_SELECTOR = re.compile(r"^己阵站位最前([1-9])位(?:(神速|神攻|神平衡|神盾))?(其他)?精灵$")
@@ -267,6 +269,7 @@ def is_registered_selector(selector):
                         _SAME_ELEMENT_ADJACENT_SELECTOR, _ENEMY_HIGHEST_HP_SELECTOR,
                         _SELF_AND_STATUS_HOLDERS, _TAG_HIGHEST_HP_SELECTOR,
                         _DEAD_FULL_VIGOUR_FRONT_SELECTOR, _OWN_RANDOM_ELEMENT_SELECTOR,
+                        _ENEMY_BACK_SELECTOR,
                         _SAME_COLUMN_LOWEST_SELECTOR,
                         _ENEMY_HIGHEST_CURRENT_HP_SELECTOR, _OWN_ADJACENT_TRANSFORMED_SELECTOR,
                         _HIGHEST_VIGOUR_LAST_SELECTOR)
@@ -289,6 +292,7 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "scene.pvp",
               "team.dead_count_gte", "team.dead_count_lt", "owner.resist_power_gte", "owner.counter_eq", "team.has_other_race",
               "owner.contract_race_in", "actor.first_element_ult_round", "owner.transformed",
+              "actor.transformed",
               "owner.counter_gte", "owner.counter_lt", "target.alive", "owner.hp_shield_base_gte",
               "actor.base_job_in", "actor.status", "owner.hp_shield_base_lt",
               "actor.first_action_round", "team.resource_between",
@@ -816,6 +820,8 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 enemy.resource_between 应为 {name: 资源名, min/max: 非负整数且 min≤max}" % where)
         if key == "owner.transformed" and not isinstance(value, bool):
             raise PluginError("%s：条件 owner.transformed 应为 true/false" % where)
+        if key == "actor.transformed" and not isinstance(value, bool):
+            raise PluginError("%s：条件 actor.transformed 应为 true/false" % where)
         if key == "team.active_psychic_in" and (
                 not isinstance(value, list) or not value
                 or not all(isinstance(skill_id, int) and not isinstance(skill_id, bool) and skill_id >= 1
@@ -1492,6 +1498,20 @@ def matches(cond, ctx, report_unsupported=None):
                 actual = any(statuses.has(owner.uid, name) for name in TRANSFORMED_STATUSES)
             else:
                 # 有出手上下文：读出手开始时的快照（第 2 批 C），同一次出手里后挂上的[变身契约]不算
+                actual = snapshot
+            if actual != want:
+                return False
+            continue
+        if key == "actor.transformed":           # 出手者本大回合（出手开始快照）或当前是否处于变身状态（7748 英雄技 307748 用）
+            actor, statuses = ctx.get("actor"), ctx.get("statuses")
+            if actor is None or statuses is None:
+                return False
+            engine = ctx.get("engine")
+            snapshot = (engine.action_transformed.get(actor.uid)
+                        if engine is not None and hasattr(engine, "action_transformed") else None)
+            if snapshot is None:
+                actual = any(statuses.has(actor.uid, name) for name in TRANSFORMED_STATUSES)
+            else:
                 actual = snapshot
             if actual != want:
                 return False
@@ -2887,6 +2907,11 @@ def select(selector, filt, ctx, units, allow_dead=()):
              and (not exclude_owner or u.uid != owner.uid)
              and (job is None or base_job(u.spec.get("job")) == job)),
             key=lambda u: (-(u.slot // 3), -u.slot, u.uid))[:count]
+    elif _ENEMY_BACK_SELECTOR.fullmatch(selector):
+        # 「敌阵站位最后的N位存活精灵」（7744 离阳龙魄）：按格子编号从大到小取存活敌方
+        count = int(_ENEMY_BACK_SELECTOR.fullmatch(selector).group(1))
+        picked = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive),
+                        key=lambda u: (-u.slot, u.uid))[:count]
     elif _STATUS_HOLDER_SELECTOR.fullmatch(selector):
         # 「拥有[X]的所有精灵」：双方全部持有该状态的单位（含插件持有者自己）
         name = _STATUS_HOLDER_SELECTOR.fullmatch(selector).group(1)
