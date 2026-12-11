@@ -350,9 +350,9 @@ def _backfill_turns(data, replay_dir, root, program_dir):
 
 
 def _team_sides(inp):
-    """试用回放输入的战报队伍 → 左右阵：不交换时队 0 = 左阵、队 1 = 右阵，交换时相反。
+    """带左右阵来源信息的输入：战报队伍 → 左右阵：不交换时队 0 = 左阵、队 1 = 右阵，交换时相反。
 
-    只认 `sources.trial_replay`（试用回放研究写入的来源信息）；其他重放没有左右阵对应，返回 None。
+    只认 `sources.trial_replay`（来源信息中写入的 swap 标记）；其他重放没有左右阵对应，返回 None。
     """
     info = ((inp.get("sources") or {}).get("trial_replay")) if isinstance(inp, dict) else None
     if not isinstance(info, dict):

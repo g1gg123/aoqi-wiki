@@ -3,7 +3,7 @@
 
 纯函数模块：不读写文件、不打印；命令行入口见 tools/damage_residuals.py。
 
-统计口径与 aoqi_sim.trial_replay.damage_totals 一致：
+统计口径（自带实现）：
 跳过 = skip 非空或 predicted 为 None；逐点相等 = abs(actual - predicted) < 0.5；
 落在区间 = 不逐点相等且 actual 落在 range 内；其余为不一致。
 样本字段缺失一律按 None 处理，不抛异常。

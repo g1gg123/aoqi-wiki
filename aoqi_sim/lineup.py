@@ -1947,7 +1947,7 @@ def trial_input(src, left, right, scene_name, presets, plugins, handler_races=()
                 skill_books=None):
     """试用布阵（双方都手摆，模板 5）→ (战斗输入, warnings)；不合法时抛 LineupError。
 
-    `skill_books`：{单位 uid: 技能簿}（试用回放从战报取的非图鉴技能），装配插件前写入，技能簿子句才会翻译。"""
+    `skill_books`：{单位 uid: 技能簿}（从战报取的非图鉴技能），装配插件前写入，技能簿子句才会翻译。"""
     lineup_text = SCENE_LINEUPS.get(scene_name)
     if scene_name != "精灵试用" and scene_name in (presets or {}):
         lineup_text = (presets[scene_name].get("scene") or {}).get("lineup") or lineup_text

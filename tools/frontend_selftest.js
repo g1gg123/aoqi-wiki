@@ -463,7 +463,7 @@ async function main() {
     const legacyDimItem = legacyDimRec.items.find((x) => x.label === "判定维度汇总");
     check("判定维度汇总：旧产物标出「可能计入分母」",
       !!legacyDimItem && legacyDimItem.value.includes("旧数据：可能计入分母"));
-    // 试用回放：team_sides 把队伍号标成左右阵（交换左右时相反）
+    // team_sides 把队伍号标成左右阵（交换左右时相反）
     for (const [sides, want, wantUnit] of [
       [{ "0": "左阵", "1": "右阵" }, "右阵（队伍 1）", "右阵「终湮魔誓·路因加德」"],
       [{ "0": "右阵", "1": "左阵" }, "左阵（队伍 1）", "左阵「终湮魔誓·路因加德」"]
@@ -865,7 +865,7 @@ async function main() {
     check("simrecords 默认视图不显示计数行", !countHost.textContent.includes("格挡之力") &&
       countHost.textContent.includes("已隐藏 1 项计数"));
 
-    // 试用回放交换左右：按 teamSides 写阵营；不传时恢复队 0 = 左阵
+    // 交换左右：按 teamSides 写阵营；不传时恢复队 0 = 左阵
     const swapHost = new StubElement("div");
     simrec.renderSimRecords(swapHost, { notes: [], records: [records.records[1]] },
       { nameOf, filters: {}, teamSides: { "0": "右阵", "1": "左阵" } });

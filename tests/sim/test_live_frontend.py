@@ -54,12 +54,11 @@ def test_live_route_topnav_and_api_helpers():
     main = _read("web", "js", "main.js")
     assert '"./live/home.js"' in main and '"live": liveHome' in main
     assert '"live": "live"' in main                       # NAV_OF：顶栏「实时对手」高亮
-    for page in ('"sim": simHome', '"trial-replay": trialReplayHome', '"arena": arenaHome',
-                 '"data": dataHome'):
+    for page in ('"sim": simHome', '"arena": arenaHome', '"data": dataHome'):
         assert page in main, page                         # 旧页面不许被新路由挤掉
     html = _read("web", "index.html")
     assert 'href="#/live"' in html and "实时对手" in html
-    for href in ('href="#/sim"', 'href="#/trial-replay"', 'href="#/arena"', 'href="#/data"'):
+    for href in ('href="#/sim"', 'href="#/arena"', 'href="#/data"'):
         assert href in html, href
     api = _read("web", "js", "api.js")
     for name in ("liveState:", "liveStart:", "liveStop:", "liveDetail:", "liveConfig:"):

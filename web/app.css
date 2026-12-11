@@ -906,14 +906,6 @@ main table { display: block; overflow-x: auto; max-width: 100%; }
   .diagnostics { height: 70vh; }
 }
 
-/* ================================================================ 试用回放研究 */
-.trial-wizard { margin-bottom: 24px; }
-.trial-step { margin-top: 16px; }
-.trial-samples-controls { margin: 8px 0; }
-.trial-pagination { margin: 8px 0; display: flex; gap: 8px; align-items: center; }
-.sample-detail-row td { background: var(--panel); padding: 12px; }
-.trial-sides { display: flex; gap: 16px; margin: 12px 0; flex-wrap: wrap; }
-
 /* ================================================================ 战斗记录（试用模拟结果页的默认日志视图） */
 .simrec-switch { display: flex; gap: 6px; margin: 8px 0; }
 .simrec-view { padding: 2px 12px; font-size: 12px; border-radius: 999px; }

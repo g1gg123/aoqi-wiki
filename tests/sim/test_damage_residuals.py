@@ -1,7 +1,7 @@
 """伤害残差归类工具（合成数据）。
 
 只造 tmp_path 下的目录与 JSONL，不读真实回归输出。
-统计口径一节直接调用 aoqi_sim.trial_replay.damage_totals 对照。
+统计口径一节用 aoqi_sim.residuals 自带的等价实现与硬编码期望对照。
 """
 import json
 import os
@@ -9,7 +9,6 @@ import os
 import pytest
 
 from aoqi_sim import residuals
-from aoqi_sim.trial_replay import damage_totals
 from tools import damage_residuals
 
 CATEGORY_KEYS = [key for key, _ in residuals.CATEGORIES]
@@ -144,7 +143,7 @@ def test_sample_status_four_kinds():
 # ------------------------------------------------------------------ 统计口径
 
 def test_totals_match_damage_totals():
-    """逐点相等 / 样本数 / 逐点相等或落在区间 与 damage_totals 完全相同。"""
+    """逐点相等 / 样本数 / 逐点相等或落在区间 与等价口径硬编码期望一致（等价口径独立复算）。"""
     samples = [
         {"actual": 100, "predicted": 100.0},
         {"actual": 200, "predicted": 100.0, "range": [150, 250]},
@@ -156,7 +155,18 @@ def test_totals_match_damage_totals():
     ]
     entries = [("场次一", s) for s in samples]
     t = residuals.totals(entries)
-    ok, cnt, fit = damage_totals(samples)
+    # 等价口径独立复算（原 damage_totals 已移除）：跳过 skip 非空或 predicted 为 None；
+    # 逐点相等 abs(actual-predicted)<0.5；fit = exact 或 actual 落在 range 内
+    ok = cnt = fit = 0
+    for s in samples:
+        if s.get("predicted") is None or s.get("skip"):
+            continue
+        cnt += 1
+        exact = abs(s["actual"] - s["predicted"]) < 0.5
+        ok += exact
+        rng = s.get("range")
+        if exact or (rng is not None and rng[0] <= s["actual"] <= rng[1]):
+            fit += 1
     assert (t["exact"], t["checked"], t["fit"]) == (ok, cnt, fit)
     assert t["samples"] == 7
     assert t["skipped"] == 2

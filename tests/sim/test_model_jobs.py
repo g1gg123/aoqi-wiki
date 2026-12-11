@@ -736,7 +736,7 @@ def test_sim_context_reload_hot_applies_new_plugins(tmp_path):
     assert state["reloaded_at"] is not None
     assert [plugin_id for plugin_id, _ in assemble.SPIRIT_PLUGINS[900001]] == ["精灵:900001:热重载"]
     assert assemble.SPIRIT_COMPANIONS[900001]["kind"] == "异灵"
-    # dict 引用必须不变（inputs / trial_replay 在 import 时就拿走了）
+    # dict 引用必须不变（inputs 在 import 时就拿走了）
     assert id(assemble.SPIRIT_COMPANIONS) == companions_id
     assert id(assemble.SPIRIT_REQUIREMENTS) == requirements_id
     assert heroes.HERO_PLUGINS[306999]["name"] == "热重载英雄技"

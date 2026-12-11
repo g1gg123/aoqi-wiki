@@ -16,7 +16,7 @@
 - `name`：批次名（非空字符串）；
 - `ports`：游戏端口列表，缺省 `[8000, 8001]`；
 - `experiments`：非空列表，每条 = 实验名 + 我方代码 + 对手代码 + 可选备注 / 重复场数；
-- `name` 用于命名产物，必须满足 `trial_replay.NAME_RE`（不以 `_` 开头等）。
+- `name` 用于命名产物，必须满足 `trial_report.NAME_RE`（不以 `_` 开头等）。
 
 修复规格（2026-10-25）之后新增：
 
@@ -44,7 +44,7 @@ import json
 
 from aoqi_client.formation_code import game_parse
 from aoqi_sim.lineup import WHITEBOARD_RACES, WHITEBOARD_RANGES
-from aoqi_sim.trial_replay import NAME_RE
+from aoqi_sim.trial_report import NAME_RE
 from tools.trial_auto.bonus import parse_bonus
 from tools.trial_auto.cultivation import (DEFAULT_SCHEME, SCHEME_NUMBERS,
                                           parse_cultivation)

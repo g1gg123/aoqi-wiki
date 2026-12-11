@@ -41,21 +41,16 @@ from . import recommend_eval as recommend_eval_mod
 from . import recommend_jobs as recommend_jobs_mod
 from . import recommend_sweep as recommend_sweep_mod
 from . import roster_jobs
-from . import trial_replay, webdata, webjobs
+from . import webdata, webjobs
 from .lineup import (PVP_SCENES, SCENE_LINEUPS, SIDE_NAMES, WHITEBOARD_RACE, LineupError,
                      _summon_pairs, lineup_from_opponent, trial_input)
 from .model import PANEL_KEYS
-from .trial_replay import TrialReplayError
 from .webdata import WebDataError
 
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
          ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8",
          ".svg": "image/svg+xml", ".png": "image/png"}
 POST_LIMIT = 1024 * 1024                          # POST 请求体上限（规格第四节）
-UPLOAD_LIMIT = 32 * 1024 * 1024                  # 试用战报上传请求体上限（32 MB）
-UPLOAD_FILES = 20                                 # 每次上传文件数上限
-STAGING_TTL = 86400                               # 暂存生命周期（1 天）
-STAGING_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 TRIAL_SCENE = "精灵试用"
 ENCODED_NOTE = "导出代码待游戏验证"
 # 抓取任务的启动方式：None = 用各自的 default_runner（都会弹 UAC）；测试里 monkeypatch 成假函数。
@@ -3902,8 +3897,134 @@ def _sim_battle(sim, root, run, index):
     return out
 
 
+def _inject_replay_names(sim, data):
+    """从诊断和行动中提取 buffId、raceId、skillId，从 SimContext.src 查询名称并注入。"""
+    if not isinstance(data, dict):
+        return data
+    if sim is None:
+        data["names_note"] = "服务未启用模拟功能，未注入名称"
+        return data
+
+    try:
+        src = sim.src()
+    except Exception as e:
+        data["names_note"] = "模拟资源不可用，未注入名称：%s" % e
+        return data
+
+    def _safe_int(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
+    try:
+        buff_ids = set()
+        race_ids = set()
+        skill_ids = set()
+
+        # 从行动与诊断收集 ID
+        for a in data.get("actions") or []:
+            if isinstance(a, dict):
+                if a.get("skill_id") is not None:
+                    skill_ids.add(str(a["skill_id"]))
+                if a.get("execute_buffer_id") is not None:
+                    bid = _safe_int(a["execute_buffer_id"])
+                    if bid is not None and bid > 0:
+                        buff_ids.add(bid)
+
+        diag = data.get("protocol_diagnostics") or {}
+        for r in diag.get("records") or []:
+            if not isinstance(r, dict):
+                continue
+            if r.get("skill_id") is not None:
+                skill_ids.add(str(r["skill_id"]))
+            if r.get("execute_buffer_id") is not None:
+                bid = _safe_int(r["execute_buffer_id"])
+                if bid is not None and bid > 0:
+                    buff_ids.add(bid)
+            for cs in r.get("changesets") or []:
+                for ev in cs.get("events") or []:
+                    if ev.get("buff_id") is not None:
+                        bid = _safe_int(ev["buff_id"])
+                        if bid is not None and bid > 0:
+                            buff_ids.add(bid)
+                    raw_ev = ev.get("raw") if isinstance(ev.get("raw"), dict) else {}
+                    if raw_ev.get("pbid") is not None:
+                        bid = _safe_int(raw_ev["pbid"])
+                        if bid is not None and bid > 0:
+                            buff_ids.add(bid)
+            for ub in r.get("unbatched") or []:
+                if ub.get("buff_id") is not None:
+                    bid = _safe_int(ub["buff_id"])
+                    if bid is not None and bid > 0:
+                        buff_ids.add(bid)
+                raw_ub = ub.get("raw") if isinstance(ub.get("raw"), dict) else {}
+                if raw_ub.get("pbid") is not None:
+                    bid = _safe_int(raw_ub["pbid"])
+                    if bid is not None and bid > 0:
+                        buff_ids.add(bid)
+            for g in r.get("display_buffs") or []:
+                for it in g.get("items") or []:
+                    if it.get("buff_id") is not None:
+                        bid = _safe_int(it["buff_id"])
+                        if bid is not None and bid > 0:
+                            buff_ids.add(bid)
+            for ic in r.get("identity_changes") or []:
+                for block in (ic.get("before"), ic.get("after")):
+                    if isinstance(block, dict):
+                        if block.get("race_id") is not None:
+                            race_ids.add(str(block["race_id"]))
+                        if block.get("normal_skill_id") is not None:
+                            skill_ids.add(str(block["normal_skill_id"]))
+                        if block.get("effective_super_skill_id") is not None:
+                            skill_ids.add(str(block["effective_super_skill_id"]))
+
+        # 1. 注入状态名称
+        catalog = src.get("buffer_catalog")
+        if isinstance(catalog, dict):
+            buffer_names = {}
+            for bid in buff_ids:
+                row = catalog.get(bid) or catalog.get(str(bid))
+                if row:
+                    buffer_names[str(bid)] = {
+                        "name": row.get("name"),
+                        "name_source": row.get("name_source"),
+                        "effect": row.get("effect"),
+                        "desc": row.get("desc"),
+                        "layer": row.get("layer"),
+                        "hidden": row.get("hidden"),
+                    }
+            data["buffer_names"] = buffer_names
+        else:
+            data["names_note"] = "状态表不可用，未注入状态名称"
+
+        # 2. 注入种族名称（按规格优先取图鉴 orgName，没有再用 name）
+        dictionary = src.get("dictionary") or {}
+        race_names = {}
+        for rid in race_ids:
+            p = dictionary.get(rid) or (dictionary.get(int(rid)) if rid.isdigit() else None)
+            if p:
+                rname = p.get("orgName") or p.get("name")
+                if rname:
+                    race_names[rid] = rname
+        data["race_names"] = race_names
+
+        # 3. 注入技能名称
+        skills = src.get("skills") or {}
+        skill_names = {}
+        for sid in skill_ids:
+            s = skills.get(sid) or (skills.get(int(sid)) if sid.isdigit() else None)
+            if s and s.get("name"):
+                skill_names[sid] = s["name"]
+        data["skill_names"] = skill_names
+    except Exception as e:
+        data["names_note"] = "名称注入失败：%s" % e
+
+    return data
+
+
 def _replay_sim_records(sim, root, replay_dir, program_dir, data):
-    """重放（含试用回放单场）也注入战斗记录：输入文件按 load_replay 的同一套规则找。"""
+    """重放也注入战斗记录：输入文件按 load_replay 的同一套规则找。"""
     if not data.get("log"):
         return
     inp = None
@@ -4071,532 +4192,6 @@ def _formation_encode(sim, body):
             "note": ENCODED_NOTE}
 
 
-def _replays_dir(root):
-    path = webdata.resolve(root, "sim/web/trial-replays")
-    os.makedirs(path, exist_ok=True)
-    return path
-
-
-def _staging_dir(root):
-    path = os.path.join(_replays_dir(root), "_staging")
-    os.makedirs(path, exist_ok=True)
-    return path
-
-
-def _get_staging(root, token):
-    if not isinstance(token, str) or not STAGING_TOKEN_RE.fullmatch(token):
-        raise WebDataError("暂存令牌无效")
-    s_dir = os.path.join(_staging_dir(root), token)
-    if not os.path.isdir(s_dir):
-        raise NotFound("暂存已过期，请重新导入")
-    return s_dir
-
-
-def _trial_replay_inspect(sim, root, body):
-    files = body.get("files") or []
-    captures = body.get("captures") or []
-    if not files and not captures:
-        raise WebDataError("files 与 captures 至少提供一个")
-    if not isinstance(files, list) or not isinstance(captures, list):
-        raise WebDataError("files 和 captures 应为列表")
-    if len(files) + len(captures) > UPLOAD_FILES:
-        raise WebDataError("上传文件总数不能超过 %d 个" % UPLOAD_FILES)
-
-    token = secrets.token_hex(16)
-    st_dir = os.path.join(_staging_dir(root), token)
-    os.makedirs(st_dir, exist_ok=True)
-
-    meta_files = []
-    files_out = []
-    file_idx = 0
-
-    skill_execute = None
-    if sim is not None:
-        try:
-            skill_execute = sim.src().get("skill_execute")
-        except Exception:
-            pass
-
-    for item in files:
-        if not isinstance(item, dict):
-            continue
-        name = item.get("name") or ("file_%d" % file_idx)
-        b64_data = item.get("data")
-        raw_bytes = None
-        if b64_data is not None:
-            try:
-                raw_bytes = base64.b64decode(b64_data)
-            except Exception:
-                files_out.append({
-                    "name": name,
-                    "error": "文件内容不是合法的 base64",
-                    "battles": [],
-                })
-                file_idx += 1
-                continue
-        else:
-            files_out.append({
-                "name": name,
-                "error": "缺少文件数据",
-                "battles": [],
-            })
-            file_idx += 1
-            continue
-
-        bin_name = "f%d.bin" % file_idx
-        with open(os.path.join(st_dir, bin_name), "wb") as f:
-            f.write(raw_bytes)
-
-        report_res = trial_replay.read_report(name, raw_bytes, ports=(8000, 8001), skill_execute=skill_execute)
-        insp = report_res.get("inspection")
-        if insp:
-            insp_name = "i%d.json" % file_idx
-            with open(os.path.join(st_dir, insp_name), "w", encoding="utf-8") as f:
-                json.dump(insp, f, ensure_ascii=False)
-
-        b_list = []
-        for b in report_res.get("battles") or []:
-            b_item = dict(b)
-            b_item["key"] = "%d:%d" % (file_idx, b["index"])
-            b_list.append(b_item)
-
-        meta_files.append({
-            "file_idx": file_idx,
-            "name": name,
-            "bin": bin_name,
-            "insp": "i%d.json" % file_idx if insp else None,
-        })
-
-        files_out.append({
-            "name": name,
-            "error": report_res.get("error"),
-            "battles": b_list,
-        })
-        file_idx += 1
-
-    for name in captures:
-        if not isinstance(name, str):
-            continue
-        if not name or "/" in name or "\\" in name or not name.endswith(".pcapng"):
-            raise WebDataError("抓包文件名不合法：%s" % name)
-        if sim is None:
-            raise SimUnavailable("服务未启用模拟功能")
-        pcap_path = os.path.join(sim.capture_dir, "capture", name)
-        if not os.path.isfile(pcap_path):
-            raise NotFound("找不到抓包：%s" % name)
-
-        with open(pcap_path, "rb") as f:
-            raw_bytes = f.read()
-
-        bin_name = "f%d.bin" % file_idx
-        with open(os.path.join(st_dir, bin_name), "wb") as f:
-            f.write(raw_bytes)
-
-        report_res = trial_replay.read_report(name, raw_bytes, ports=(8000, 8001), skill_execute=skill_execute)
-        insp = report_res.get("inspection")
-        if insp:
-            insp_name = "i%d.json" % file_idx
-            with open(os.path.join(st_dir, insp_name), "w", encoding="utf-8") as f:
-                json.dump(insp, f, ensure_ascii=False)
-
-        b_list = []
-        for b in report_res.get("battles") or []:
-            b_item = dict(b)
-            b_item["key"] = "%d:%d" % (file_idx, b["index"])
-            b_list.append(b_item)
-
-        meta_files.append({
-            "file_idx": file_idx,
-            "name": name,
-            "bin": bin_name,
-            "insp": "i%d.json" % file_idx if insp else None,
-        })
-
-        files_out.append({
-            "name": name,
-            "error": report_res.get("error"),
-            "battles": b_list,
-        })
-        file_idx += 1
-
-    with open(os.path.join(st_dir, "meta.json"), "w", encoding="utf-8") as f:
-        json.dump({"files": meta_files}, f, ensure_ascii=False)
-
-    return {"token": token, "files": files_out}
-
-
-def _trial_replay_match(sim, root, body):
-    token = body.get("token")
-    st_dir = _get_staging(root, token)
-    keys = body.get("keys")
-    if not isinstance(keys, list) or not keys:
-        raise WebDataError("缺少待检查场次 keys")
-    left = body.get("left")
-    right = body.get("right")
-    swap = bool(body.get("swap", False))
-
-    if sim is None:
-        raise SimUnavailable("服务未启用模拟功能")
-
-    inp_lineup = None
-    lineup_exc = None
-    try:
-        l_side, r_side = (right, left) if swap else (left, right)
-        inp_lineup, _ = trial_input(sim.src(), l_side, r_side, "精灵试用", sim.presets(), sim.plugins(),
-                                    handler_races=sim.handler_races(), summon_pairs=sim.summon_pairs())
-    except LineupError as e:
-        lineup_exc = e
-
-    battles_out = []
-    for key in keys:
-        if not isinstance(key, str) or ":" not in key:
-            raise WebDataError("场次 key 不合法：%s" % key)
-        parts = key.split(":", 1)
-        try:
-            f_idx = int(parts[0])
-            b_idx = int(parts[1])
-        except ValueError:
-            raise WebDataError("场次 key 不合法：%s" % key)
-
-        insp_file = os.path.join(st_dir, "i%d.json" % f_idx)
-        if not os.path.isfile(insp_file):
-            raise NotFound("找不到该场战报：%s" % key)
-        with open(insp_file, encoding="utf-8") as f:
-            insp = json.load(f)
-
-        battles = insp.get("battles") or []
-        if b_idx < 1 or b_idx > len(battles):
-            raise NotFound("战报场次超出范围：%s" % key)
-        b = battles[b_idx - 1]
-
-        fighters = b.get("fighters") or []
-        actions = b.get("actions") or []
-        if insp.get("capture_complete") is False:
-            raise WebDataError("第 %s 场不可用：抓包不完整" % key)
-        if not fighters or not actions:
-            raise WebDataError("第 %s 场不可用：战报缺少初始单位或行动记录" % key)
-
-        if lineup_exc is not None:
-            battles_out.append({
-                "key": key,
-                "battle_id": b.get("battle_id"),
-                "rows": [],
-                "problems": list(lineup_exc.details),
-                "error": str(lineup_exc),
-            })
-        else:
-            try:
-                m = trial_replay.match_units(sim.src(), inp_lineup["units"], b)
-                battles_out.append({
-                    "key": key,
-                    "battle_id": b.get("battle_id"),
-                    "rows": m["rows"],
-                    "problems": m["problems"],
-                    "error": None,
-                })
-            except Exception as e:
-                battles_out.append({
-                    "key": key,
-                    "battle_id": b.get("battle_id"),
-                    "rows": [],
-                    "problems": [str(e)],
-                    "error": str(e),
-                })
-
-    return {"battles": battles_out}
-
-
-def _trial_replay_run(sim, root, program_dir, body):
-    token = body.get("token")
-    st_dir = _get_staging(root, token)
-    name = body.get("name")
-    if not isinstance(name, str) or not trial_replay.NAME_RE.fullmatch(name):
-        raise WebDataError("研究名只允许中文、字母、数字、-、_（1–60 个字符，不能以 _ 开头）")
-    keys = body.get("keys")
-    if not isinstance(keys, list) or not keys:
-        raise WebDataError("缺少待运行场次 keys")
-    left = body.get("left")
-    right = body.get("right")
-    swap = bool(body.get("swap", False))
-
-    if sim is None:
-        raise SimUnavailable("服务未启用模拟功能")
-
-    meta_file = os.path.join(st_dir, "meta.json")
-    meta_map = {}
-    if os.path.isfile(meta_file):
-        try:
-            with open(meta_file, encoding="utf-8") as f:
-                for item in json.load(f).get("files") or []:
-                    meta_map[item.get("file_idx")] = item.get("name")
-        except Exception:
-            pass
-
-    sources = []
-    for key in keys:
-        if not isinstance(key, str) or ":" not in key:
-            raise WebDataError("场次 key 不合法：%s" % key)
-        parts = key.split(":", 1)
-        try:
-            f_idx = int(parts[0])
-            b_idx = int(parts[1])
-        except ValueError:
-            raise WebDataError("场次 key 不合法：%s" % key)
-
-        insp_file = os.path.join(st_dir, "i%d.json" % f_idx)
-        if not os.path.isfile(insp_file):
-            raise NotFound("找不到该场战报：%s" % key)
-        with open(insp_file, encoding="utf-8") as f:
-            insp = json.load(f)
-
-        battles = insp.get("battles") or []
-        if b_idx < 1 or b_idx > len(battles):
-            raise NotFound("战报场次超出范围：%s" % key)
-        b = battles[b_idx - 1]
-
-        fighters = b.get("fighters") or []
-        actions = b.get("actions") or []
-        if insp.get("capture_complete") is False:
-            raise WebDataError("第 %s 场不可用：抓包不完整" % key)
-        if not fighters or not actions:
-            raise WebDataError("第 %s 场不可用：战报缺少初始单位或行动记录" % key)
-
-        file_name = meta_map.get(f_idx) or ("f%d.bin" % f_idx)
-        sources.append({"file": file_name, "battle": b})
-
-    ctx = trial_replay.Context()
-    ctx.src = sim.src()
-    ctx.plugins = sim.plugins()
-    ctx.presets = sim.presets()
-    ctx.handler_races = sim.handler_races()
-    ctx.summon_pairs = sim.summon_pairs()
-    ctx.code_version = lambda: trial_replay.git_version(program_dir)
-
-    replays_root = _replays_dir(root)
-    study_data = trial_replay.run_study(replays_root, name, sources, left, right, swap, ctx)
-    shutil.rmtree(st_dir, ignore_errors=True)
-    return {"study": study_data, "path": "sim/web/trial-replays/%s" % study_data["name"]}
-
-
-def _trial_replay_rerun(sim, root, program_dir, body):
-    study_name = body.get("study")
-    replays_root = _replays_dir(root)
-    existing = [s["name"] for s in trial_replay.list_studies(replays_root)]
-    if not study_name or study_name not in existing:
-        raise NotFound("找不到研究：%s" % study_name)
-
-    mode = body.get("mode")
-    name = body.get("name")
-    left = body.get("left")
-    right = body.get("right")
-    swap = body.get("swap")
-
-    if sim is None:
-        raise SimUnavailable("服务未启用模拟功能")
-
-    ctx = trial_replay.Context()
-    ctx.src = sim.src()
-    ctx.plugins = sim.plugins()
-    ctx.presets = sim.presets()
-    ctx.handler_races = sim.handler_races()
-    ctx.summon_pairs = sim.summon_pairs()
-    ctx.code_version = lambda: trial_replay.git_version(program_dir)
-
-    study_data = trial_replay.rerun_study(replays_root, study_name, mode, ctx, name,
-                                          left=left, right=right, swap=swap)
-    return {"study": study_data, "path": "sim/web/trial-replays/%s" % study_data["name"]}
-
-
-def _trial_replays_list(root):
-    replays_root = _replays_dir(root)
-    return {"studies": trial_replay.list_studies(replays_root)}
-
-
-def _trial_replay_samples(root, flat):
-    study_name = flat.get("study")
-    if not study_name:
-        raise WebDataError("缺少参数 study")
-    replays_root = _replays_dir(root)
-    existing = [s["name"] for s in trial_replay.list_studies(replays_root)]
-    if study_name not in existing:
-        raise NotFound("找不到研究：%s" % study_name)
-
-    study_dir = os.path.join(replays_root, study_name)
-    samples = trial_replay.load_samples(study_dir)
-    samples = trial_replay.filter_samples(
-        samples,
-        actor=flat.get("actor"),
-        target=flat.get("target"),
-        skill=flat.get("skill"),
-        result=flat.get("result"),
-        crit=flat.get("crit"),
-        block=flat.get("block"),
-    )
-
-    fmt = flat.get("format") or "json"
-    if fmt == "json":
-        return {"samples": samples}
-    elif fmt == "csv":
-        csv_text = trial_replay.samples_csv(samples)
-        encoded_fn = urllib.parse.quote(study_name)
-        headers = {
-            "Content-Disposition": "attachment; filename*=UTF-8''%s-samples.csv" % encoded_fn
-        }
-        return RawResponse(csv_text, "text/csv; charset=utf-8", headers)
-    elif fmt == "jsonl":
-        jsonl_text = trial_replay.samples_jsonl(samples)
-        encoded_fn = urllib.parse.quote(study_name)
-        headers = {
-            "Content-Disposition": "attachment; filename*=UTF-8''%s-samples.jsonl" % encoded_fn
-        }
-        return RawResponse(jsonl_text, "application/x-ndjson; charset=utf-8", headers)
-    else:
-        raise WebDataError("不支持的格式：%s" % fmt)
-
-
-def _inject_replay_names(sim, data):
-    """从诊断和行动中提取 buffId、raceId、skillId，从 SimContext.src 查询名称并注入。"""
-    if not isinstance(data, dict):
-        return data
-    if sim is None:
-        data["names_note"] = "服务未启用模拟功能，未注入名称"
-        return data
-
-    try:
-        src = sim.src()
-    except Exception as e:
-        data["names_note"] = "模拟资源不可用，未注入名称：%s" % e
-        return data
-
-    def _safe_int(v):
-        try:
-            return int(v)
-        except (TypeError, ValueError):
-            return None
-
-    try:
-        buff_ids = set()
-        race_ids = set()
-        skill_ids = set()
-
-        # 从行动与诊断收集 ID
-        for a in data.get("actions") or []:
-            if isinstance(a, dict):
-                if a.get("skill_id") is not None:
-                    skill_ids.add(str(a["skill_id"]))
-                if a.get("execute_buffer_id") is not None:
-                    bid = _safe_int(a["execute_buffer_id"])
-                    if bid is not None and bid > 0:
-                        buff_ids.add(bid)
-
-        diag = data.get("protocol_diagnostics") or {}
-        for r in diag.get("records") or []:
-            if not isinstance(r, dict):
-                continue
-            if r.get("skill_id") is not None:
-                skill_ids.add(str(r["skill_id"]))
-            if r.get("execute_buffer_id") is not None:
-                bid = _safe_int(r["execute_buffer_id"])
-                if bid is not None and bid > 0:
-                    buff_ids.add(bid)
-            for cs in r.get("changesets") or []:
-                for ev in cs.get("events") or []:
-                    if ev.get("buff_id") is not None:
-                        bid = _safe_int(ev["buff_id"])
-                        if bid is not None and bid > 0:
-                            buff_ids.add(bid)
-                    raw_ev = ev.get("raw") if isinstance(ev.get("raw"), dict) else {}
-                    if raw_ev.get("pbid") is not None:
-                        bid = _safe_int(raw_ev["pbid"])
-                        if bid is not None and bid > 0:
-                            buff_ids.add(bid)
-            for ub in r.get("unbatched") or []:
-                if ub.get("buff_id") is not None:
-                    bid = _safe_int(ub["buff_id"])
-                    if bid is not None and bid > 0:
-                        buff_ids.add(bid)
-                raw_ub = ub.get("raw") if isinstance(ub.get("raw"), dict) else {}
-                if raw_ub.get("pbid") is not None:
-                    bid = _safe_int(raw_ub["pbid"])
-                    if bid is not None and bid > 0:
-                        buff_ids.add(bid)
-            for g in r.get("display_buffs") or []:
-                for it in g.get("items") or []:
-                    if it.get("buff_id") is not None:
-                        bid = _safe_int(it["buff_id"])
-                        if bid is not None and bid > 0:
-                            buff_ids.add(bid)
-            for ic in r.get("identity_changes") or []:
-                for block in (ic.get("before"), ic.get("after")):
-                    if isinstance(block, dict):
-                        if block.get("race_id") is not None:
-                            race_ids.add(str(block["race_id"]))
-                        if block.get("normal_skill_id") is not None:
-                            skill_ids.add(str(block["normal_skill_id"]))
-                        if block.get("effective_super_skill_id") is not None:
-                            skill_ids.add(str(block["effective_super_skill_id"]))
-
-        # 1. 注入状态名称
-        catalog = src.get("buffer_catalog")
-        if isinstance(catalog, dict):
-            buffer_names = {}
-            for bid in buff_ids:
-                row = catalog.get(bid) or catalog.get(str(bid))
-                if row:
-                    buffer_names[str(bid)] = {
-                        "name": row.get("name"),
-                        "name_source": row.get("name_source"),
-                        "effect": row.get("effect"),
-                        "desc": row.get("desc"),
-                        "layer": row.get("layer"),
-                        "hidden": row.get("hidden"),
-                    }
-            data["buffer_names"] = buffer_names
-        else:
-            data["names_note"] = "状态表不可用，未注入状态名称"
-
-        # 2. 注入种族名称（按规格优先取图鉴 orgName，没有再用 name）
-        dictionary = src.get("dictionary") or {}
-        race_names = {}
-        for rid in race_ids:
-            p = dictionary.get(rid) or (dictionary.get(int(rid)) if rid.isdigit() else None)
-            if p:
-                rname = p.get("orgName") or p.get("name")
-                if rname:
-                    race_names[rid] = rname
-        data["race_names"] = race_names
-
-        # 3. 注入技能名称
-        skills = src.get("skills") or {}
-        skill_names = {}
-        for sid in skill_ids:
-            s = skills.get(sid) or (skills.get(int(sid)) if sid.isdigit() else None)
-            if s and s.get("name"):
-                skill_names[sid] = s["name"]
-        data["skill_names"] = skill_names
-    except Exception as e:
-        data["names_note"] = "名称注入失败：%s" % e
-
-    return data
-
-
-def _trial_replay_lineup(root, flat):
-    study_name = flat.get("study")
-    if not study_name or not isinstance(study_name, str):
-        raise WebDataError("缺少参数 study")
-    if not trial_replay.NAME_RE.fullmatch(study_name):
-        raise WebDataError("研究名不合法：%s" % study_name)
-    replays_root = _replays_dir(root)
-    study_file = os.path.join(replays_root, study_name, "study.json")
-    if not os.path.isfile(study_file):
-        raise NotFound("找不到研究：%s" % study_name)
-    try:
-        data = _read_json(study_file)
-    except Exception as e:
-        raise WebDataError("读取 study.json 失败：%s" % e)
-    if not isinstance(data, dict) or "left" not in data or "right" not in data:
-        raise WebDataError("study.json 缺少阵容字段（left/right）")
-    return {"left": data["left"], "right": data["right"], "swap": data.get("swap", False)}
 
 
 def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_scan_auto=False,
@@ -4751,12 +4346,6 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_
             return _sim_summary(root, param(query, "run"))
         if path == "/api/lineups":
             return _lineups_get(root)
-        if path == "/api/trial-replays":
-            return _trial_replays_list(root)
-        if path == "/api/trial-replay/samples":
-            return _trial_replay_samples(root, flat)
-        if path == "/api/trial-replay/lineup":
-            return _trial_replay_lineup(root, flat)
         raise NotFound("未知接口：%s" % path)
 
     def post_api(path, body, headers=None):
@@ -4808,14 +4397,6 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_
             return _simulate(need_sim(), root, body)
         if path == "/api/lineups":
             return _lineups_post(root, body)
-        if path == "/api/trial-replay/inspect":
-            return _trial_replay_inspect(sim, root, body)
-        if path == "/api/trial-replay/match":
-            return _trial_replay_match(need_sim(), root, body)
-        if path == "/api/trial-replay/run":
-            return _trial_replay_run(need_sim(), root, program_dir, body)
-        if path == "/api/trial-replay/rerun":
-            return _trial_replay_rerun(need_sim(), root, program_dir, body)
         raise NotFound("未知接口：%s" % path)
 
     class Handler(BaseHTTPRequestHandler):
@@ -4839,7 +4420,7 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_
 
         def _fail(self, e):
             """异常 → HTTP 状态码：模拟资源不可用 503，布阵/路径/代码/养成编码问题 400，找不到 404。"""
-            if isinstance(e, (LineupError, TrialReplayError)):
+            if isinstance(e, LineupError):
                 self._json(400, {"error": str(e), "details": list(e.details)})
             elif isinstance(e, (WebDataError, FormationCodeError, PanelError,
                                arena_config.ModeRuleError, recommend_jobs_mod.JobError,
@@ -4902,8 +4483,7 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_
                 self._json(404, {"error": "未知接口：%s" % url.path})
                 return
             try:
-                limit = UPLOAD_LIMIT if url.path == "/api/trial-replay/inspect" else POST_LIMIT
-                body = self._read_body(limit=limit)
+                body = self._read_body(limit=POST_LIMIT)
                 self._json(200, post_api(url.path, body, self.headers))
             except Exception as e:
                 self._fail(e)
@@ -4947,26 +4527,6 @@ class _Server(ThreadingHTTPServer):
         self.server_port = port
 
 
-def _clean_staging(root):
-    """服务启动时清理修改时间超过 STAGING_TTL 的暂存目录。"""
-    try:
-        replays_root = webdata.resolve(root, "sim/web/trial-replays")
-        staging_root = os.path.join(replays_root, "_staging")
-        if os.path.isdir(staging_root):
-            now = time.time()
-            for name in os.listdir(staging_root):
-                sub = os.path.join(staging_root, name)
-                if os.path.isdir(sub):
-                    try:
-                        mtime = os.path.getmtime(sub)
-                        if now - mtime > STAGING_TTL:
-                            shutil.rmtree(sub, ignore_errors=True)
-                    except OSError:
-                        pass
-    except Exception:
-        pass
-
-
 def _start_model_auto_scan(sim, program_dir, delay=0.1):
     """服务绑定端口后，起一个 daemon 线程异步扫一次新精灵（失败只记警告）。
 
@@ -4996,7 +4556,6 @@ def make_server(root, port, web_dir, program_dir, sim=None, avatar_auto=False,
     进程或 dsh 子进程；要测自动触发的用例显式传 True 并注入假 runner。
     `model_scan_auto=True` 且给了 `sim` 时，绑定端口成功后在后台扫一次（daemon 线程，异常只记警告）。
     """
-    _clean_staging(root)
     # handler 在 server 之前建好，所以用一个小字典把 server 反填给它（出战阵型码要读
     # 服务上的 PVP 管理器目录，测试里那是一个 tmp_path）
     holder = {}

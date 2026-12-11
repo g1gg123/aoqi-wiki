@@ -11,7 +11,7 @@
 1. 预检双方阵型代码（`precheck`）：非法直接判失败、**不进游戏**；
 2. 回精灵试用摆阵界面 → 导入我方代码 → 导入对手代码（每步都校验导入成功）；
 3. 开始 pktmon 抓包 → 点「开始战斗」→ 等进入战斗（等待失败即停）→ 等一个短窗口 → 停抓包；
-4. `trial_replay.read_report` 解析 → 核对：通过才写产物、才删原始包；
+4. `trial_report.read_report` 解析 → 核对：通过才写产物、才删原始包；
 5. 任何失败都保留原始包供排查。
 
 真实副作用（点击、抓包、解析、睡眠、删除文件、导航）全部经 `Deps` 注入：
@@ -81,7 +81,7 @@ def parse_status(parsed):
     """解析结果的总体状态。
 
     兼容两种约定：假依赖可以直接给顶层 `{"status": "found"}`；
-    真实 `trial_replay.read_report` 的状态在 `inspection["status"]` 里
+    真实 `trial_report.read_report` 的状态在 `inspection["status"]` 里
     （`read_report` 自己没有顶层 status）。
     """
     if not isinstance(parsed, dict):
@@ -98,10 +98,10 @@ def parse_status(parsed):
 
 
 def default_parse(name, data, ports):
-    """默认解析实现：接 `trial_replay.read_report`，并补一个顶层 `status`。"""
-    from aoqi_sim import trial_replay
+    """默认解析实现：接 `trial_report.read_report`，并补一个顶层 `status`。"""
+    from aoqi_sim import trial_report
 
-    result = trial_replay.read_report(name, data, ports=tuple(ports))
+    result = trial_report.read_report(name, data, ports=tuple(ports))
     if isinstance(result, dict):
         result = dict(result)
         result["status"] = parse_status(result)
@@ -141,7 +141,7 @@ class Deps(object):
       （**是否真的到位**由紧随其后的 `wait_state(STATE_TRIAL_SETUP)` 确认）；
     - `discard_raw(path)`：删除原始包（成功场用）；
     - `base_of(race_id)`：raceId → 本体 raceId（核对皮肤/本体用；启动时加载官方图鉴）；
-    - `parse(name, data, ports)`：解析抓包；缺省接 `trial_replay.read_report`。
+    - `parse(name, data, ports)`：解析抓包；缺省接 `trial_report.read_report`。
 
     可选：
     - `clock()`：墙钟秒数（缺省 `time.time`；与 pcapng 包时间戳同一时钟，本机 UTC 纪元秒）。

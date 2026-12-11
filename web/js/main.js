@@ -7,27 +7,24 @@ import * as replayPage from "./replay.js";
 import * as simHome from "./sim/home.js";
 import * as simEditor from "./sim/editor.js";
 import * as simResult from "./sim/result.js";
-import * as trialReplayHome from "./trial-replay/home.js";
 import * as arenaHome from "./arena/home.js";
 import * as arenaStats from "./arena/stats.js";
 import * as dataHome from "./data/home.js";
 import * as liveHome from "./live/home.js";
 import * as pvpExportHome from "./pvp-export/home.js";
 import * as recommendHome from "./recommend/home.js";
-import * as trialReplayStudy from "./trial-replay/study.js";
 import * as avatarSync from "./avatar-sync.js";
 import { showError } from "./util.js";
 import { loadManifest } from "./assets.js";
 
 const PAGES = { "": runs, "run": overview, "compare": compare, "replay": replayPage,
   "sim": simHome, "sim/edit": simEditor, "sim/result": simResult,
-  "trial-replay": trialReplayHome, "trial-replay/study": trialReplayStudy,
   "arena": arenaHome, "arena/stats": arenaStats, "data": dataHome, "live": liveHome,
   "recommend": recommendHome, "pvp-export": pvpExportHome };
 
 // 顶栏导航高亮用的页名（子页面归到它的主入口）
 const NAV_OF = { "": "", "run": "", "compare": "", "replay": "", "sim": "sim",
-  "trial-replay": "trial-replay", "arena": "arena", "data": "data", "live": "live",
+  "arena": "arena", "data": "data", "live": "live",
   "recommend": "recommend", "pvp-export": "pvp-export" };
 
 // 视图序号：只有最后一次 route() 的结果才允许出现在 #app 里。

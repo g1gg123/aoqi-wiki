@@ -71,7 +71,7 @@ def test_api_replay(server):
 
 
 def test_api_replay_sim_records(server, tmp_path):
-    # 重放（含试用回放单场）有输入与日志时也注入战斗记录；缺输入时只写说明
+    # 重放有输入与日志时也注入战斗记录；缺输入时只写说明
     d = os.path.join(str(tmp_path), "replays", "r2")
     write_json(os.path.join(d, "input.json"), {"units": [{"uid": "0:1", "name": "甲", "team": 0, "slot": 0}]})
     write_json(os.path.join(d, "replay.json"), {"checks": [], "input": "input.json",

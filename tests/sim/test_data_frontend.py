@@ -58,8 +58,8 @@ def test_data_route_registered_and_home_entry():
     assert '"./data/home.js"' in main and '"data": dataHome' in main
     runs = _read("web", "js", "runs.js")
     assert "#/data" in runs and "▶ 更新数据" in runs
-    # 首页原来的三个入口一个都不能少
-    for href in ("#/trial-replay", "#/arena", "#/sim"):
+    # 首页原来的入口一个都不能少
+    for href in ("#/arena", "#/sim"):
         assert href in runs, href
 
 

@@ -293,7 +293,7 @@ export function renderLineupCard(teamOrOpts, names, metaIndex, savedLineups, onU
   const side = opts.side || sideOf(team);
   const cardNames = opts.names || {};
   const cardMeta = opts.metaIndex || opts.meta || {};
-  const from = opts.from !== undefined ? opts.from : "trial-replay";
+  const from = opts.from !== undefined ? opts.from : null;
   const title = opts.title || (team === 0 ? "左阵（工作区）" : "右阵（工作区）");
   const onUp = opts.onUpdate;
   const onErr = opts.onError;

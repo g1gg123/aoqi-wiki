@@ -164,7 +164,7 @@ def test_load_replay_units_relative_input(root):
 
 
 def test_load_replay_team_sides_follow_trial_swap(root):
-    # 试用回放输入带 sources.trial_replay：队伍号 → 左右阵，交换左右时相反；其他重放不给
+    # 带来源标记的输入：队伍号 → 左右阵，交换时相反；其他重放不给
     for name, swap, want in [("s0", False, {"0": "左阵", "1": "右阵"}),
                              ("s1", True, {"0": "右阵", "1": "左阵"})]:
         write_json(os.path.join(root, "sim", "inputs", name + ".json"),

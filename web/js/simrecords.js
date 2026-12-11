@@ -43,7 +43,7 @@ function listText(values, nameOf) {
   return items.length > 3 ? head + " 等 " + items.length + " 位" : head;
 }
 
-// 试用回放可能交换左右：调用方传 teamSides（{"0": "左阵"|"右阵", "1": …}）时按它写，否则队 0 = 左阵
+// 可能交换左右：调用方传 teamSides（{"0": "左阵"|"右阵", "1": …}）时按它写，否则队 0 = 左阵
 let currentTeamSides = null;
 
 function sideLabel(team) {

@@ -155,7 +155,7 @@ def reload_spirit_registries(path=None):
     """热重载精灵插件注册表：新精灵/新命中的插件立刻生效，不用重启网页服务。
 
     - `SPIRIT_PLUGINS` / `ON_CLAUSE_PLUGINS` 重新赋值（装配时一律按模块属性读，换引用没问题）；
-    - `SPIRIT_REQUIREMENTS` / `SPIRIT_COMPANIONS` **就地 clear() + update()**：inputs、trial_replay
+    - `SPIRIT_REQUIREMENTS` / `SPIRIT_COMPANIONS` **就地 clear() + update()**：inputs
       在 import 时已经拿走了这两个 dict 的引用，换引用会让它们一直看旧内容；
     - 置 `_BASE_HANDLER_RACES = None`：处理器新增 BASE_RACE_IDS 后，下次装配重新算。
     path 给了就用它（测试里的临时 plugins/spirits），否则按默认布局；返回各表条数（写日志用）。

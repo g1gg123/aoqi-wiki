@@ -1,4 +1,4 @@
-"""伴生单位（克隆、异灵、天觉契约）的单位定义：引擎开战创建与试用回放对号共用。"""
+"""伴生单位（克隆、异灵、天觉契约）的单位定义：引擎开战创建共用。"""
 import copy
 
 from .assemble import companion_inherited_plugins

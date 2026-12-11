@@ -184,7 +184,7 @@ export function formatBufferName(buffId, names) {
   return info.name || ("状态 " + buffId);
 }
 
-// 队伍号 → 「左阵（队伍 0）」：试用回放按 team_sides（随「交换左右」）标左右阵；没有对应信息时照写「队伍 N」
+// 队伍号 → 「左阵（队伍 0）」：按 team_sides（随「交换左右」）标左右阵；没有对应信息时照写「队伍 N」
 export function teamLabel(team, names) {
   const sides = names && names.team_sides;
   const side = sides && team !== null && team !== undefined ? sides[String(team)] : null;

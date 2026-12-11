@@ -27,7 +27,7 @@
   `--cultivation-strict` 或批次字段 `"cultivation_strict": true`；其它失败路径（代码非法、
   白板超标、资源预检失败、进不了布阵页、关不掉面板/布阵页）的退出码与行为完全不变；
 - 真实依赖在这里组装：`arena_rank.ui` 的后台点击/状态等待、`arena_rank.capture`
-  的多端口抓包、`paste.import_code`、`trial_replay.read_report`；
+  的多端口抓包、`paste.import_code`、`trial_report.read_report`;
 - 停抓包两种方式（2026-10-26 M2）：`--capture-stop window`（默认，进入战斗后
   `--capture-seconds` 秒停）或 `battle_end`（等「战斗结束」框再停）；
 - `--skip-battle` 进入战斗后点右下角「跳过」（坐标 `ui_trial.BATTLE_SKIP` 没校准时拒绝启动）；
